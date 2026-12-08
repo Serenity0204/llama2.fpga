@@ -1,0 +1,7 @@
+# Downloaded host models (about 1.3 GB), kept outside the build directory.
+/tinyllamas/*.bin
+/tinyllamas/*.pt
+
+# Optional local copy of the upstream tools and tokenizer.
+/upstream/
+__pycache__/

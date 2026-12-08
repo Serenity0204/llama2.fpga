@@ -4,9 +4,10 @@
 - [Understand the TinyRISC-V SoC platform.](#tinyrisc-v-soc-platform)
 - [Set up Vivado and the RISC-V toolchain.](#toolchain-setup)
 - [Clone and set up the `TinyRISC-V SoC Platform`.](#platform-setup)
-- [Program the FPGA and run a TFLM application.](#running-the-platform)
+- [Program the FPGA and run the Llama2 firmware.](#running-the-platform)
+- [Build and test Llama2.](#llama2-on-tiny-risc-v)
 ## Introduction
-Throughout AAML 2026, we will use the TinyRISC-V SoC Platform to explore hardware/software co-design for machine-learning acceleration. The platform integrates a RISC-V CPU, a customizable ML accelerator connected through custom instructions and AXI, and TensorFlow Lite for Microcontrollers (TFLM). In Lab 0, you will set up the required tools, program the reference SoC onto the FPGA, and run a reference TFLM application to verify the development environment for the following labs.
+Throughout AAML 2026, we will use the TinyRISC-V SoC Platform to explore hardware/software co-design for machine-learning acceleration. The platform integrates a RISC-V CPU and a customizable ML accelerator connected through custom instructions and AXI. In Lab 0, you will set up the required tools, program the reference SoC onto the FPGA, and run the platform tests to verify the development environment.
 
 ## TinyRISC-V SoC Platform
 
@@ -33,15 +34,15 @@ The official specification reserves blank opcodes (such as custom-0), allowing d
 
 **Adding A Custom Instruction**
 1. Choose a `funct3/funct7` pair. `cfu_op0`..`cfu_op7` select `funct3=0..7`
-3. Implement the hardware behavior in `../hw/srcs/NPU.v`, or start from `../hw/templates/custom_accelerator_template.v`
+3. Implement the hardware behavior in `../hw/srcs/NPU.v`
 3. Implement the software fallback in `app/software_cfu.cc`
 4. Add a functional or cycle-counting test in `project/<your own test>.cc` or another project source, then register it in the appropriate Lab submenu in `project/proj_menu.cc`  
 
 Build with `USE_SOFTWARE_CFU=1` when you want to test the software fallback without issuing `CUSTOM-0` instructions.  
-Use `templates/custom_instruction_template.cc` for a standalone performance test skeleton. After adding template-based code, run `make validate`; if the extension adds a new menu item, register its function in the appropriate Lab submenu in `project/proj_menu.cc`.
+If the extension adds a new menu item, register its function in the appropriate Lab submenu in `project/proj_menu.cc`.
 
 ### NPU (block)
-In this platform, `NPU` is the name of the customizable accelerator block connected to the RISC-V CPU. The CPU still runs the application and the TFLM interpreter and remains responsible for program control. Software explicitly invokes the NPU only for selected compute-intensive operations.
+In this platform, `NPU` is the name of the customizable accelerator block connected to the RISC-V CPU. The CPU runs the application and remains responsible for program control. Software explicitly invokes the NPU only for selected compute-intensive operations.
 
 The CPU communicates with the NPU through a request-response interface based on a `CUSTOM-0` instruction. `funct3` and `funct7` select the operation, while `rs1` and `rs2` provide two 32-bit operands. The CPU asserts `NPU_start` to begin an operation, which may take one or more cycles. When the operation finishes, the NPU places a 32-bit result on `NPU_out` and asserts `NPU_done`; the CPU then writes the result to `rd` and continues execution.
 
@@ -49,7 +50,7 @@ The CPU communicates with the NPU through a request-response interface based on 
                       CUSTOM-0 request/result
 +--------------------+ <=====================> +--------------------+
 | RISC-V CPU         |                         | Customizable NPU   |
-| Application + TFLM |                         | Compute / Control  |
+| Application        |                         | Compute / Control  |
 +---------+----------+                         +----------+---------+
           | CPU cache / AXI                               | AXI4 master
           +-------------------+     +---------------------+
@@ -65,42 +66,6 @@ Make sure to use your NYCU account to have access to these slides.
 
 > [Learn more about AXI](https://docs.google.com/presentation/d/1PH9ZFxNuDXuPgTCY71MiiTLlWc80MGeT7lYO-IY-NLg/edit?usp=sharing)
 
-
-### TensorFlow Lite For Micro (TFLM)
-TfLM (Tensorflow Lite for Microcontrollers) is designed to run machine learning models on microcontrollers and other devices with only a few kilobytes of memory.  
-  
-Based on TFLM architecture, the standard procedure for switching existing models and importing new models:  
-- Select
-    1. List bundled models
-        ```
-        make models
-        make profiles
-        make templates
-        // Bare MODEL_FILE values are resolved under MODEL_DIR, which defaults to models.
-        ```
-    2. Bundled profiles:
-        ```
-        ad01          ad01_int8.tflite fixture input and golden output
-        ```
-    3. Build a specific model:
-        ```
-        make MODEL_FILE=ad01_int8.tflite
-        ```
-    4. Select a profile explicitly:
-        ```
-        make MODEL_FILE=my_model.tflite MODEL_PROFILE=my_model
-        make MODEL_FILE=ad01_int8.tflite MODEL_PROFILE=ad01
-        ```
-- Add
-    1. Copy it into `Platform/sw/models`.
-    2. Register any missing kernels in `project/tflm_ops.cc`.
-    3. Start with `templates/model_profile_template.cc` if fixture data is not ready.
-    4. Create `models/<profile>_profile.cc` when the model needs fixture input, generated input, custom tensor handling, or golden-output verification. Use `templates/model_profile_template.cc` as the starting pattern.
-    5. Implement `const ModelProfile* model_profile_get(void)`.
-    6. For simple int8 models, fill `input_data` and `expected_output`.
-    7. For custom tensor types, generated inputs, or multi-output checks, set the `prepare_input` or `verify_output` function pointers.
-    8. Set `TENSOR_ARENA_SIZE` if the model needs a larger arena.
-    9. Run `make validate`, then build with `make MODEL_FILE=<name>.tflite`.
 ## Porting TinyRISC-V SoC to FPGA
 This section will guide you through the core three steps from installing the toolchain, cloning the platform, to running the platform.
 
@@ -152,14 +117,16 @@ git clone git@github.com:nycu-caslab/TinyRISC-V-SoC-Platform.git
 cd CUSTOM_SoC_Platform/Platform
 chmod +x hw/run_hw.sh
 ```
-#### Step 3: Run the Pre-flight check
+#### Step 3: Set up the host environment
+From the repository root, run the setup script. It checks the RISC-V toolchain,
+Vivado, the Llama2 assets and the serial port, and creates a Python virtual
+environment in `env/` with the packages from `requirements.txt`.
 ```bash
-vivado -version
-riscv64-unknown-elf-g++ --version
-python3 -c "import serial"
-make -C Platform/sw validate
-make -C Platform/sw check-env
+./setup_env.sh
+source env/bin/activate
 ```
+Activate `env/` in every new shell before `make run`. Pass `--models` to also
+download the optional 15M/42M/110M checkpoints (about 1.3 GB).
 
 ### Running the Platform
 #### Step 1: Hardware Synthesis and FPGA Bitstream Programming
@@ -172,15 +139,141 @@ make prog
 
 #### Step 2: Running the Software
 
-- Run the following command to compile the software application and initiate interaction with the FPGA
-```bash
-make run MODEL_FILE=ad01_int8.tflite MODEL_PROFILE=ad01
-```
-Or 
+From `Platform`, build and upload the Llama2 firmware with the existing bitstream running.
+
 ```bash
 make run
 ```
-if the project.mk file has been set.
 
-- When you see the line "Listening on /dev/ttyUSB1 for BIOS/App" on your terminal, press the CPU Reset button.
-- After that, you should see the menu on your terminal that you can play around with.
+Press CPU Reset when the uploader prints `Listening on ...`. In the main menu,
+press `t` for a fixed prompt or `i` for interactive inference. The bundled
+weights and SentencePiece model live under `Platform/assets/llama2/` and survive
+`make clean`. See [Llama2 setup and testing](#llama2-on-tiny-risc-v).
+
+## Llama2 on Tiny-RISC-V
+
+The firmware runs TinyStories 260K from DDR using Q8_0 weights, RV32IM integer
+dot products, and software floating point. It embeds `stories260K-q8.bin`
+from `Platform/assets/llama2/` in `main.bin`. The Python terminal loads
+`tok512.model` from the same directory. It sends prompt token IDs over UART
+and decodes the generated IDs once generation finishes.
+
+To build the ELF and binary under `Platform/build/sw/`, run this command
+from the repository root.
+
+```sh
+make -C Platform sw_build
+```
+
+### UART inference
+
+Run `./setup_env.sh` and `source env/bin/activate` first; SentencePiece is
+needed for the Llama2 menu entries.
+
+Follow [Running the Platform](#running-the-platform) to open the UART menu.
+Press `t` to run the fixed prompt `Once upon a time` and return to the menu.
+Press `i` to enter `prompt>` and try `Once upon a time` followed by
+`One day, Lily found`. Wait for each continuation to finish before entering
+another prompt. Each request accepts up to 255 bytes and generates up to 128
+new tokens (`kMaxNewTokens` in `Platform/sw/llama2/transformer.h`). The board
+sends the tokens after generation finishes; the terminal then prints the prompt
+and continuation character by character, followed by a statistics table. Enter
+`/exit` to return to the menu or `s` at the menu for system information.
+Ctrl+C closes the terminal.
+
+All timings come from the FPGA cycle counter and the reported clock frequency,
+so UART transfer is excluded. `TTFT` covers prefill and the first token.
+`Decode speed` is the token rate after the first token, and `Overall speed`
+divides all generated tokens by the total time. A metric without enough output
+is reported as `N/A`.
+
+Run the host terminal unit tests, which need no board, from `Platform/sw`:
+
+```sh
+python3 -m unittest test_llama2_host
+```
+
+### Optional host tools and models
+
+The tools and 32,000-token tokenizer are from [llama2.c at `350e04f`](https://github.com/karpathy/llama2.c/tree/350e04fe35433e6d2941dce5a1f53308f87058eb).
+The checkpoints are from [karpathy/tinyllamas at `0bd21da`](https://huggingface.co/karpathy/tinyllamas/tree/0bd21da7698eaf29a0d7de3992de8a46ef624add).
+Both upstream projects declare MIT terms. See the [upstream license](Platform/sw/llama2/LICENSE).
+
+To install the optional upstream tools, use these commands from the repository
+root.
+
+```sh
+mkdir -p Platform/build Platform/assets/llama2/upstream
+git clone https://github.com/karpathy/llama2.c.git Platform/build/llama2-upstream
+git -C Platform/build/llama2-upstream archive 350e04fe35433e6d2941dce5a1f53308f87058eb \
+    | tar -x -C Platform/assets/llama2/upstream
+```
+
+The original 260K FP32 `.bin` and PyTorch `.pt` are under
+`Platform/assets/llama2/tinyllamas/stories260K/`. The optional 15M,
+42M, and 110M checkpoints use the 32,000-token tokenizer in `upstream/`.
+Those six files, about 1.3 GB, are git-ignored because GitHub rejects files
+over 100 MB. Download them into the local asset directory with
+`./setup_env.sh --models`, or manually:
+
+```sh
+assets="$PWD/Platform/assets/llama2"
+source_url=https://huggingface.co/karpathy/tinyllamas/resolve/0bd21da7698eaf29a0d7de3992de8a46ef624add
+for size in 15M 42M 110M; do
+    for ext in bin pt; do
+        file="stories$size.$ext"
+        curl -fL --retry 2 "$source_url/$file" -o "$assets/tinyllamas/$file" || exit 1
+    done
+done
+```
+
+Run the 260K FP32 model on the host after installing the upstream tools.
+
+```sh
+assets="$PWD/Platform/assets/llama2"
+work="$PWD/Platform/build/llama2-host"
+mkdir -p "$work"
+cp "$assets/tok512.model" "$work/tok512.model"
+python3 "$assets/upstream/tokenizer.py" -t "$work/tok512.model"
+cc -O3 "$assets/upstream/run.c" -lm -o "$work/run"
+"$work/run" "$assets/tinyllamas/stories260K/stories260K.bin" \
+    -z "$work/tok512.bin" -t 0 -i 'Once upon a time' -n 32
+```
+
+### Reproduce the FPGA weights
+
+TinyStories 260K uses `dim=64` and `hidden_dim=172`. Q8_0 group size 4 divides
+both matmul input widths. Use CPU PyTorch to export a new copy under `build/`
+and compare it with the bundled files.
+
+```sh
+assets="$PWD/Platform/assets/llama2"
+work="$PWD/Platform/build/llama2-export"
+mkdir -p "$work"
+python3 -m venv "$work/venv"
+"$work/venv/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 numpy
+PYTHONPATH="$assets/upstream" "$work/venv/bin/python" - \
+    "$assets/tinyllamas/stories260K/stories260K.pt" "$work/stories260K-q8.bin" <<'PY'
+import sys
+import torch
+from export import load_checkpoint, version2_export
+
+torch.set_num_threads(1)
+version2_export(load_checkpoint(sys.argv[1]), sys.argv[2], group_size=4)
+PY
+cmp "$work/stories260K-q8.bin" "$assets/stories260K-q8.bin"
+```
+
+The same environment can run the upstream Python sampler. Start it from
+`upstream/` so it can load `configurator.py`.
+
+```sh
+"$work/venv/bin/python" -m pip install sentencepiece requests tqdm
+(
+    cd "$assets/upstream" &&
+    "$work/venv/bin/python" sample.py --device=cpu \
+        --checkpoint=../tinyllamas/stories260K/stories260K.pt \
+        --tokenizer=../tok512.model \
+        --start='Once upon a time' --temperature=0.0 --max_new_tokens=32
+)
+```

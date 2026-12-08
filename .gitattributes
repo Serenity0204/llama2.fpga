@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+Platform/assets/llama2/**/*.bin binary
+Platform/assets/llama2/**/*.pt binary
+Platform/assets/llama2/**/*.model binary

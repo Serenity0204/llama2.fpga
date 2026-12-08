@@ -40,6 +40,7 @@ SECTIONS
         . = ALIGN(4);
         _bss_start = .;
         __bss_start = .;
+        *(.sbss .sbss.*)
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(4);
@@ -66,8 +67,7 @@ SECTIONS
         __stack_top = .;
     } > DDR3_RAM
 
-    ASSERT(_heap_end <= ORIGIN(DDR3_RAM) + LENGTH(DDR3_RAM),
-           "DDR3 RAM overflow: heap")
+    ASSERT(_heap_end <= _stack_bottom, "DDR3 RAM overflow: heap meets stack")
     ASSERT(_stack_top <= ORIGIN(DDR3_RAM) + LENGTH(DDR3_RAM),
            "DDR3 RAM overflow: stack")
 }

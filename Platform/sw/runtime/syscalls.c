@@ -2,7 +2,6 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stddef.h>
-#include <stdio.h>
 #include <sys/stat.h>
 
 #include "platform_config.h"
@@ -105,8 +104,4 @@ uint64_t get_system_cycles() {
 
 uint64_t get_cycles() {
     return get_system_cycles();
-}
-
-void DebugLog(const char* s) {
-	printf("%s", s);
 }

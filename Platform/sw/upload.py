@@ -1,12 +1,14 @@
+import argparse
 import os
 import sys
 import serial
 import time
-import threading
 import subprocess
 import tempfile
 import socket
 import serial.tools.list_ports
+
+from llama2_host import TOKENIZER, run_terminal
 
 DDR_BASE = 0x60000000
 BOOT_DONE = b"D"
@@ -103,22 +105,6 @@ def find_port():
             return p.device
     return None
 
-def kb_terminal(ser, stop_event):
-    import tty, termios, select
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
-    try:
-        tty.setraw(fd)
-        while not stop_event.is_set():
-            if select.select([sys.stdin], [], [], 0.05)[0]:
-                char = sys.stdin.read(1)
-                if char == "\x03":
-                    stop_event.set()
-                    break
-                ser.write(char.encode())
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-
 def create_jtag_tcl(bin_path):
     with open(bin_path, "rb") as f:
         data_bytes = f.read()
@@ -191,10 +177,12 @@ def do_upload(bin_path):
             pass
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit(1)
-    bin_path = sys.argv[1]
-    port = find_port()
+    parser = argparse.ArgumentParser(description="Upload firmware over JTAG and open a UART terminal")
+    parser.add_argument("bin_path")
+    parser.add_argument("--port", help="UART device (defaults to the detected USB serial port)")
+    parser.add_argument("--tokenizer", default=TOKENIZER, help="SentencePiece model for Llama2 (default: %(default)s)")
+    args = parser.parse_args()
+    port = args.port or find_port()
 
     if not port:
         print(">> [ERROR] No suitable USB serial port found.")
@@ -215,26 +203,19 @@ def main():
                     break
             time.sleep(0.01)
 
-        if not do_upload(bin_path):
+        if not do_upload(args.bin_path):
             sys.exit(1)
 
         ser.write(BOOT_DONE)
         ser.flush()
         print(">> Jump to 0x60000000")
 
-        stop_event = threading.Event()
-        threading.Thread(target=kb_terminal, args=(ser, stop_event), daemon=True).start()
         try:
-            while not stop_event.is_set():
-                if ser.in_waiting:
-                    sys.stdout.write(ser.read(ser.in_waiting).decode("utf-8", "replace"))
-                    sys.stdout.flush()
-                time.sleep(0.01)
+            run_terminal(ser, args.tokenizer)
         except KeyboardInterrupt:
-            subprocess.run(["killall", "vivado", "hw_server"], stderr=subprocess.DEVNULL)
             pass
-        finally:
-            stop_event.set()
+        except ValueError as exc:
+            sys.exit(f"Llama2 UART protocol error: {exc}")
 
 if __name__ == "__main__":
     main()
