@@ -593,7 +593,7 @@ module cpu_smoke_tb;
         end
         check_eq("RES[11] cbo.clean+inval", get_word(RES_BASE + 44), 32'h0000_05A5);
         check_eq("RES[12] CUSTOM-0 add",    get_word(RES_BASE + 48), 32'd128);
-        check_eq("RES[13] CUSTOM-0 ver",    get_word(RES_BASE + 52), 32'h4E05_0420);
+        check_eq("RES[13] CUSTOM-0 stub",   get_word(RES_BASE + 52), 32'h0000_0000);
         check_eq("RES[14] SMC+fence.i",     get_word(RES_BASE + 56), 32'h0000_0321);
         check_eq("DDR[0x60004000] cleaned", get_word(32'h6000_4000), 32'h0000_05A5);
 

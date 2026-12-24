@@ -6,18 +6,14 @@
 #include <string.h>
 
 #include "backend/cpu/CPUBackend.hpp"
-#include "backend/npu/NPUBackend.hpp"
-#include "backend/npu/NPUSelfTest.hpp"
 #include "common/PlatformConfig.hpp"
 #include "common/Span.hpp"
 #include "common/Types.hpp"
 #include "engine/GreedySampler.hpp"
 #include "engine/InferenceEngine.hpp"
-#include "engine/NPUAttention.hpp"
 #include "engine/StandardAttention.hpp"
 #include "engine/Transformer.hpp"
 #include "hal/CycleCounter.hpp"
-#include "hal/NPUDriver.hpp"
 #include "hal/UART.hpp"
 #include "kvcache/ContiguousKVCache.hpp"
 #include "model/ModelLoader.hpp"
@@ -35,15 +31,15 @@ constexpr int MAX_REQUEST_BYTES = 32 + 11 * MAX_PROMPT_TOKENS;
 
 struct RuntimeContext
 {
+    // Extension points (see TUTORIAL.md):
+    // Swap any of these concrete implementations for your own backend,
+    // KV cache, attention kernel, or sampler without editing Transformer.
     CPUBackend cpuBackend;
-    NPUBackend npuBackend;
     ContiguousKVCache kvCache;
     StandardAttention stdAttention;
-    NPUAttention npuAttention;
     GreedySampler sampler;
     Transformer transformer;
     InferenceEngine* engine = nullptr;
-    bool usingNpu = false;
     bool initialized = false;
 };
 
@@ -71,16 +67,12 @@ RuntimeContext& getRuntime()
             return ctx;
         }
 
-        ctx.usingNpu = NPUDriver::isPresent() && NPUSelfTest::run();
-        ComputeBackendInterface* activeBackend = ctx.usingNpu ? static_cast<ComputeBackendInterface*>(&ctx.npuBackend)
-                                                              : static_cast<ComputeBackendInterface*>(&ctx.cpuBackend);
-        AttentionInterface* activeAttention = ctx.usingNpu ? static_cast<AttentionInterface*>(&ctx.npuAttention)
-                                                           : static_cast<AttentionInterface*>(&ctx.stdAttention);
+        ComputeBackendInterface* activeBackend = &ctx.cpuBackend;
+        AttentionInterface* activeAttention = &ctx.stdAttention;
 
         ctx.transformer.load(image.payload, activeBackend, activeAttention, &ctx.kvCache);
         const ModelConfig& cfg = ctx.transformer.getConfig();
-        const bool attnOk = ctx.usingNpu ? ctx.npuAttention.configure(cfg.numHeads, cfg.seqLen, cfg.dim)
-                                         : ctx.stdAttention.configure(cfg.numHeads, cfg.seqLen, cfg.dim);
+        const bool attnOk = ctx.stdAttention.configure(cfg.numHeads, cfg.seqLen, cfg.dim);
         if (!ctx.kvCache.configure(cfg.numLayers, cfg.seqLen, cfg.kvDim()) || !attnOk)
         {
             printf("@LLM1 ERR failed to allocate KV cache or attention workspace\n");
@@ -175,22 +167,11 @@ void reportPhaseProfile(ProfilePhase phase)
     }
 }
 
-void reportProfile(const ComputeBackendInterface* backend, bool usingNpu)
+void reportProfile(const ComputeBackendInterface* backend)
 {
     printf("%sP backend %s\n", FRAME_PREFIX, backend != nullptr ? backend->name() : "unknown");
     reportPhaseProfile(ProfilePhase::Prefill);
     reportPhaseProfile(ProfilePhase::Decode);
-    if (usingNpu)
-    {
-        printf("%sP npu_busy %u\n", FRAME_PREFIX,
-               static_cast<unsigned>(NPUDriver::readCounter(NPUCounter::BusyCycles)));
-        printf("%sP npu_rd_beats %u\n", FRAME_PREFIX,
-               static_cast<unsigned>(NPUDriver::readCounter(NPUCounter::ReadBeats)));
-        printf("%sP npu_rd_stalls %u\n", FRAME_PREFIX,
-               static_cast<unsigned>(NPUDriver::readCounter(NPUCounter::ReadStalls)));
-        printf("%sP npu_wr_beats %u\n", FRAME_PREFIX,
-               static_cast<unsigned>(NPUDriver::readCounter(NPUCounter::WriteBeats)));
-    }
 }
 
 void reportError(const char* reason)
@@ -234,10 +215,6 @@ void serve(char mode)
         static GenerationRecord record;
         record.count = 0;
         Profiler::instance().reset();
-        if (runtime.usingNpu)
-        {
-            NPUDriver::clearCounters();
-        }
         record.startCycles = record.firstTokenCycles = record.lastTokenCycles = CycleCounter::read64();
 
         const int generated = runtime.engine->generate(Span<const int>(tokens, static_cast<size_t>(count)),
@@ -253,7 +230,7 @@ void serve(char mode)
             printf("%sT %d\n", FRAME_PREFIX, record.tokens[i]);
         }
 
-        reportProfile(runtime.transformer.getBackend(), runtime.usingNpu);
+        reportProfile(runtime.transformer.getBackend());
 
         const uint64_t ttft = generated > 0 ? (record.firstTokenCycles - record.startCycles) : 0u;
         const uint64_t decode = record.lastTokenCycles - record.firstTokenCycles;

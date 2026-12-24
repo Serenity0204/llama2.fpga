@@ -6,96 +6,82 @@
 #include <vector>
 
 #include "backend/cpu/CPUBackend.hpp"
-#include "backend/npu/NPUBackend.hpp"
-#include "backend/npu/NPUSelfTest.hpp"
 #include "common/AlignedBuffer.hpp"
 #include "common/MatrixView.hpp"
 #include "common/Span.hpp"
 #include "common/Types.hpp"
 #include "engine/GreedySampler.hpp"
 #include "engine/InferenceEngine.hpp"
-#include "engine/NPUAttention.hpp"
 #include "engine/SequenceState.hpp"
 #include "engine/StandardAttention.hpp"
 #include "engine/Transformer.hpp"
-#include "hal/NPUDriver.hpp"
 #include "kvcache/ContiguousKVCache.hpp"
 #include "model/ModelLoader.hpp"
 #include "profiling/Profiler.hpp"
 
-extern bool gFakeNpuEnabled;
-
 namespace
 {
 
-    std::vector<uint32_t> readBinaryFile(const char* path, size_t& fileSize)
+std::vector<uint32_t> readBinaryFile(const char* path, size_t& fileSize)
+{
+    FILE* file = fopen(path, "rb");
+    if (file == nullptr)
     {
-        FILE* file = fopen(path, "rb");
-        if (file == nullptr)
-        {
-            fprintf(stderr, "cannot open %s\n", path);
-            exit(1);
-        }
+        fprintf(stderr, "cannot open %s\n", path);
+        exit(1);
+    }
 
-        fseek(file, 0, SEEK_END);
-        fileSize = static_cast<size_t>(ftell(file));
-        fseek(file, 0, SEEK_SET);
+    fseek(file, 0, SEEK_END);
+    fileSize = static_cast<size_t>(ftell(file));
+    fseek(file, 0, SEEK_SET);
 
-        std::vector<uint32_t> data((fileSize + 3u) / 4u);
-        if (fread(data.data(), 1u, fileSize, file) != fileSize)
-        {
-            fprintf(stderr, "failed reading %s\n", path);
-            fclose(file);
-            exit(1);
-        }
+    std::vector<uint32_t> data((fileSize + 3u) / 4u);
+    if (fread(data.data(), 1u, fileSize, file) != fileSize)
+    {
+        fprintf(stderr, "failed reading %s\n", path);
         fclose(file);
-        return data;
+        exit(1);
     }
+    fclose(file);
+    return data;
+}
 
-    void emitToken(int token, void*)
+void emitToken(int token, void*)
+{
+    printf(" %d", token);
+}
+
+uint32_t hashLogitsRow(uint32_t hash, Span<const int32_t> logits)
+{
+    for (size_t i = 0; i < logits.size(); ++i)
     {
-        printf(" %d", token);
+        hash = (hash ^ static_cast<uint32_t>(logits[i])) * 16777619u;
     }
+    return hash;
+}
 
-    uint32_t hashLogitsRow(uint32_t hash, Span<const int32_t> logits)
+int argmaxRow(Span<const int32_t> logits)
+{
+    int best = 0;
+    for (size_t i = 1; i < logits.size(); ++i)
     {
-        for (size_t i = 0; i < logits.size(); ++i)
+        if (logits[i] > logits[static_cast<size_t>(best)])
         {
-            hash = (hash ^ static_cast<uint32_t>(logits[i])) * 16777619u;
+            best = static_cast<int>(i);
         }
-        return hash;
     }
-
-    int argmaxRow(Span<const int32_t> logits)
-    {
-        int best = 0;
-        for (size_t i = 1; i < logits.size(); ++i)
-        {
-            if (logits[i] > logits[static_cast<size_t>(best)])
-            {
-                best = static_cast<int>(i);
-            }
-        }
-        return best;
-    }
+    return best;
+}
 
 } // namespace
 
 int main(int argc, char** argv)
 {
-    const bool useNpu = (argc == 4 && strcmp(argv[1], "npu") == 0);
     const bool useCpu = (argc == 4 && strcmp(argv[1], "cpu") == 0);
-    if (!useNpu && !useCpu)
+    if (!useCpu)
     {
-        fprintf(stderr, "usage: %s cpu|npu MODEL REF\n", argv[0]);
+        fprintf(stderr, "usage: %s cpu MODEL REF\n", argv[0]);
         return 2;
-    }
-
-    gFakeNpuEnabled = useNpu;
-    if (useNpu && (!NPUDriver::isPresent() || !NPUSelfTest::run()))
-    {
-        fprintf(stderr, "FAIL: NPU self-test failed on FakeNPU\n");
-        return 1;
     }
 
     size_t fileSize = 0;
@@ -106,23 +92,21 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    // Extension point (see TUTORIAL.md):
+    // Add your own backend / attention / KV cache here to compare against the
+    // CPU reference via Platform/tools/llama2_check.py.
     CPUBackend cpuBackend;
-    NPUBackend npuBackend;
     ContiguousKVCache kvCache;
     StandardAttention stdAttention;
-    NPUAttention npuAttention;
     GreedySampler sampler;
     Transformer transformer;
 
-    ComputeBackendInterface* backend =
-        useNpu ? static_cast<ComputeBackendInterface*>(&npuBackend) : static_cast<ComputeBackendInterface*>(&cpuBackend);
-    AttentionInterface* attention =
-        useNpu ? static_cast<AttentionInterface*>(&npuAttention) : static_cast<AttentionInterface*>(&stdAttention);
+    ComputeBackendInterface* backend = &cpuBackend;
+    AttentionInterface* attention = &stdAttention;
 
     transformer.load(image.payload, backend, attention, &kvCache);
     const ModelConfig& cfg = transformer.getConfig();
-    const bool attnOk = useNpu ? npuAttention.configure(cfg.numHeads, cfg.seqLen, cfg.dim)
-                               : stdAttention.configure(cfg.numHeads, cfg.seqLen, cfg.dim);
+    const bool attnOk = stdAttention.configure(cfg.numHeads, cfg.seqLen, cfg.dim);
     if (!kvCache.configure(cfg.numLayers, cfg.seqLen, cfg.kvDim()) || !attnOk)
     {
         fprintf(stderr, "failed to configure KV cache or attention\n");

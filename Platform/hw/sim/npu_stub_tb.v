@@ -150,10 +150,9 @@ module npu_stub_tb;
         @(posedge clk);
 
         run_cmd(4'd0, 32'd10, 32'd20, 32'd30, 32'd60, "scalar_add");
-        run_cmd(4'd7, 32'd64, 32'd0, 32'd0, 32'h4E05_0420, "info");
-        run_cmd(4'd4, 32'd0, 32'd1, 32'd2, 32'd0, "arg_write_0");
-        run_cmd(4'd7, 32'd16, 32'd0, 32'd0, {2'd1, 30'd0}, "unsupported_f7_16");
-        run_cmd(4'd5, 32'd64, 32'd0, 32'd0, {2'd1, 30'd0}, "unsupported_f3_5");
+        run_cmd(4'd0, 32'd0, 32'h0000_0100, 32'h0000_0234, 32'h0000_0334, "scalar_add_zero_f7");
+        run_cmd(4'd4, 32'd0, 32'd1, 32'd2, 32'd0, "unused_f3_4");
+        run_cmd(4'd7, 32'd64, 32'd0, 32'd0, 32'd0, "unused_f3_7");
 
         if (errors == 0) begin
             $display("ALL NPU STUB TESTS PASSED");

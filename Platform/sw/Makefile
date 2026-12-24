@@ -148,43 +148,33 @@ model $(LLAMA2_MODEL):
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all clean build-binary link-binary run help models config validate check-env host_check model npu_sim
+.PHONY: all clean build-binary link-binary run help models config validate check-env host_check model npu_stub_sim
 
 HOST_CXX ?= g++
 HOST_BUILD_DIR := $(BUILD_DIR)/host
 HOST_SRC_DIRS := profiling model kvcache backend engine
-LIB_HOST_SRCS := $(sort $(shell find $(HOST_SRC_DIRS) -name "*.cpp" 2>/dev/null)) hal/NPUDriver.cpp
+LIB_HOST_SRCS := $(sort $(shell find $(HOST_SRC_DIRS) -name "*.cpp" 2>/dev/null))
 LIB_HOST_HDRS := $(sort $(shell find common hal $(HOST_SRC_DIRS) -name "*.hpp" 2>/dev/null))
-HOST_SRCS := $(LIB_HOST_SRCS) host/FakeNPU.cpp host/HostCheck.cpp
+HOST_SRCS := $(LIB_HOST_SRCS) host/HostCustomInsn.cpp host/HostCheck.cpp
 
 $(HOST_BUILD_DIR)/host_check: $(HOST_SRCS) $(LIB_HOST_HDRS)
 	@$(MKDIR) $(dir $@)
 	$(HOST_CXX) -O2 -std=c++17 -Wall -Wextra -fno-rtti -fno-exceptions -I. $(HOST_SRCS) -o $@
 
 host_check: $(HOST_BUILD_DIR)/host_check $(LLAMA2_MODEL)
-	$(PYTHON) ../tools/llama2_check.py $(HOST_BUILD_DIR)/host_check --model $(LLAMA2_MODEL) \
+	$(PYTHON) ../tools/llama2_check.py $(HOST_BUILD_DIR)/host_check --cpu-only --model $(LLAMA2_MODEL) \
 	    --ref $(LLAMA2_REF) --tokenizer $(LLAMA2_TOKENIZER)
 
-# NPU RTL simulation & bit-exact verification (Phase 4.2)
+# Starter NPU.v stub RTL simulation (iverilog + vvp)
 IVERILOG    ?= iverilog
 VVP         ?= vvp
-STALL       ?= 0
-SEED        ?= 12345
 NPU_SIM_DIR := $(BUILD_DIR)/npu_sim
-NPU_VEC_DIR := $(NPU_SIM_DIR)/vectors
 NPU_RTL_SRCS := ../hw/srcs/NPU.v $(sort $(shell find ../hw/srcs/npu -name "*.v" 2>/dev/null))
-NPU_TB_SRC  := ../hw/sim/npu_tb.v
-NPU_VGEN_SRCS := $(LIB_HOST_SRCS) host/FakeNPU.cpp host/NPUVectorGen.cpp
+NPU_STUB_TB  := ../hw/sim/npu_stub_tb.v
 
-$(HOST_BUILD_DIR)/npu_vector_gen: $(NPU_VGEN_SRCS) $(LIB_HOST_HDRS)
+$(NPU_SIM_DIR)/npu_stub_tb.vvp: $(NPU_RTL_SRCS) $(NPU_STUB_TB)
 	@$(MKDIR) $(dir $@)
-	$(HOST_CXX) -O2 -std=c++17 -Wall -Wextra -fno-rtti -fno-exceptions -I. $(NPU_VGEN_SRCS) -o $@
+	$(IVERILOG) -g2012 -Wall -o $@ $(NPU_RTL_SRCS) $(NPU_STUB_TB)
 
-$(NPU_SIM_DIR)/npu_tb.vvp: $(NPU_RTL_SRCS) $(NPU_TB_SRC)
-	@$(MKDIR) $(dir $@)
-	$(IVERILOG) -g2012 -Wall -o $@ $(NPU_RTL_SRCS) $(NPU_TB_SRC)
-
-npu_sim: $(HOST_BUILD_DIR)/npu_vector_gen $(NPU_SIM_DIR)/npu_tb.vvp
-	@$(MKDIR) $(NPU_VEC_DIR)
-	$(HOST_BUILD_DIR)/npu_vector_gen $(NPU_VEC_DIR) $(SEED)
-	$(VVP) $(NPU_SIM_DIR)/npu_tb.vvp +vecdir=$(NPU_VEC_DIR) +stall=$(STALL) +seed=$(SEED)
+npu_stub_sim: $(NPU_SIM_DIR)/npu_stub_tb.vvp
+	$(VVP) $(NPU_SIM_DIR)/npu_stub_tb.vvp
