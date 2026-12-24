@@ -7,8 +7,11 @@ MEMORY
     DDR3_RAM (rwx) : ORIGIN = 0x60000000, LENGTH = 256M
 }
 
-_STACK_SIZE = 64M;
-_HEAP_SIZE  = 64M;
+/* 0x6000_0000 firmware + heap | 0x6400_0000 model region | top 4 MB stack.
+ * The model region is written by the uploader over JTAG and never touched by
+ * crt0, so a model survives CPU resets until the FPGA is reprogrammed. */
+_STACK_SIZE   = 4M;
+_MODEL_REGION = 0x64000000;
 
 SECTIONS
 {
@@ -48,26 +51,18 @@ SECTIONS
         __bss_end = .;
     } > DDR3_RAM
 
-    .heap (NOLOAD) : {
-        . = ALIGN(16);
-        _heap_start = .;
-        . += _HEAP_SIZE;
-        _heap_end = .;
-    } > DDR3_RAM
-
+    . = ALIGN(16);
+    _heap_start = .;
+    _heap_end = _MODEL_REGION;
     _end = _heap_start;
 
-    .stack (NOLOAD) : {
-        . = ORIGIN(DDR3_RAM) + LENGTH(DDR3_RAM) - _STACK_SIZE;
-        . = ALIGN(16);
+    _stack_top = ORIGIN(DDR3_RAM) + LENGTH(DDR3_RAM);
+    __stack_top = _stack_top;
+    _stack_bottom = _stack_top - _STACK_SIZE;
 
-        _stack_bottom = .;
-        . += _STACK_SIZE;
-        _stack_top = .;
-        __stack_top = .;
-    } > DDR3_RAM
-
-    ASSERT(_heap_end <= _stack_bottom, "DDR3 RAM overflow: heap meets stack")
+    _model_region_start = _MODEL_REGION;
+    _model_region_end = _stack_bottom;
+    ASSERT(_heap_start + 16M <= _MODEL_REGION, "DDR3 RAM overflow: firmware leaves < 16 MB heap")
     ASSERT(_stack_top <= ORIGIN(DDR3_RAM) + LENGTH(DDR3_RAM),
            "DDR3 RAM overflow: stack")
 }

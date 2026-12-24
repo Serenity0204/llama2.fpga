@@ -14,10 +14,10 @@ module Register #(parameter sp_init = 65536) (
 );
     reg [31:0] regs [0:31];
     
-    assign rd_data1_o = regs[rs1];
-    assign rd_data2_o = regs[rs2];
+    assign rd_data1_o = (wr_en && (rd != 5'd0) && (rd == rs1)) ? data_i : regs[rs1];
+    assign rd_data2_o = (wr_en && (rd != 5'd0) && (rd == rs2)) ? data_i : regs[rs2];
 
-    always @(negedge clk, negedge rst_n) begin
+    always @(posedge clk or negedge rst_n) begin
         if(~rst_n) begin
             regs[0] <= 0; regs[1] <= 0; regs[2] <= sp_init; regs[3] <= 0;
             regs[4] <= 0; regs[5] <= 0; regs[6] <= 0; regs[7] <= 0;

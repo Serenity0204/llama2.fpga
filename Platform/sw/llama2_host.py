@@ -3,12 +3,13 @@
 The board shares one UART between the menu console and Llama2. Protocol lines are
 prefixed with FRAME (see Platform/sw/llama2/console.cc):
   board -> host: READY <mode> <vocab> <context> <clock_hz> | T <token> (sent after generation) |
+                 P <name> <value> (backend, forward count and per-op cycles) |
                  DONE <count> <ttft_cycles> <decode_cycles> | ERR <reason>
   host -> board: G <count> <token>... | X
 """
 
 import codecs
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import select
@@ -169,6 +170,98 @@ class Generation:
     prompt: str
     text: str = ""
     count: int = 0
+    profile: dict = field(default_factory=dict)
+
+
+NESTED_OPS = ("matmul", "gemm", "gemv")  # timed inside projection/FFN/classifier ops
+NPU_COUNTER_KEYS = ("npu_busy", "npu_rd_beats", "npu_rd_stalls", "npu_wr_beats")
+
+
+def ascii_table(rows, header=None):
+    """First column left-aligned, the rest right-aligned."""
+    cells = ([header] if header else []) + rows
+    widths = [max(len(row[i]) for row in cells) for i in range(len(cells[0]))]
+
+    def line(row):
+        return "| " + " | ".join(cell.ljust(width) if i == 0 else cell.rjust(width)
+                                 for i, (cell, width) in enumerate(zip(row, widths))) + " |"
+
+    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
+    lines = [border] + ([line(header), border] if header else []) + [line(row) for row in rows]
+    return "\n".join(lines + [border])
+
+
+def _format_phase_table(title, backend, tokens, ops):
+    total = sum(cycles for name, cycles in ops if name not in NESTED_OPS)
+
+    def row(label, cycles):
+        share = f"{100 * cycles / total:.1f}%" if total else "N/A"
+        per_token = str(cycles // tokens) if tokens else "N/A"
+        return (label, str(cycles), share, per_token)
+
+    rows = [row(f"  {name}*" if name in NESTED_OPS else name, cycles) for name, cycles in ops]
+    rows.append(row("total", total))
+    table = ascii_table(rows, header=(f"{title} (backend={backend}, tok={tokens})", "Cycles", "Share", "Cycles/token"))
+    return table
+
+
+def _format_npu_counters(profile):
+    if "npu_busy" not in profile:
+        return None
+    return (f"NPU counters: busy={profile['npu_busy']}, "
+            f"rd_beats={profile.get('npu_rd_beats', '0')}, "
+            f"rd_stalls={profile.get('npu_rd_stalls', '0')}, "
+            f"wr_beats={profile.get('npu_wr_beats', '0')}")
+
+
+def format_profile(profile):
+    """Per-op cycle table(s) from the board's P frames.
+
+    When split prefill.*/decode.* keys are present, renders separate Prefill
+    (GEMM) and Decode (GEMV) tables. Falls back to the legacy single table for
+    flat profiles.
+    """
+    backend = profile.get("backend", "?")
+    prefill_ops = [(k[len("prefill."):], int(v)) for k, v in profile.items()
+                   if k.startswith("prefill.") and k not in NPU_COUNTER_KEYS]
+    decode_ops = [(k[len("decode."):], int(v)) for k, v in profile.items()
+                  if k.startswith("decode.") and k not in NPU_COUNTER_KEYS]
+    npu_line = _format_npu_counters(profile)
+
+    if prefill_ops or decode_ops:
+        sections = []
+        if prefill_ops:
+            prefill_tokens = int(profile.get("prefill_tokens", 0))
+            sections.append(_format_phase_table("Prefill Profile (GEMM)", backend, prefill_tokens, prefill_ops))
+        if decode_ops:
+            decode_tokens = int(profile.get("decode_tokens", 0))
+            sections.append(_format_phase_table("Decode Profile (GEMV)", backend, decode_tokens, decode_ops))
+        has_nested = any(name in NESTED_OPS for name, _ in (prefill_ops + decode_ops))
+        if has_nested:
+            sections.append("* gemm/gemv runs inside projection, FFN, and classifier ops")
+        if npu_line:
+            sections.append(npu_line)
+        return "\n".join(sections)
+
+    forwards = int(profile.get("forwards", 0))
+    ignored = ("backend", "forwards", *NPU_COUNTER_KEYS)
+    ops = [(name, int(value)) for name, value in profile.items() if name not in ignored]
+    total = sum(cycles for name, cycles in ops if name not in NESTED_OPS)
+
+    def row(label, cycles):
+        share = f"{100 * cycles / total:.1f}%" if total else "N/A"
+        per_forward = str(cycles // forwards) if forwards else "N/A"
+        return (label, str(cycles), share, per_forward)
+
+    rows = [row(f"  {name}*" if name in NESTED_OPS else name, cycles) for name, cycles in ops]
+    rows.append(row("total", total))
+    table = ascii_table(rows, header=(f"Op (backend={backend})", "Cycles", "Share", "Cycles/forward"))
+    extras = []
+    if any(n in NESTED_OPS for n, _ in ops):
+        extras.append("* matmul runs inside qkv, out_proj, ffn and classifier")
+    if npu_line:
+        extras.append(npu_line)
+    return "\n".join([table] + extras)
 
 
 def format_stats(count, ttft_cycles, decode_cycles, clock_hz):
@@ -188,11 +281,7 @@ def format_stats(count, ttft_cycles, decode_cycles, clock_hz):
         ("Decode cycles", str(decode_cycles)),
         ("Clock", f"{clock_hz / 1e6:g} MHz"),
     ]
-    left = max(len(name) for name, _ in rows)
-    right = max(len(value) for _, value in rows)
-    border = f"+-{'-' * left}-+-{'-' * right}-+"
-    lines = [border] + [f"| {name:<{left}} | {value:>{right}} |" for name, value in rows] + [border]
-    return "\n".join(lines)
+    return ascii_table(rows)
 
 
 class Session:
@@ -203,11 +292,13 @@ class Session:
     """
 
     def __init__(self, send, write, tokenizer_path=TOKENIZER, tokenizer=None,
-                 sleep=time.sleep, typewriter_delay=TYPEWRITER_DELAY_S):
+                 sleep=time.sleep, typewriter_delay=TYPEWRITER_DELAY_S,
+                 show_profile=False):
         self.send = send
         self.write = write
         self.sleep = sleep
         self.typewriter_delay = typewriter_delay
+        self.show_profile = show_profile
         self.tokenizer_path = tokenizer_path
         self.tokenizer = tokenizer
         self.frames = FrameReader()
@@ -243,6 +334,9 @@ class Session:
                 raise ValueError("FPGA sent an invalid token ID")
             self.generation.count += 1
             self.generation.text += self.generation.decoder.push(token)
+        elif command == "P" and self.generation:
+            name, _, value = body.partition(" ")
+            self.generation.profile[name] = value
         elif command == "DONE" and self.generation:
             self.finish(*map(int, body.split()))
 
@@ -286,6 +380,8 @@ class Session:
         self.text("\n")
         self.typewrite(generation.prompt + generation.text + generation.decoder.finish())
         self.text("\n\n" + format_stats(count, ttft_cycles, decode_cycles, self.clock_hz) + "\n")
+        if self.show_profile and generation.profile:
+            self.text(format_profile(generation.profile) + "\n")
         self.generation = None
         if self.mode == "i":
             self.text("prompt> ")
@@ -357,13 +453,14 @@ class Session:
             self.text("prompt> ")
 
 
-def run_terminal(serial_port, tokenizer_path=TOKENIZER):
+def run_terminal(serial_port, tokenizer_path=TOKENIZER, show_profile=False):
     def write(text):
         if text:
             sys.stdout.write(text)
             sys.stdout.flush()
 
-    session = Session(serial_port.write, write, tokenizer_path=tokenizer_path)
+    session = Session(serial_port.write, write, tokenizer_path=tokenizer_path,
+                      show_profile=show_profile)
     fd = sys.stdin.fileno()
     original = termios.tcgetattr(fd)
     try:

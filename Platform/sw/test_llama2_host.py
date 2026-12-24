@@ -40,12 +40,12 @@ def ready(mode, vocab=len(StubTokenizer.PIECES), context=8):
 
 
 class Harness:
-    def __init__(self):
+    def __init__(self, show_profile=False):
         self.sent = []
         self.out = []
         self.sleeps = 0
         self.session = Session(self.sent.append, self.out.append, tokenizer=StubTokenizer(),
-                               sleep=self.sleep)
+                               sleep=self.sleep, show_profile=show_profile)
 
     def sleep(self, seconds):
         self.sleeps += 1
@@ -106,6 +106,73 @@ class SessionTest(unittest.TestCase):
         self.assertIn("| Decode speed     | 0.50 tok/s |", h.screen)
         self.assertIn("| Overall speed    | 0.80 tok/s |", h.screen)
         self.assertIsNone(h.session.mode)
+
+    def test_profile_hidden_by_default(self):
+        h = Harness()
+        h.session.read_board(ready("t"))
+        h.session.read_board(
+            FRAME + b"T 8\n" +
+            FRAME + b"P backend npu\n" +
+            FRAME + b"P prefill_tokens 5\n" +
+            FRAME + b"P prefill.qkv_proj 500\n" +
+            FRAME + b"P decode_tokens 2\n" +
+            FRAME + b"P decode.qkv_proj 200\n" +
+            FRAME + b"P npu_busy 1234\n" +
+            FRAME + b"P npu_rd_beats 56\n" +
+            FRAME + b"P npu_rd_stalls 7\n" +
+            FRAME + b"P npu_wr_beats 89\n" +
+            FRAME + b"DONE 1 500 200\n"
+        )
+        self.assertIn("Once upon a time!", h.screen)
+        self.assertIn("| Tokens generated |", h.screen)
+        self.assertNotIn("Prefill Profile", h.screen)
+        self.assertNotIn("Decode Profile", h.screen)
+        self.assertNotIn("NPU counters:", h.screen)
+        self.assertNotIn("npu_busy", h.screen)
+
+    def test_profile_table(self):
+        h = Harness(show_profile=True)
+        h.session.read_board(ready("t"))
+        h.session.read_board(FRAME + b"T 8\n" + FRAME + b"P backend npu\n" + FRAME + b"P forwards 4\n" +
+                             FRAME + b"P qkv 300\n" + FRAME + b"P ffn 100\n" + FRAME + b"P matmul 200\n" +
+                             FRAME + b"P npu_busy 1234\n" + FRAME + b"P npu_rd_beats 56\n" +
+                             FRAME + b"P npu_rd_stalls 7\n" + FRAME + b"P npu_wr_beats 89\n" +
+                             FRAME + b"DONE 1 500 0\n")
+        self.assertIn("| Op (backend=npu) | Cycles |  Share | Cycles/forward |", h.screen)
+        self.assertIn("| qkv              |    300 |  75.0% |             75 |", h.screen)
+        self.assertIn("|   matmul*        |    200 |  50.0% |             50 |", h.screen)
+        self.assertIn("| total            |    400 | 100.0% |            100 |", h.screen)
+        self.assertNotIn("| npu_busy", h.screen)
+        self.assertIn("NPU counters: busy=1234, rd_beats=56, rd_stalls=7, wr_beats=89", h.screen)
+
+    def test_split_prefill_decode_profile_tables(self):
+        h = Harness(show_profile=True)
+        h.session.read_board(ready("t"))
+        h.session.read_board(
+            FRAME + b"T 8\n" +
+            FRAME + b"P backend cpu\n" +
+            FRAME + b"P prefill_tokens 5\n" +
+            FRAME + b"P prefill.qkv_proj 500\n" +
+            FRAME + b"P prefill.gemm 400\n" +
+            FRAME + b"P prefill.ffn_down 250\n" +
+            FRAME + b"P decode_tokens 2\n" +
+            FRAME + b"P decode.qkv_proj 200\n" +
+            FRAME + b"P decode.gemv 150\n" +
+            FRAME + b"P decode.ffn_down 100\n" +
+            FRAME + b"P npu_busy 42\n" +
+            FRAME + b"P npu_rd_beats 10\n" +
+            FRAME + b"P npu_rd_stalls 1\n" +
+            FRAME + b"P npu_wr_beats 20\n" +
+            FRAME + b"DONE 1 500 200\n"
+        )
+        self.assertIn("Prefill Profile (GEMM) (backend=cpu, tok=5)", h.screen)
+        self.assertIn("Decode Profile (GEMV) (backend=cpu, tok=2)", h.screen)
+        self.assertIn("| qkv_proj", h.screen)
+        self.assertIn("|   gemm*", h.screen)
+        self.assertIn("|   gemv*", h.screen)
+        self.assertIn("gemm/gemv runs inside projection, FFN, and classifier ops", h.screen)
+        self.assertNotIn("| npu_busy", h.screen)
+        self.assertIn("NPU counters: busy=42, rd_beats=10, rd_stalls=1, wr_beats=20", h.screen)
 
     def test_interactive_prompt_exit_and_crlf(self):
         h = Harness()

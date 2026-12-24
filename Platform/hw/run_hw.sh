@@ -36,7 +36,7 @@ export BUILD_DIR="$ROOT_DIR/build"
 HW_DIR="$ROOT_DIR/hw"
 BIT_FINAL="$BUILD_DIR/out.bit"
 BOOT_HEX="$BUILD_DIR/boot/boot.hex"
-CONFIG_HEADER="$ROOT_DIR/sw/app/platform_config.h"
+CONFIG_HEADER="$ROOT_DIR/sw/common/PlatformConfig.hpp"
 CONFIG_CHANGES=""
 
 NEEDS_SYNTH=true
@@ -63,7 +63,7 @@ if [ "$NEEDS_SYNTH" = true ]; then
     if [ -n "$HEX_CHANGES" ] && [ -z "$RTL_CHANGES" ] && [ -z "$CONFIG_CHANGES" ]; then
         echo ">> [HW] Bootloader updated! Starting Full Synthesis to bake new ROM into Bitstream..."
     elif [ -n "$CONFIG_CHANGES" ]; then
-        echo ">> [HW] platform_config.h updated! Starting Full Synthesis to apply new CPU frequency..."
+        echo ">> [HW] PlatformConfig.hpp updated! Starting Full Synthesis to apply new CPU frequency..."
     else
         echo ">> [HW] Hardware changes detected! Starting Full Synthesis..."
     fi

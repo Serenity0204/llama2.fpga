@@ -52,7 +52,7 @@ fi
 ok "installed $(tr '\n' ' ' < "$ROOT/requirements.txt")"
 
 echo "== Llama2 assets"
-for file in stories260K-q8.bin tok512.model; do
+for file in stories260K.lmdl tok512.model tokenizer.model; do
     [ -f "$ASSETS/$file" ] && ok "$file" || fail "missing $ASSETS/$file"
 done
 if [ "$download_models" = 1 ]; then

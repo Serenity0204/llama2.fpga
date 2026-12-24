@@ -1,0 +1,359 @@
+`timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// Linear engine datapath:
+//   - NVEC=4 local activation buffers (even/odd banked for 2-beat int4 reads)
+//   - 64-byte int4 group scale register buffer
+//   - NVEC=4 pipelined mac_lanes instances (1 weight beat/cycle throughput)
+//   - 3-stage group-scale multiply & int32 accumulator pipeline
+//////////////////////////////////////////////////////////////////////////////////
+
+module linear_datapath #(
+    parameter integer NVEC = 4
+) (
+    input  wire                clk,
+    input  wire                rst_n,
+
+    input  wire                cfg_is_int4_i,
+
+    // Preload ports
+    input  wire                x_wr_en_i,
+    input  wire [1:0]          x_wr_vec_i,
+    input  wire [6:0]          x_wr_beat_i,
+    input  wire [127:0]        x_wr_data_i,
+
+    input  wire                scale_wr_en_i,
+    input  wire [1:0]          scale_wr_idx_i,
+    input  wire [127:0]        scale_wr_data_i,
+
+    // Streaming weight beat input
+    input  wire                feed_valid_i,
+    input  wire [127:0]        feed_w_beat_i,
+    input  wire [6:0]          feed_w_beat_idx_i,
+    input  wire [15:0]         feed_row_idx_i,
+    input  wire signed [31:0]  feed_row_m_i,
+    input  wire [31:0]         feed_row_s_i,
+    input  wire [5:0]          feed_grp_idx_i,
+    input  wire                feed_grp_first_i,
+    input  wire                feed_grp_last_i,
+    input  wire                feed_row_first_i,
+    input  wire                feed_row_last_i,
+
+    // Completed row output to epilogue
+    output reg                 row_out_valid_o,
+    output reg  [NVEC*32-1:0]  row_out_acc_o,
+    output reg  signed [31:0]  row_out_m_o,
+    output reg  [31:0]         row_out_s_o,
+    output reg  [15:0]         row_out_idx_o,
+
+    output wire                busy_o
+);
+
+    // ------------------------------------------------------------------------
+    // Group scale buffer (64 x uint8, zero-latency read on feed cycle)
+    // ------------------------------------------------------------------------
+    reg [7:0] scale_buf [0:63];
+
+    integer sb;
+    always @(posedge clk) begin
+        if (scale_wr_en_i) begin
+            for (sb = 0; sb < 16; sb = sb + 1) begin
+                scale_buf[{scale_wr_idx_i, 4'd0} + sb[5:0]] <= scale_wr_data_i[8*sb +: 8];
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // Alignment stage a0: sync-read x_buf even/odd banks alongside weight beat
+    // ------------------------------------------------------------------------
+    wire [5:0] x_rd_addr = cfg_is_int4_i ? feed_w_beat_idx_i[5:0] : feed_w_beat_idx_i[6:1];
+
+    reg               v_a0;
+    reg [127:0]       w_beat_a0;
+    reg               is_int4_a0;
+    reg               x_odd_sel_a0;
+    reg [7:0]         scale_a0;
+    reg [15:0]        row_idx_a0;
+    reg signed [31:0] m_a0;
+    reg [31:0]        s_a0;
+    reg [5:0]         grp_idx_a0;
+    reg               grp_first_a0;
+    reg               grp_last_a0;
+    reg               row_first_a0;
+    reg               row_last_a0;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            v_a0         <= 1'b0;
+            w_beat_a0    <= 128'd0;
+            is_int4_a0   <= 1'b0;
+            x_odd_sel_a0 <= 1'b0;
+            scale_a0     <= 8'd0;
+            row_idx_a0   <= 16'd0;
+            m_a0         <= 32'sd0;
+            s_a0         <= 32'd0;
+            grp_idx_a0   <= 6'd0;
+            grp_first_a0 <= 1'b0;
+            grp_last_a0  <= 1'b0;
+            row_first_a0 <= 1'b0;
+            row_last_a0  <= 1'b0;
+        end else begin
+            v_a0 <= feed_valid_i;
+            if (feed_valid_i) begin
+                w_beat_a0    <= feed_w_beat_i;
+                is_int4_a0   <= cfg_is_int4_i;
+                x_odd_sel_a0 <= feed_w_beat_idx_i[0];
+                scale_a0     <= scale_buf[feed_grp_idx_i];
+                row_idx_a0   <= feed_row_idx_i;
+                m_a0         <= feed_row_m_i;
+                s_a0         <= feed_row_s_i;
+                grp_idx_a0   <= feed_grp_idx_i;
+                grp_first_a0 <= feed_grp_first_i;
+                grp_last_a0  <= feed_grp_last_i;
+                row_first_a0 <= feed_row_first_i;
+                row_last_a0  <= feed_row_last_i;
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // NVEC banked activation buffers + mac_lanes instances
+    // ------------------------------------------------------------------------
+    wire               mac_valid [0:NVEC-1];
+    wire signed [21:0] mac_sum   [0:NVEC-1];
+
+    genvar j;
+    generate
+        for (j = 0; j < NVEC; j = j + 1) begin : gen_vec
+            (* ram_style = "block" *) reg [127:0] x_even [0:63];
+            (* ram_style = "block" *) reg [127:0] x_odd  [0:63];
+            reg [127:0] x_even_q;
+            reg [127:0] x_odd_q;
+
+            wire wr_this_even = x_wr_en_i && (x_wr_vec_i == j[1:0]) && !x_wr_beat_i[0];
+            wire wr_this_odd  = x_wr_en_i && (x_wr_vec_i == j[1:0]) &&  x_wr_beat_i[0];
+
+            always @(posedge clk) begin
+                if (wr_this_even) x_even[x_wr_beat_i[6:1]] <= x_wr_data_i;
+                if (wr_this_odd)  x_odd[x_wr_beat_i[6:1]]  <= x_wr_data_i;
+                if (feed_valid_i) begin
+                    x_even_q <= x_even[x_rd_addr];
+                    x_odd_q  <= x_odd[x_rd_addr];
+                end
+            end
+
+            wire [127:0] x_b0 = is_int4_a0 ? x_even_q : (x_odd_sel_a0 ? x_odd_q : x_even_q);
+            wire [127:0] x_b1 = x_odd_q;
+
+            mac_lanes u_mac (
+                .clk      (clk),
+                .rst_n    (rst_n),
+                .valid_i  (v_a0),
+                .is_int4_i(is_int4_a0),
+                .w_beat_i (w_beat_a0),
+                .x_beat0_i(x_b0),
+                .x_beat1_i(x_b1),
+                .valid_o  (mac_valid[j]),
+                .sum_o    (mac_sum[j])
+            );
+        end
+    endgenerate
+
+    // ------------------------------------------------------------------------
+    // Metadata delay matching mac_lanes 3-cycle latency (m1 -> m2 -> m3)
+    // ------------------------------------------------------------------------
+    reg [2:0]         v_m;
+    reg               is_int4_m   [0:2];
+    reg [7:0]         scale_m     [0:2];
+    reg [15:0]        row_idx_m   [0:2];
+    reg signed [31:0] m_m         [0:2];
+    reg [31:0]        s_m         [0:2];
+    reg [5:0]         grp_idx_m   [0:2];
+    reg               grp_first_m [0:2];
+    reg               grp_last_m  [0:2];
+    reg               row_first_m [0:2];
+    reg               row_last_m  [0:2];
+
+    integer st;
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            v_m <= 3'd0;
+            for (st = 0; st < 3; st = st + 1) begin
+                is_int4_m[st]   <= 1'b0;
+                scale_m[st]     <= 8'd0;
+                row_idx_m[st]   <= 16'd0;
+                m_m[st]         <= 32'sd0;
+                s_m[st]         <= 32'd0;
+                grp_idx_m[st]   <= 6'd0;
+                grp_first_m[st] <= 1'b0;
+                grp_last_m[st]  <= 1'b0;
+                row_first_m[st] <= 1'b0;
+                row_last_m[st]  <= 1'b0;
+            end
+        end else begin
+            v_m[0]         <= v_a0;
+            is_int4_m[0]   <= is_int4_a0;
+            scale_m[0]     <= scale_a0;
+            row_idx_m[0]   <= row_idx_a0;
+            m_m[0]         <= m_a0;
+            s_m[0]         <= s_a0;
+            grp_idx_m[0]   <= grp_idx_a0;
+            grp_first_m[0] <= grp_first_a0;
+            grp_last_m[0]  <= grp_last_a0;
+            row_first_m[0] <= row_first_a0;
+            row_last_m[0]  <= row_last_a0;
+
+            for (st = 1; st < 3; st = st + 1) begin
+                v_m[st]         <= v_m[st-1];
+                is_int4_m[st]   <= is_int4_m[st-1];
+                scale_m[st]     <= scale_m[st-1];
+                row_idx_m[st]   <= row_idx_m[st-1];
+                m_m[st]         <= m_m[st-1];
+                s_m[st]         <= s_m[st-1];
+                grp_idx_m[st]   <= grp_idx_m[st-1];
+                grp_first_m[st] <= grp_first_m[st-1];
+                grp_last_m[st]  <= grp_last_m[st-1];
+                row_first_m[st] <= row_first_m[st-1];
+                row_last_m[st]  <= row_last_m[st-1];
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // Stage s1: group sum accumulation
+    // ------------------------------------------------------------------------
+    reg signed [31:0] gsum_r [0:NVEC-1];
+    reg signed [31:0] gs_s1  [0:NVEC-1];
+    reg               v_s1;
+    reg               is_int4_s1;
+    reg [7:0]         scale_s1;
+    reg               emit_term_s1;
+    reg               acc_first_s1;
+    reg               acc_last_s1;
+    reg [15:0]        row_idx_s1;
+    reg signed [31:0] m_s1;
+    reg [31:0]        s_s1;
+
+    integer v;
+    reg signed [31:0] sum_ext;
+    reg signed [31:0] next_gsum;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            v_s1         <= 1'b0;
+            is_int4_s1   <= 1'b0;
+            scale_s1     <= 8'd0;
+            emit_term_s1 <= 1'b0;
+            acc_first_s1 <= 1'b0;
+            acc_last_s1  <= 1'b0;
+            row_idx_s1   <= 16'd0;
+            m_s1         <= 32'sd0;
+            s_s1         <= 32'd0;
+            for (v = 0; v < NVEC; v = v + 1) begin
+                gsum_r[v] <= 32'sd0;
+                gs_s1[v]  <= 32'sd0;
+            end
+        end else begin
+            v_s1 <= mac_valid[0];
+            if (mac_valid[0]) begin
+                is_int4_s1   <= is_int4_m[2];
+                scale_s1     <= scale_m[2];
+                emit_term_s1 <= !is_int4_m[2] || grp_last_m[2];
+                acc_first_s1 <= is_int4_m[2] ? (grp_idx_m[2] == 6'd0) : row_first_m[2];
+                acc_last_s1  <= row_last_m[2];
+                row_idx_s1   <= row_idx_m[2];
+                m_s1         <= m_m[2];
+                s_s1         <= s_m[2];
+
+                for (v = 0; v < NVEC; v = v + 1) begin
+                    sum_ext   = {{10{mac_sum[v][21]}}, mac_sum[v]};
+                    next_gsum = (is_int4_m[2] && !grp_first_m[2]) ? (gsum_r[v] + sum_ext) : sum_ext;
+                    if (is_int4_m[2]) begin
+                        gsum_r[v] <= next_gsum;
+                    end
+                    gs_s1[v] <= next_gsum;
+                end
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // Stage s2: optional unsigned uint8 group-scale multiply
+    // ------------------------------------------------------------------------
+    reg signed [31:0] prod_s2 [0:NVEC-1];
+    reg               v_s2;
+    reg               acc_first_s2;
+    reg               acc_last_s2;
+    reg [15:0]        row_idx_s2;
+    reg signed [31:0] m_s2;
+    reg [31:0]        s_s2;
+
+    reg signed [40:0] scaled_tmp;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            v_s2         <= 1'b0;
+            acc_first_s2 <= 1'b0;
+            acc_last_s2  <= 1'b0;
+            row_idx_s2   <= 16'd0;
+            m_s2         <= 32'sd0;
+            s_s2         <= 32'd0;
+            for (v = 0; v < NVEC; v = v + 1) begin
+                prod_s2[v] <= 32'sd0;
+            end
+        end else begin
+            v_s2 <= v_s1 && emit_term_s1;
+            if (v_s1 && emit_term_s1) begin
+                acc_first_s2 <= acc_first_s1;
+                acc_last_s2  <= acc_last_s1;
+                row_idx_s2   <= row_idx_s1;
+                m_s2         <= m_s1;
+                s_s2         <= s_s1;
+                for (v = 0; v < NVEC; v = v + 1) begin
+                    if (is_int4_s1) begin
+                        scaled_tmp = gs_s1[v] * $signed({1'b0, scale_s1});
+                        prod_s2[v] <= scaled_tmp[31:0];
+                    end else begin
+                        prod_s2[v] <= gs_s1[v];
+                    end
+                end
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // Stage s3: int32 accumulation and row emit
+    // ------------------------------------------------------------------------
+    reg signed [31:0] acc_r [0:NVEC-1];
+    reg signed [31:0] acc_next;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            row_out_valid_o <= 1'b0;
+            row_out_acc_o   <= {(NVEC*32){1'b0}};
+            row_out_m_o     <= 32'sd0;
+            row_out_s_o     <= 32'd0;
+            row_out_idx_o   <= 16'd0;
+            for (v = 0; v < NVEC; v = v + 1) begin
+                acc_r[v] <= 32'sd0;
+            end
+        end else begin
+            row_out_valid_o <= 1'b0;
+            if (v_s2) begin
+                for (v = 0; v < NVEC; v = v + 1) begin
+                    acc_next = (acc_first_s2 ? 32'sd0 : acc_r[v]) + prod_s2[v];
+                    acc_r[v] <= acc_next;
+                    row_out_acc_o[32*v +: 32] <= acc_next;
+                end
+                if (acc_last_s2) begin
+                    row_out_valid_o <= 1'b1;
+                    row_out_m_o     <= m_s2;
+                    row_out_s_o     <= s_s2;
+                    row_out_idx_o   <= row_idx_s2;
+                end
+            end
+        end
+    end
+
+    assign busy_o = feed_valid_i || v_a0 || (v_m != 3'd0) || v_s1 || v_s2 || row_out_valid_o;
+
+endmodule

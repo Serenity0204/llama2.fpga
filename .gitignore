@@ -8,4 +8,5 @@ Platform/sw/__pycache__/
 Platform/hw/srcs/sources_1/bd/MMIO/ipshared/
 vivado*.jou
 vivado*.log
+clockInfo.txt
 env/

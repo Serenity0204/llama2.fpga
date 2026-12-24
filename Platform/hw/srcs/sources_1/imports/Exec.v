@@ -70,6 +70,8 @@ module Exec(
     ,input [4:0] WB_rd_i
     ,input WB_reg_wr_en_i
     ,input [31:0] wb_data_i
+    ,input [1:0] fwd_sel1_i
+    ,input [1:0] fwd_sel2_i
 //=================================
     // output
     // data
@@ -115,6 +117,8 @@ module Exec(
     ,output wire [31:0] mem_data_wr_o
     // cacheable-address classification, computed here instead of MEM.v (Phase 1 roadmap)
     ,output wire         mem_cacheable_o
+    // fast-path eligibility (plain aligned cacheable ld/st), registered into EX_MEM_Reg
+    ,output wire         mem_fast_elig_o
 
     // MUL/DIV
     ,output wire is_MUL_DIV_o
@@ -205,15 +209,11 @@ PipelineRegister #(.WIDTH(2))  reg_bypass_sel (.clk(clk), .rst_n(rst_n), .clear(
 PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(fetch_invalid_i), .data_o(fetch_invalid_o));
 
 
-// Forwarding
+// Pre-registered forwarding selects (computed at ID->EX edge in Backend_top)
 wire [1:0] EX_fwd1_sel;
 wire [1:0] EX_fwd2_sel;
-ForwardUnit m_Forward(
-    .EX_rs1(rs1_o), .EX_rs2(rs2_o), .EX_rs3(rs3_o),
-    .MEM_rd(MEM_rd_i), .MEM_reg_wr_en(MEM_reg_wr_en_i),
-    .WB_rd(WB_rd_i),   .WB_reg_wr_en(WB_reg_wr_en_i),
-    .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
-);
+PipelineRegister #(.WIDTH(2)) reg_fwd_sel1 (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(fwd_sel1_i), .data_o(EX_fwd1_sel));
+PipelineRegister #(.WIDTH(2)) reg_fwd_sel2 (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(fwd_sel2_i), .data_o(EX_fwd2_sel));
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;
@@ -320,6 +320,11 @@ assign mem_addr_o = reg_fwd_data1_o + imm_o;
 localparam [31:0] D_ADDR_MIN = 32'h6000_0000;
 localparam [31:0] D_ADDR_MAX = 32'hFFFF_FFFF;
 assign mem_cacheable_o = (mem_addr_o >= D_ADDR_MIN) && (mem_addr_o <= D_ADDR_MAX);
+
+wire is_plain_ldst_ex     = mem_rd_en_o | mem_wr_en_o;
+wire is_unaligned_half_ex = (mem_addr_o[1:0] == 2'b11) & (mem_ctrl_o[2:0] == 3'b010);
+wire is_unaligned_word_ex = (mem_addr_o[1:0] != 2'b00) & (mem_ctrl_o[2:0] == 3'b100);
+assign mem_fast_elig_o = is_plain_ldst_ex & mem_cacheable_o & ~(is_unaligned_half_ex | is_unaligned_word_ex);
 
 reg [31:0] mem_data_wr_r;
 reg [ 3:0] mem_mask_r;

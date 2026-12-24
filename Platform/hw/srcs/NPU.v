@@ -1,147 +1,583 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Company: 
-// Engineer: 
-// 
-// Create Date: 2025/09/21 19:38:15
-// Design Name: 
-// Module Name: dcache_axiBus_bridge
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
-// Description: 
-// 
-// Dependencies: 
-// 
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
-// 
+// Single-clock synchronous NPU top-level (Phase 4.1).
+//
+// Pure structural wiring connecting:
+//   - npu_cmd_decode, npu_regfile, npu_dispatcher, npu_perf_cnt
+//   - axi_rd_dma, axi_wr_dma, axi_dma_arbiter
+//   - act_sram (32 KiB), act_sram_arbiter
+//   - sys_unit (funct3 = 7)
+//   - linear_unit (funct3 = 4)
+//   - attn_unit (funct3 = 6)
+//
+// Preserves the exact top-level port list & Xilinx interface attributes.
 //////////////////////////////////////////////////////////////////////////////////
 
-
 module NPU (
-    input clk,
-    input rst_n,
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF M_AXI, ASSOCIATED_RESET rst_n" *)
+    input  wire         clk,
+    (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 rst_n RST" *)
+    (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
+    input  wire         rst_n,
 
-    // CPU Interface //
-    input      [31:0] rs1_i,
-    input      [31:0] rs2_i,
-    output reg [31:0] NPU_out,
-    input             NPU_start,
-    output reg        NPU_done,
+    // CUSTOM-0 CPU interface
+    input  wire [31:0]  rs1_i,
+    input  wire [31:0]  rs2_i,
+    output wire [31:0]  NPU_out,
+    input  wire         NPU_start,
+    output wire         NPU_done,
+    input  wire [3:0]   funct3_i,
+    input  wire [31:0]  funct7_i,
 
-    input [ 3:0] funct3_i,
-    input [31:0] funct7_i,
-
-    // AXI4 Master Interface (M_AXI) //
-    // AW Channel
-    //output  [3:0] M_AXI_AWID,
-    output reg [31:0] M_AXI_AWADDR,
-    output [7:0] M_AXI_AWLEN,
-    output [2:0] M_AXI_AWSIZE,
-    output [1:0] M_AXI_AWBURST,
-    output M_AXI_AWLOCK,
-    output [3:0] M_AXI_AWCACHE,
-    output [2:0] M_AXI_AWPROT,
-    output [3:0] M_AXI_AWQOS,
-    output [15:0] M_AXI_AWUSER,
-    output reg M_AXI_AWVALID,
-    input M_AXI_AWREADY,
-    // W Channel
-    output reg [31:0] M_AXI_WDATA,
-    output [3:0] M_AXI_WSTRB,
-    output reg M_AXI_WLAST,
-    output reg M_AXI_WVALID,
-    input M_AXI_WREADY,
-
-    // B Channel
-    //input [3:0] M_AXI_BID,
-    input [1:0] M_AXI_BRESP,
-    //input [15:0] M_AXI_BUSER,
-    input M_AXI_BVALID,
-    output M_AXI_BREADY,
-
-    // AR Channel
-    //output  [3:0] M_AXI_ARID,
-    output reg [31:0] M_AXI_ARADDR,
-    output [7:0] M_AXI_ARLEN,
-    output [2:0] M_AXI_ARSIZE,
-    output [1:0] M_AXI_ARBURST,
-    output M_AXI_ARLOCK,
-    output [3:0] M_AXI_ARCACHE,
-    output [2:0] M_AXI_ARPROT,
-    output [3:0] M_AXI_ARQOS,
-    output [15:0] M_AXI_ARUSER,
-    output reg M_AXI_ARVALID,
-    input M_AXI_ARREADY,
-
-    // R Channel
-    input [3:0] M_AXI_RID,
-    input [31:0] M_AXI_RDATA,
-    input [1:0] M_AXI_RRESP,
-    input M_AXI_RLAST,
-    input M_AXI_RVALID,
-    output M_AXI_RREADY
+    // 128-bit AXI4 master interface
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWADDR" *)
+    (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME M_AXI, PROTOCOL AXI4, DATA_WIDTH 128, ID_WIDTH 4, AWUSER_WIDTH 16, ARUSER_WIDTH 16, NUM_READ_OUTSTANDING 8, NUM_WRITE_OUTSTANDING 8, MAX_BURST_LENGTH 64, HAS_REGION 0" *)
+    output wire [31:0]  M_AXI_AWADDR,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWLEN" *)
+    output wire [7:0]   M_AXI_AWLEN,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWSIZE" *)
+    output wire [2:0]   M_AXI_AWSIZE,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWBURST" *)
+    output wire [1:0]   M_AXI_AWBURST,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWLOCK" *)
+    output wire         M_AXI_AWLOCK,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWCACHE" *)
+    output wire [3:0]   M_AXI_AWCACHE,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWPROT" *)
+    output wire [2:0]   M_AXI_AWPROT,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWQOS" *)
+    output wire [3:0]   M_AXI_AWQOS,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWUSER" *)
+    output wire [15:0]  M_AXI_AWUSER,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWVALID" *)
+    output wire         M_AXI_AWVALID,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWREADY" *)
+    input  wire         M_AXI_AWREADY,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI WDATA" *)
+    output wire [127:0] M_AXI_WDATA,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI WSTRB" *)
+    output wire [15:0]  M_AXI_WSTRB,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI WLAST" *)
+    output wire         M_AXI_WLAST,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI WVALID" *)
+    output wire         M_AXI_WVALID,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI WREADY" *)
+    input  wire         M_AXI_WREADY,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI BRESP" *)
+    input  wire [1:0]   M_AXI_BRESP,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI BVALID" *)
+    input  wire         M_AXI_BVALID,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI BREADY" *)
+    output wire         M_AXI_BREADY,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARADDR" *)
+    output wire [31:0]  M_AXI_ARADDR,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARLEN" *)
+    output wire [7:0]   M_AXI_ARLEN,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARSIZE" *)
+    output wire [2:0]   M_AXI_ARSIZE,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARBURST" *)
+    output wire [1:0]   M_AXI_ARBURST,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARLOCK" *)
+    output wire         M_AXI_ARLOCK,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARCACHE" *)
+    output wire [3:0]   M_AXI_ARCACHE,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARPROT" *)
+    output wire [2:0]   M_AXI_ARPROT,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARQOS" *)
+    output wire [3:0]   M_AXI_ARQOS,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARUSER" *)
+    output wire [15:0]  M_AXI_ARUSER,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARVALID" *)
+    output wire         M_AXI_ARVALID,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI ARREADY" *)
+    input  wire         M_AXI_ARREADY,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI RID" *)
+    input  wire [3:0]   M_AXI_RID,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI RDATA" *)
+    input  wire [127:0] M_AXI_RDATA,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI RRESP" *)
+    input  wire [1:0]   M_AXI_RRESP,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI RLAST" *)
+    input  wire         M_AXI_RLAST,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI RVALID" *)
+    input  wire         M_AXI_RVALID,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI RREADY" *)
+    output wire         M_AXI_RREADY
 );
-    assign M_AXI_AWLEN   = 8'h00;
-    assign M_AXI_AWSIZE  = 3'b010;
-    assign M_AXI_AWBURST = 2'b01;
-    assign M_AXI_AWLOCK  = 1'b0;
-    assign M_AXI_AWCACHE = 4'b0011;
-    assign M_AXI_AWPROT  = 3'b000;
-    assign M_AXI_AWQOS   = 4'b0000;
-    assign M_AXI_AWUSER  = 16'h0000;
-    assign M_AXI_WSTRB   = 4'b1111;
-    assign M_AXI_BREADY  = 1'b1;
 
-    assign M_AXI_ARLEN   = 8'h00;
-    assign M_AXI_ARSIZE  = 3'b010;
-    assign M_AXI_ARBURST = 2'b01;
-    assign M_AXI_ARLOCK  = 1'b0;
-    assign M_AXI_ARCACHE = 4'b0011;
-    assign M_AXI_ARPROT  = 3'b000;
-    assign M_AXI_ARQOS   = 4'b0000;
-    assign M_AXI_ARUSER  = 16'h0000;
-    assign M_AXI_RREADY  = 1'b1;
+    localparam integer NVEC   = 4;
+    localparam integer ACT_KB = 32;
+    localparam integer ACT_AW = 11;
 
-    localparam STATE_IDLE = 3'd0;
-    localparam STATE_COMP = 3'd1;
-    localparam STATE_DONE = 3'd2;
+    // ------------------------------------------------------------------------
+    // Command decode, regfile, dispatcher, performance counters
+    // ------------------------------------------------------------------------
+    wire        dec_is_scalar, dec_is_arg_wr, dec_is_run, dec_is_bad_cmd;
+    wire [3:0]  dec_arg_idx;
+    wire [2:0]  dec_unit_sel;
+    wire [5:0]  dec_op;
 
-    reg [2:0] state_r;
+    wire [63:0] arg0, arg1, arg2;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            state_r  <= STATE_IDLE;
-            NPU_out  <= 32'd0;
-            NPU_done <= 1'b0;
-        end else begin
-            NPU_done <= 1'b0;
-            case (state_r)
-                STATE_IDLE: begin
-                    NPU_done <= 1'b0;
-                    if (NPU_start) begin
-                        if (funct3_i[2:0] == 3'b000) begin
-                            state_r <= STATE_COMP;
-                        end else begin
-                            state_r <= STATE_DONE;
-                        end
-                    end
-                end
+    wire        sys_start, lin_start, attn_start;
+    wire [5:0]  cmd_op;
+    wire [31:0] cmd_rs1, cmd_rs2;
+    wire [2:0]  active_unit;
+    wire        unit_busy;
 
-                STATE_COMP: begin
-                    NPU_out <= rs1_i + rs2_i + funct7_i;
-                    state_r <= STATE_DONE;
-                end
+    wire        sys_done, lin_done, attn_done;
+    wire [31:0] sys_result, lin_result, attn_result;
 
-                STATE_DONE: begin
-                    NPU_done <= 1'b1;
-                    state_r  <= STATE_IDLE;
-                end
+    wire        cnt_clear;
+    wire [31:0] cnt_busy, cnt_rd_beats, cnt_rd_stalls, cnt_wr_beats;
 
-                default: state_r <= STATE_IDLE;
-            endcase
-        end
-    end
+    npu_cmd_decode u_cmd_decode (
+        .funct3_i    (funct3_i),
+        .funct7_i    (funct7_i),
+        .is_scalar_o (dec_is_scalar),
+        .is_arg_wr_o (dec_is_arg_wr),
+        .arg_idx_o   (dec_arg_idx),
+        .is_run_o    (dec_is_run),
+        .unit_sel_o  (dec_unit_sel),
+        .op_o        (dec_op),
+        .is_bad_cmd_o(dec_is_bad_cmd)
+    );
+
+    npu_regfile u_regfile (
+        .clk    (clk),
+        .rst_n  (rst_n),
+        .wr_en  (NPU_start && !unit_busy && dec_is_arg_wr),
+        .wr_idx (dec_arg_idx),
+        .wr_data({rs2_i, rs1_i}),
+        .arg0_o (arg0),
+        .arg1_o (arg1),
+        .arg2_o (arg2)
+    );
+
+    npu_dispatcher u_dispatcher (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .npu_start_i  (NPU_start),
+        .rs1_i        (rs1_i),
+        .rs2_i        (rs2_i),
+        .funct7_i     (funct7_i),
+        .is_scalar_i  (dec_is_scalar),
+        .is_arg_wr_i  (dec_is_arg_wr),
+        .is_run_i     (dec_is_run),
+        .unit_sel_i   (dec_unit_sel),
+        .op_i         (dec_op),
+        .is_bad_cmd_i (dec_is_bad_cmd),
+        .sys_start_o  (sys_start),
+        .lin_start_o  (lin_start),
+        .attn_start_o (attn_start),
+        .cmd_op_o     (cmd_op),
+        .cmd_rs1_o    (cmd_rs1),
+        .cmd_rs2_o    (cmd_rs2),
+        .sys_done_i   (sys_done),
+        .sys_result_i (sys_result),
+        .lin_done_i   (lin_done),
+        .lin_result_i (lin_result),
+        .attn_done_i  (attn_done),
+        .attn_result_i(attn_result),
+        .active_unit_o(active_unit),
+        .busy_o       (unit_busy),
+        .npu_done_o   (NPU_done),
+        .npu_out_o    (NPU_out)
+    );
+
+    // ------------------------------------------------------------------------
+    // DMA engines & arbiter
+    // ------------------------------------------------------------------------
+    wire         rd_cmd_valid, rd_cmd_ready, rd_out_valid, rd_out_ready;
+    wire [31:0]  rd_cmd_addr, rd_cmd_row_stride;
+    wire [23:0]  rd_cmd_row_beats;
+    wire [15:0]  rd_cmd_num_rows;
+    wire [127:0] rd_out_data;
+    wire         rd_busy, rd_axi_active, rd_err;
+
+    wire         wr_cmd_valid, wr_cmd_ready, wr_in_valid, wr_in_ready;
+    wire [31:0]  wr_cmd_addr;
+    wire [23:0]  wr_cmd_total_beats;
+    wire [127:0] wr_in_data;
+    wire [15:0]  wr_in_strb;
+    wire         wr_busy, wr_err;
+
+    // Unit DMA client wires
+    wire         sys_rd_cmd_valid, sys_rd_out_ready;
+    wire [31:0]  sys_rd_cmd_addr, sys_rd_cmd_row_stride;
+    wire [23:0]  sys_rd_cmd_row_beats;
+    wire [15:0]  sys_rd_cmd_num_rows;
+    wire         sys_wr_cmd_valid, sys_wr_in_valid;
+    wire [31:0]  sys_wr_cmd_addr;
+    wire [23:0]  sys_wr_cmd_total_beats;
+    wire [127:0] sys_wr_in_data;
+    wire [15:0]  sys_wr_in_strb;
+
+    wire         lin_rd_cmd_valid, lin_rd_out_ready;
+    wire [31:0]  lin_rd_cmd_addr, lin_rd_cmd_row_stride;
+    wire [23:0]  lin_rd_cmd_row_beats;
+    wire [15:0]  lin_rd_cmd_num_rows;
+    wire         lin_wr_cmd_valid, lin_wr_in_valid;
+    wire [31:0]  lin_wr_cmd_addr;
+    wire [23:0]  lin_wr_cmd_total_beats;
+    wire [127:0] lin_wr_in_data;
+    wire [15:0]  lin_wr_in_strb;
+
+    wire         attn_rd_cmd_valid, attn_rd_out_ready;
+    wire [31:0]  attn_rd_cmd_addr, attn_rd_cmd_row_stride;
+    wire [23:0]  attn_rd_cmd_row_beats;
+    wire [15:0]  attn_rd_cmd_num_rows;
+    wire         attn_wr_cmd_valid, attn_wr_in_valid;
+    wire [31:0]  attn_wr_cmd_addr;
+    wire [23:0]  attn_wr_cmd_total_beats;
+    wire [127:0] attn_wr_in_data;
+    wire [15:0]  attn_wr_in_strb;
+
+    npu_perf_cnt u_perf_cnt (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .clear_i        (cnt_clear),
+        .unit_busy_i    (unit_busy),
+        .rd_dma_busy_i  (rd_axi_active),
+        .rd_beat_i      (M_AXI_RVALID && M_AXI_RREADY),
+        .wr_beat_i      (M_AXI_WVALID && M_AXI_WREADY),
+        .cnt_busy_o     (cnt_busy),
+        .cnt_rd_beats_o (cnt_rd_beats),
+        .cnt_rd_stalls_o(cnt_rd_stalls),
+        .cnt_wr_beats_o (cnt_wr_beats)
+    );
+
+    axi_dma_arbiter u_dma_arb (
+        .active_unit           (active_unit),
+        .sys_rd_cmd_valid      (sys_rd_cmd_valid),
+        .sys_rd_cmd_addr       (sys_rd_cmd_addr),
+        .sys_rd_cmd_row_beats  (sys_rd_cmd_row_beats),
+        .sys_rd_cmd_row_stride (sys_rd_cmd_row_stride),
+        .sys_rd_cmd_num_rows   (sys_rd_cmd_num_rows),
+        .sys_rd_out_ready      (sys_rd_out_ready),
+        .lin_rd_cmd_valid      (lin_rd_cmd_valid),
+        .lin_rd_cmd_addr       (lin_rd_cmd_addr),
+        .lin_rd_cmd_row_beats  (lin_rd_cmd_row_beats),
+        .lin_rd_cmd_row_stride (lin_rd_cmd_row_stride),
+        .lin_rd_cmd_num_rows   (lin_rd_cmd_num_rows),
+        .lin_rd_out_ready      (lin_rd_out_ready),
+        .attn_rd_cmd_valid     (attn_rd_cmd_valid),
+        .attn_rd_cmd_addr      (attn_rd_cmd_addr),
+        .attn_rd_cmd_row_beats (attn_rd_cmd_row_beats),
+        .attn_rd_cmd_row_stride(attn_rd_cmd_row_stride),
+        .attn_rd_cmd_num_rows  (attn_rd_cmd_num_rows),
+        .attn_rd_out_ready     (attn_rd_out_ready),
+        .rd_cmd_valid          (rd_cmd_valid),
+        .rd_cmd_addr           (rd_cmd_addr),
+        .rd_cmd_row_beats      (rd_cmd_row_beats),
+        .rd_cmd_row_stride     (rd_cmd_row_stride),
+        .rd_cmd_num_rows       (rd_cmd_num_rows),
+        .rd_out_ready          (rd_out_ready),
+        .sys_wr_cmd_valid      (sys_wr_cmd_valid),
+        .sys_wr_cmd_addr       (sys_wr_cmd_addr),
+        .sys_wr_cmd_total_beats(sys_wr_cmd_total_beats),
+        .sys_wr_in_valid       (sys_wr_in_valid),
+        .sys_wr_in_data        (sys_wr_in_data),
+        .sys_wr_in_strb        (sys_wr_in_strb),
+        .lin_wr_cmd_valid      (lin_wr_cmd_valid),
+        .lin_wr_cmd_addr       (lin_wr_cmd_addr),
+        .lin_wr_cmd_total_beats(lin_wr_cmd_total_beats),
+        .lin_wr_in_valid       (lin_wr_in_valid),
+        .lin_wr_in_data        (lin_wr_in_data),
+        .lin_wr_in_strb        (lin_wr_in_strb),
+        .attn_wr_cmd_valid     (attn_wr_cmd_valid),
+        .attn_wr_cmd_addr      (attn_wr_cmd_addr),
+        .attn_wr_cmd_total_beats(attn_wr_cmd_total_beats),
+        .attn_wr_in_valid      (attn_wr_in_valid),
+        .attn_wr_in_data       (attn_wr_in_data),
+        .attn_wr_in_strb       (attn_wr_in_strb),
+        .wr_cmd_valid          (wr_cmd_valid),
+        .wr_cmd_addr           (wr_cmd_addr),
+        .wr_cmd_total_beats    (wr_cmd_total_beats),
+        .wr_in_valid           (wr_in_valid),
+        .wr_in_data            (wr_in_data),
+        .wr_in_strb            (wr_in_strb)
+    );
+
+    axi_rd_dma #(
+        .MAX_BURST      (64),
+        .MAX_OUTSTANDING(8),
+        .FIFO_DEPTH     (16)
+    ) u_rd_dma (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .cmd_valid     (rd_cmd_valid),
+        .cmd_ready     (rd_cmd_ready),
+        .cmd_addr      (rd_cmd_addr),
+        .cmd_row_beats (rd_cmd_row_beats),
+        .cmd_row_stride(rd_cmd_row_stride),
+        .cmd_num_rows  (rd_cmd_num_rows),
+        .out_valid     (rd_out_valid),
+        .out_data      (rd_out_data),
+        .out_ready     (rd_out_ready),
+        .busy_o        (rd_busy),
+        .axi_active_o  (rd_axi_active),
+        .err_o         (rd_err),
+        .M_AXI_ARADDR  (M_AXI_ARADDR),
+        .M_AXI_ARLEN   (M_AXI_ARLEN),
+        .M_AXI_ARSIZE  (M_AXI_ARSIZE),
+        .M_AXI_ARBURST (M_AXI_ARBURST),
+        .M_AXI_ARLOCK  (M_AXI_ARLOCK),
+        .M_AXI_ARCACHE (M_AXI_ARCACHE),
+        .M_AXI_ARPROT  (M_AXI_ARPROT),
+        .M_AXI_ARQOS   (M_AXI_ARQOS),
+        .M_AXI_ARUSER  (M_AXI_ARUSER),
+        .M_AXI_ARVALID (M_AXI_ARVALID),
+        .M_AXI_ARREADY (M_AXI_ARREADY),
+        .M_AXI_RID     (M_AXI_RID),
+        .M_AXI_RDATA   (M_AXI_RDATA),
+        .M_AXI_RRESP   (M_AXI_RRESP),
+        .M_AXI_RLAST   (M_AXI_RLAST),
+        .M_AXI_RVALID  (M_AXI_RVALID),
+        .M_AXI_RREADY  (M_AXI_RREADY)
+    );
+
+    axi_wr_dma #(
+        .MAX_BURST      (16),
+        .MAX_OUTSTANDING(8),
+        .FIFO_DEPTH     (16)
+    ) u_wr_dma (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .cmd_valid      (wr_cmd_valid),
+        .cmd_ready      (wr_cmd_ready),
+        .cmd_addr       (wr_cmd_addr),
+        .cmd_total_beats(wr_cmd_total_beats),
+        .in_valid       (wr_in_valid),
+        .in_ready       (wr_in_ready),
+        .in_data        (wr_in_data),
+        .in_strb        (wr_in_strb),
+        .busy_o         (wr_busy),
+        .err_o          (wr_err),
+        .M_AXI_AWADDR   (M_AXI_AWADDR),
+        .M_AXI_AWLEN    (M_AXI_AWLEN),
+        .M_AXI_AWSIZE   (M_AXI_AWSIZE),
+        .M_AXI_AWBURST  (M_AXI_AWBURST),
+        .M_AXI_AWLOCK   (M_AXI_AWLOCK),
+        .M_AXI_AWCACHE  (M_AXI_AWCACHE),
+        .M_AXI_AWPROT   (M_AXI_AWPROT),
+        .M_AXI_AWQOS    (M_AXI_AWQOS),
+        .M_AXI_AWUSER   (M_AXI_AWUSER),
+        .M_AXI_AWVALID  (M_AXI_AWVALID),
+        .M_AXI_AWREADY  (M_AXI_AWREADY),
+        .M_AXI_WDATA    (M_AXI_WDATA),
+        .M_AXI_WSTRB    (M_AXI_WSTRB),
+        .M_AXI_WLAST    (M_AXI_WLAST),
+        .M_AXI_WVALID   (M_AXI_WVALID),
+        .M_AXI_WREADY   (M_AXI_WREADY),
+        .M_AXI_BRESP    (M_AXI_BRESP),
+        .M_AXI_BVALID   (M_AXI_BVALID),
+        .M_AXI_BREADY   (M_AXI_BREADY)
+    );
+
+    // ------------------------------------------------------------------------
+    // Activation SRAM (32 KiB) & arbiter
+    // ------------------------------------------------------------------------
+    wire              sram_wr_en, sram_rd_en;
+    wire [ACT_AW-1:0] sram_wr_addr, sram_rd_addr;
+    wire [127:0]      sram_wr_data, sram_rd_data;
+    wire [15:0]       sram_wr_strb;
+
+    wire              sys_sram_wr_en, sys_sram_rd_en;
+    wire [ACT_AW-1:0] sys_sram_wr_addr, sys_sram_rd_addr;
+    wire [127:0]      sys_sram_wr_data;
+    wire [15:0]       sys_sram_wr_strb;
+
+    wire              lin_sram_wr_en, lin_sram_rd_en;
+    wire [ACT_AW-1:0] lin_sram_wr_addr, lin_sram_rd_addr;
+    wire [127:0]      lin_sram_wr_data;
+    wire [15:0]       lin_sram_wr_strb;
+
+    wire              attn_sram_wr_en, attn_sram_rd_en;
+    wire [ACT_AW-1:0] attn_sram_wr_addr, attn_sram_rd_addr;
+    wire [127:0]      attn_sram_wr_data;
+    wire [15:0]       attn_sram_wr_strb;
+
+    act_sram_arbiter #(
+        .AW(ACT_AW)
+    ) u_sram_arb (
+        .active_unit (active_unit),
+        .sys_wr_en   (sys_sram_wr_en),
+        .sys_wr_addr (sys_sram_wr_addr),
+        .sys_wr_data (sys_sram_wr_data),
+        .sys_wr_strb (sys_sram_wr_strb),
+        .sys_rd_en   (sys_sram_rd_en),
+        .sys_rd_addr (sys_sram_rd_addr),
+        .lin_wr_en   (lin_sram_wr_en),
+        .lin_wr_addr (lin_sram_wr_addr),
+        .lin_wr_data (lin_sram_wr_data),
+        .lin_wr_strb (lin_sram_wr_strb),
+        .lin_rd_en   (lin_sram_rd_en),
+        .lin_rd_addr (lin_sram_rd_addr),
+        .attn_wr_en  (attn_sram_wr_en),
+        .attn_wr_addr(attn_sram_wr_addr),
+        .attn_wr_data(attn_sram_wr_data),
+        .attn_wr_strb(attn_sram_wr_strb),
+        .attn_rd_en  (attn_sram_rd_en),
+        .attn_rd_addr(attn_sram_rd_addr),
+        .sram_wr_en  (sram_wr_en),
+        .sram_wr_addr(sram_wr_addr),
+        .sram_wr_data(sram_wr_data),
+        .sram_wr_strb(sram_wr_strb),
+        .sram_rd_en  (sram_rd_en),
+        .sram_rd_addr(sram_rd_addr)
+    );
+
+    act_sram #(
+        .AW(ACT_AW)
+    ) u_act_sram (
+        .clk    (clk),
+        .wr_en  (sram_wr_en),
+        .wr_addr(sram_wr_addr),
+        .wr_data(sram_wr_data),
+        .wr_strb(sram_wr_strb),
+        .rd_en  (sram_rd_en),
+        .rd_addr(sram_rd_addr),
+        .rd_data(sram_rd_data)
+    );
+
+    // ------------------------------------------------------------------------
+    // Execution units
+    // ------------------------------------------------------------------------
+    sys_unit #(
+        .NVEC  (NVEC),
+        .ACT_KB(ACT_KB),
+        .ACT_AW(ACT_AW)
+    ) u_sys (
+        .clk                 (clk),
+        .rst_n               (rst_n),
+        .start_i             (sys_start),
+        .op_i                (cmd_op),
+        .rs1_i               (cmd_rs1),
+        .rs2_i               (cmd_rs2),
+        .done_o              (sys_done),
+        .result_o            (sys_result),
+        .cnt_clear_o         (cnt_clear),
+        .cnt_busy_i          (cnt_busy),
+        .cnt_rd_beats_i      (cnt_rd_beats),
+        .cnt_rd_stalls_i     (cnt_rd_stalls),
+        .cnt_wr_beats_i      (cnt_wr_beats),
+        .rd_cmd_valid_o      (sys_rd_cmd_valid),
+        .rd_cmd_ready_i      (rd_cmd_ready),
+        .rd_cmd_addr_o       (sys_rd_cmd_addr),
+        .rd_cmd_row_beats_o  (sys_rd_cmd_row_beats),
+        .rd_cmd_row_stride_o (sys_rd_cmd_row_stride),
+        .rd_cmd_num_rows_o   (sys_rd_cmd_num_rows),
+        .rd_out_valid_i      (rd_out_valid),
+        .rd_out_data_i       (rd_out_data),
+        .rd_out_ready_o      (sys_rd_out_ready),
+        .rd_busy_i           (rd_busy),
+        .rd_err_i            (rd_err),
+        .wr_cmd_valid_o      (sys_wr_cmd_valid),
+        .wr_cmd_ready_i      (wr_cmd_ready),
+        .wr_cmd_addr_o       (sys_wr_cmd_addr),
+        .wr_cmd_total_beats_o(sys_wr_cmd_total_beats),
+        .wr_in_valid_o       (sys_wr_in_valid),
+        .wr_in_ready_i       (wr_in_ready),
+        .wr_in_data_o        (sys_wr_in_data),
+        .wr_in_strb_o        (sys_wr_in_strb),
+        .wr_busy_i           (wr_busy),
+        .wr_err_i            (wr_err),
+        .sram_wr_en_o        (sys_sram_wr_en),
+        .sram_wr_addr_o      (sys_sram_wr_addr),
+        .sram_wr_data_o      (sys_sram_wr_data),
+        .sram_wr_strb_o      (sys_sram_wr_strb),
+        .sram_rd_en_o        (sys_sram_rd_en),
+        .sram_rd_addr_o      (sys_sram_rd_addr),
+        .sram_rd_data_i      (sram_rd_data)
+    );
+
+    linear_unit #(
+        .NVEC  (NVEC),
+        .ACT_AW(ACT_AW)
+    ) u_linear (
+        .clk                 (clk),
+        .rst_n               (rst_n),
+        .start_i             (lin_start),
+        .op_i                (cmd_op),
+        .mode_i              (cmd_rs1),
+        .arg0_i              (arg0),
+        .arg1_i              (arg1),
+        .arg2_i              (arg2),
+        .done_o              (lin_done),
+        .result_o            (lin_result),
+        .rd_cmd_valid_o      (lin_rd_cmd_valid),
+        .rd_cmd_ready_i      (rd_cmd_ready),
+        .rd_cmd_addr_o       (lin_rd_cmd_addr),
+        .rd_cmd_row_beats_o  (lin_rd_cmd_row_beats),
+        .rd_cmd_row_stride_o (lin_rd_cmd_row_stride),
+        .rd_cmd_num_rows_o   (lin_rd_cmd_num_rows),
+        .rd_out_valid_i      (rd_out_valid),
+        .rd_out_data_i       (rd_out_data),
+        .rd_out_ready_o      (lin_rd_out_ready),
+        .rd_busy_i           (rd_busy),
+        .rd_err_i            (rd_err),
+        .wr_cmd_valid_o      (lin_wr_cmd_valid),
+        .wr_cmd_ready_i      (wr_cmd_ready),
+        .wr_cmd_addr_o       (lin_wr_cmd_addr),
+        .wr_cmd_total_beats_o(lin_wr_cmd_total_beats),
+        .wr_in_valid_o       (lin_wr_in_valid),
+        .wr_in_ready_i       (wr_in_ready),
+        .wr_in_data_o        (lin_wr_in_data),
+        .wr_in_strb_o        (lin_wr_in_strb),
+        .wr_busy_i           (wr_busy),
+        .wr_err_i            (wr_err),
+        .sram_wr_en_o        (lin_sram_wr_en),
+        .sram_wr_addr_o      (lin_sram_wr_addr),
+        .sram_wr_data_o      (lin_sram_wr_data),
+        .sram_wr_strb_o      (lin_sram_wr_strb),
+        .sram_rd_en_o        (lin_sram_rd_en),
+        .sram_rd_addr_o      (lin_sram_rd_addr),
+        .sram_rd_data_i      (sram_rd_data)
+    );
+
+    attn_unit #(
+        .ACT_AW(ACT_AW)
+    ) u_attn (
+        .clk                 (clk),
+        .rst_n               (rst_n),
+        .start_i             (attn_start),
+        .op_i                (cmd_op),
+        .rs1_i               (cmd_rs1),
+        .rs2_i               (cmd_rs2),
+        .arg0_i              (arg0),
+        .arg1_i              (arg1),
+        .done_o              (attn_done),
+        .result_o            (attn_result),
+        .rd_cmd_valid_o      (attn_rd_cmd_valid),
+        .rd_cmd_ready_i      (rd_cmd_ready),
+        .rd_cmd_addr_o       (attn_rd_cmd_addr),
+        .rd_cmd_row_beats_o  (attn_rd_cmd_row_beats),
+        .rd_cmd_row_stride_o (attn_rd_cmd_row_stride),
+        .rd_cmd_num_rows_o   (attn_rd_cmd_num_rows),
+        .rd_out_valid_i      (rd_out_valid),
+        .rd_out_data_i       (rd_out_data),
+        .rd_out_ready_o      (attn_rd_out_ready),
+        .rd_busy_i           (rd_busy),
+        .rd_err_i            (rd_err),
+        .wr_cmd_valid_o      (attn_wr_cmd_valid),
+        .wr_cmd_ready_i      (wr_cmd_ready),
+        .wr_cmd_addr_o       (attn_wr_cmd_addr),
+        .wr_cmd_total_beats_o(attn_wr_cmd_total_beats),
+        .wr_in_valid_o       (attn_wr_in_valid),
+        .wr_in_ready_i       (wr_in_ready),
+        .wr_in_data_o        (attn_wr_in_data),
+        .wr_in_strb_o        (attn_wr_in_strb),
+        .wr_busy_i           (wr_busy),
+        .wr_err_i            (wr_err),
+        .sram_wr_en_o        (attn_sram_wr_en),
+        .sram_wr_addr_o      (attn_sram_wr_addr),
+        .sram_wr_data_o      (attn_sram_wr_data),
+        .sram_wr_strb_o      (attn_sram_wr_strb),
+        .sram_rd_en_o        (attn_sram_rd_en),
+        .sram_rd_addr_o      (attn_sram_rd_addr),
+        .sram_rd_data_i      (sram_rd_data)
+    );
+
 endmodule

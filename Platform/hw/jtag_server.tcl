@@ -1,5 +1,6 @@
 open_hw_manager
 connect_hw_server -url localhost:3121
+catch {set_property PARAM.FREQUENCY 30000000 [get_hw_targets *]}
 open_hw_target
 
 set device [lindex [get_hw_devices] 0]

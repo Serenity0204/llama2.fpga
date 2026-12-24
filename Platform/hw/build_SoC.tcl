@@ -6,17 +6,16 @@ set proj_name "SoC"
 create_project ${proj_name} ./${proj_name} -part xc7a100tcsg324-1 -force
 
 # Source files
-set rtl_files [glob -nocomplain "$hw_srcs/sources_1/imports/*.v" "$hw_srcs/sources_1/imports/*.sv"]
-if {[llength $rtl_files] > 0} { add_files -norecurse $rtl_files }
-
-set rtl_files [glob -nocomplain "$hw_srcs/*.v" "$hw_srcs/*.sv"]
+set rtl_files [concat \
+    [glob -nocomplain "$hw_srcs/sources_1/imports/*.v" "$hw_srcs/sources_1/imports/*.sv"] \
+    [glob -nocomplain "$hw_srcs/NPU.v" "$hw_srcs/npu/*/*.v" "$hw_srcs/npu/*/*/*.v"] \
+]
 if {[llength $rtl_files] > 0} { add_files -norecurse $rtl_files }
 
 set ip_files [glob -nocomplain "$hw_srcs/sources_1/ip/*/*.xci"]
 if {[llength $ip_files] > 0} { add_files -norecurse $ip_files }
 
 add_files -norecurse [file normalize "$hw_srcs/sources_1/bd/MMIO/MMIO.bd"]
-add_files -norecurse [file normalize "$hw_srcs/sources_1/imports/SoC.v"]
 add_files -fileset constrs_1 [file normalize "$hw_srcs/constrs_1/new/Arty-A7-100T-Master.xdc"]
 
 # riscv_defs.v
@@ -49,28 +48,23 @@ if {[llength $locked_ips] > 0} {
     save_bd_design
 }
 
-# CPU clock setting
-set cpu_freq_mhz 70.0
-set config_file [file normalize "$root_dir/sw/app/platform_config.h"]
+source "$origin_dir/bd_unify_clk.tcl"
 
+# Read PLATFORM_CLOCK_HZ for logging (SoC runs directly off MIG ui_clk = 81.25 MHz)
+set config_file [file normalize "$root_dir/sw/common/PlatformConfig.hpp"]
 if {[file exists $config_file]} {
     set fp [open $config_file r]
     while {[gets $fp line] >= 0} {
         if {[regexp {^\s*#define\s+PLATFORM_CLOCK_HZ\s+([0-9]+)u?} $line match val]} {
-            set cpu_freq_mhz [expr {$val / 1000000.0}]
+            puts ">> \[TCL\] PLATFORM_CLOCK_HZ = $val Hz (MIG ui_clk single-domain build)"
             break
         }
     }
     close $fp
-    puts ">> \[TCL\] Successfully parsed PLATFORM_CLOCK_HZ = $val Hz ($cpu_freq_mhz MHz) from platform_config.h"
-} else {
-    puts ">> \[TCL\] WARNING: platform_config.h not found, using default $cpu_freq_mhz MHz"
 }
-
 
 set_property -dict [list \
     CONFIG.CLKOUT1_REQUESTED_OUT_FREQ 200.000 \
-    CONFIG.CLKOUT2_REQUESTED_OUT_FREQ $cpu_freq_mhz \
 ] [get_bd_cells clk_wiz_0]
 
 set elf_obj [get_files -quiet "*/bootloader.elf"]

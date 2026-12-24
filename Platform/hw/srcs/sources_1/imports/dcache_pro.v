@@ -135,10 +135,11 @@ module dcache_pro(
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
+	parameter RST_CLEAR = 11;   // post-reset walk: clear all 512 vld/dty DistributedRAM sets
 
     reg [3:0]cs, ns;
 
-	// fence.i whole-cache writeback walk state
+	// fence.i whole-cache writeback walk state (also reused by RST_CLEAR)
 	reg [8:0]walk_idx;
 	reg walk_way;
 	reg [17:0]walk_tag;
@@ -154,6 +155,8 @@ module dcache_pro(
 		end
 		else if(cs == IDLE)
 			walk_idx <= 0;
+		else if(cs == RST_CLEAR)
+			walk_idx <= walk_idx + 1;
 		else if(cs == CL_SCAN)begin
 			if(walk_dty0 | walk_dty1)begin
 				walk_way <= ~walk_dty0;
@@ -198,7 +201,7 @@ module dcache_pro(
     // state control //
     always@(posedge clk or negedge rst_n)begin //state update
         if(!rst_n)
-            cs <= IDLE;
+            cs <= RST_CLEAR;
         else
             cs <= ns;
     end
@@ -257,6 +260,7 @@ module dcache_pro(
 					else
 						ns = CL_WMEND;
 			CL_DONE: ns = IDLE;
+			RST_CLEAR: ns = (walk_idx == 9'd511) ? IDLE : RST_CLEAR;
 			default:ns = IDLE;
 		endcase
 	end
@@ -309,6 +313,10 @@ module dcache_pro(
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
+			RST_CLEAR: begin            // clear vld and dty DistributedRAM across all 512 sets after reset
+						wr_vld = 2'b11;
+						wr_dty = 2'b11;
+					end
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
                         cpu_wr = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};
@@ -367,7 +375,7 @@ module dcache_pro(
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
-		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
+		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND || cs == RST_CLEAR)begin
 			cache_tag_i = walk_tag;
 			cache_idx_i = walk_idx;
 			cache_ofs_i = 0;
@@ -421,18 +429,20 @@ module dcache_pro(
 	   end
     end
 
-	// output logic
+    // output logic
     assign dcache_rdy_o = (cs == IDLE);
     
-    // always@(posedge clk or negedge rst_n)begin
-        // if(!rst_n)
-            // data_o_sel <= 0;
-        // else 
-			// data_o_sel <= match1;
-    // end
+    always@(posedge clk or negedge rst_n)begin
+        if(!rst_n)
+            data_o_sel <= 1'b0;
+        else if(cs == IDLE && hit)
+            data_o_sel <= match1;
+        else if(cs == RECOMP)
+            data_o_sel <= lru;
+    end
     
     always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
+            cpu_data_o = data_o_sel ? cpu_data_o1 : cpu_data_o0;
     end
 	
 	always@(posedge clk or negedge rst_n)begin
