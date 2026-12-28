@@ -2,10 +2,12 @@
 
 #include <stdint.h>
 
+#include "common/Types.hpp"
+
 // ============================================================================
 // ModelConfig
 // ============================================================================
-// Architectural hyperparameters loaded from an LQI8 v4 model asset.
+// Architectural hyperparameters loaded from an LQI8 v4/v5 model asset.
 struct ModelConfig
 {
     int dim;
@@ -15,6 +17,10 @@ struct ModelConfig
     int numKvHeads;
     int vocabSize;
     int seqLen;
+    int bosTokenId = TOKEN_BOS;
+    int eosTokenId = TOKEN_EOS;
+    int altEosTokenId = -1;
+    bool highDynamicRange = false;
     int32_t normEps;
 
     int headSize() const { return this->dim / this->numHeads; }

@@ -35,6 +35,13 @@ inline int16_t sat16(int32_t x)
     return static_cast<int16_t>(x);
 }
 
+inline int32_t sat32(int64_t x)
+{
+    if (x > INT32_MAX) return INT32_MAX;
+    if (x < INT32_MIN) return INT32_MIN;
+    return static_cast<int32_t>(x);
+}
+
 // ============================================================================
 // Integer Square Root (exact floor(sqrt(x)))
 // ============================================================================

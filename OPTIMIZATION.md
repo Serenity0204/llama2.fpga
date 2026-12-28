@@ -20,19 +20,24 @@ All FPGA numbers below are measured on real **Arty A7-100T** hardware using the 
 | **81.25 MHz NPU v5** | `stories15M` | int8 | **0.081** | **33.90** | **33.44** | **3.828** | **99.7x** (TTFT 85.0x) | — |
 | **81.25 MHz NPU v5** | `stories15M-w4c4` | int4 | **0.074** | **42.05** | **41.37** | **3.094** | **123.7x** | — |
 | **81.25 MHz NPU v5** | `stories42M` | int8 | **0.193** | **14.25** | **14.05** | **9.107** | — | — |
-| **81.25 MHz NPU v5** | `stories110M` | int8 | **0.456** | **5.88** | **5.80** | **22.061** | — | **22.6x** decode / **38.4x** TTFT |
+| **81.25 MHz NPU v5** | `stories110M` | int8 (`v4`) | **0.456** | **5.88** | **5.80** | **22.061** | — | **22.6x** decode / **38.4x** TTFT |
+| **81.25 MHz NPU v5** | `Supra-50M-Instruct` | int8 (`v5` HDR) | **2.760** (40-tok Alpaca) | **8.71** | **7.13** | **14.590** (104 tok to EOS) | — | Zero RTL changes |
+| **81.25 MHz NPU v5** | `SmolLM2-135M-Instruct` | `w4c8` (`v5` HDR) | **6.254** (35-tok ChatML) | **3.67** | **3.13** | **40.853** | — | Zero RTL changes (30L, GQA 9/3, 49K vocab) |
 
-> On the interactive prompt `"Once upon a time, a little dog"` with `stories42M` (int8), real-FPGA results were TTFT **0.312 s** and Decode **14.17 tok/s**.
+> On interactive prompts, real-FPGA results were: `stories42M` (`"Once upon a time, a little dog"`) Decode **14.17 tok/s** (TTFT **0.312 s**); `SmolLM2-135M-Instruct` (`w4c8`, `"What are three benefits of exercise?"`) Decode **3.66 tok/s** (TTFT **6.623 s**).
 
 ### Correctness & Bit-Exactness (`host_check`)
 
-Host verification compiles the firmware's engine, backend, and model code against `FakeNPU` and verifies CPU == NPU **bit-identical** logits across 5 prompts × 128 tokens (640 tokens total):
+Host verification compiles the firmware's engine, backend, and model code against `FakeNPU` and verifies CPU == NPU **bit-identical** logits (and GEMM == GEMV bit-identical logits):
 
-| Model | FP32 Top-1 Agreement | Notes |
-|---|---:|---|
-| `stories260K` | `600/640` (**93.8%**) | CPU == NPU bit-identical |
-| `stories42M` | `493/640` (**77.0%**) | CPU == NPU bit-identical |
-| `stories110M` | `586/640` (**91.6%**) | CPU == NPU bit-identical; real FPGA output matches host reference token-for-token |
+| Model | Format & Quant | FP32 Top-1 Agreement | Notes |
+|---|---|---:|---|
+| `stories260K` | `LQI8 v4`, int8 | `600/640` (**93.8%**) | CPU == NPU bit-identical (5 prompts) |
+| `stories42M` | `LQI8 v4`, int8 | `493/640` (**77.0%**) | CPU == NPU bit-identical (5 prompts) |
+| `stories110M` | `LQI8 v4`, int8 | `586/640` (**91.6%**) | CPU == NPU bit-identical; real FPGA matches host token-for-token |
+| `Supra-50M-Instruct` | `LQI8 v5` HDR, int8 | `597/612` (**97.5%**) | CPU == NPU bit-identical; real FPGA matches host token-for-token |
+| `SmolLM2-135M-Instruct` | `LQI8 v5` HDR, int8 | `119/128` (**93.0%**) | CPU == NPU bit-identical (prompt 1) |
+| `SmolLM2-135M-Instruct` | `LQI8 v5` HDR, `w4c8` | `102/128` (**79.7%**) | CPU == NPU bit-identical; real FPGA matches host token-for-token |
 
 ---
 
@@ -123,6 +128,14 @@ The C++17 firmware refactor under `Platform/sw/` pairs cleanly with NPU v5:
 - **Explicit `prefill()` vs. `decode()`**: Separates prompt `prefill()` (GEMM, up to `NVEC = 4` tokens batched per weight stream) from single-token `decode()` (GEMV).
 - **Fused Classifier Fast Path (`gemvArgmax`)**: Keeps the greedy argmax inside the NPU epilogue without materializing the full vocabulary logits vector in DDR3.
 - **Zero-Copy DMA Coherency**: 32-byte cache-line-aligned `AlignedBuffer` combined with explicit `Zicbom` `CacheOps` clean/invalidate around DMA transfers avoids bounce-copy overhead.
+- **Generic `LQI8 v5` High-Dynamic-Range (HDR) Pure-Integer Pipeline + Offline SmoothQuant**:
+  - Modern web-trained models such as `SmolLM2-135M-Instruct` exhibit extreme attention-sink massive activations (`pos = 0` `<|im_start|>` reaching `res = 25,982` and `hp[11] = 3,164` while input embeddings are `1.08` and normal `hp[11]` is `5.7`), which causes global static `int16` residual / `int8` FFN scaling to collapse to `0%` accuracy.
+  - Solved with **zero floating-point math** and **zero RTL modifications** while preserving 100% `LQI8 v4` backward compatibility:
+    1. **Offline SmoothQuant (`--smoothquant 0.5`)** in `quantize_llama2.py`: folds per-channel activation smoothing scales into `RMSNorm` gains and projection input columns (verified FP32-invariant to `5.7e-6`), plus offline HF half-split → interleaved RoPE weight permutation on `wq`/`wk`.
+    2. **`int32` Residual Stream (`embed32`, scale-invariant shift-safe `rmsNorm32`, `wo`/`w2` via existing NPU v5 `Out32` epilogue)**: provides 31-bit dynamic range so tiny embeddings (`1.08`) retain ~10 bits while `pos = 0` spikes (`25,982`) fit with >100× headroom.
+    3. **`int16` FFN Intermediates + Dynamic Power-of-2 `hp` Scaling (`swiglu16Dyn`)**: computes `w1`/`w3` into `int16` via existing NPU v5 `Out16`, evaluates a 257-entry piecewise-linear interpolated SiLU, dynamically scales each token's `hp` by `2^k` to fill `int8` before `w2` (`Out32`), and shifts the `w2` output right by `k` into the `int32` residual.
+    4. **Impact**: `Supra-50M-Instruct` jumped from `82.7%` → **`97.5%`** FP32 top-1 agreement; `SmolLM2-135M-Instruct` jumped from `0%` → **`93.0%`** (`int8`) and **`79.7%`** (`w4c8`).
+  - **Row-Tiled `NPUBackend`**: automatically splits matrices with `rows > 65535` across multiple NPU calls for future >64K vocabularies (e.g., Llama-3 128K).
 - **Extensible Interfaces for Future Work**:
   - `KVCacheInterface` (`visitBlocks()`, `rollback()`) — ready for Paged / Blocked KV cache and prefix sharing.
   - `AttentionInterface` — ready for FlashAttention / online-softmax tiled attention.

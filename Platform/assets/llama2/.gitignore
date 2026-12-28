@@ -4,12 +4,15 @@
 
 # Optional local copy of the upstream tools and tokenizer.
 /upstream/
+/hf/
 __pycache__/
 
 # Quantized images of the larger checkpoints; rebuild with `make -C Platform model LLAMA2=<size>`.
 /stories15M*.lmdl
 /stories42M*.lmdl
 /stories110M*.lmdl
+/supra50M*.lmdl
+/smollm2-*.lmdl
 
 # Calibration caches written by quantize_llama2.py.
 /*-stats.npz

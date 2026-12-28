@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "backend/cpu/CPUGemv.hpp"
 #include "common/FixedPoint.hpp"
 #include "common/Types.hpp"
 #include "hal/CacheOps.hpp"
@@ -11,10 +12,23 @@
 namespace
 {
 
-    bool isAligned16(const void* ptr)
-    {
-        return (reinterpret_cast<uintptr_t>(ptr) & (DMA_ALIGNMENT - 1u)) == 0u;
-    }
+constexpr int NPU_MAX_ROWS = 65535;
+// Multiple of 4 so int32 row-tiled output offsets remain 16-byte aligned.
+constexpr int NPU_ROW_TILE = 65532;
+
+bool isAligned16(const void* ptr)
+{
+    return (reinterpret_cast<uintptr_t>(ptr) & (DMA_ALIGNMENT - 1u)) == 0u;
+}
+
+QuantMatrix sliceRows(const QuantMatrix& w, int rowStart, int numRows)
+{
+    QuantMatrix sub = w;
+    sub.rows = numRows;
+    sub.data = w.data.subspan(static_cast<size_t>(rowStart) * static_cast<size_t>(w.recordBytes),
+                              static_cast<size_t>(numRows) * static_cast<size_t>(w.recordBytes));
+    return sub;
+}
 
 } // namespace
 
@@ -31,7 +45,7 @@ bool NPUBackend::canAccelerateLinear(const QuantMatrix& w) const
     {
         return false;
     }
-    if (w.rows < 1 || w.rows > 65535)
+    if (w.rows < 1)
     {
         return false;
     }
@@ -213,7 +227,7 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
 
 void NPUBackend::gemvOut8(const QuantMatrix& w, Span<const int8_t> x, Span<int8_t> out)
 {
-    if (!this->canAccelerateLinear(w) || this->chooseChunkSize(w, Epilogue::Out8, 1) < 1)
+    if (!this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || this->chooseChunkSize(w, Epilogue::Out8, 1) < 1)
     {
         CPUBackend::gemvOut8(w, x, out);
         return;
@@ -248,7 +262,7 @@ void NPUBackend::gemvOut8(const QuantMatrix& w, Span<const int8_t> x, Span<int8_
 
 void NPUBackend::gemvOut16(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> out)
 {
-    if (!this->canAccelerateLinear(w) || this->chooseChunkSize(w, Epilogue::Out16, 1) < 1)
+    if (!this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || this->chooseChunkSize(w, Epilogue::Out16, 1) < 1)
     {
         CPUBackend::gemvOut16(w, x, out);
         return;
@@ -268,7 +282,7 @@ void NPUBackend::gemvOut16(const QuantMatrix& w, Span<const int8_t> x, Span<int1
 
 void NPUBackend::gemvResidual(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> accOut)
 {
-    if (!this->canAccelerateLinear(w) || this->chooseChunkSize(w, Epilogue::Residual, 1) < 1)
+    if (!this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || this->chooseChunkSize(w, Epilogue::Residual, 1) < 1)
     {
         CPUBackend::gemvResidual(w, x, accOut);
         return;
@@ -291,6 +305,17 @@ void NPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int3
     if (!this->canAccelerateLinear(w) || this->chooseChunkSize(w, Epilogue::Out32, 1) < 1)
     {
         CPUBackend::gemvOut32(w, x, out);
+        return;
+    }
+
+    if (w.rows > NPU_MAX_ROWS)
+    {
+        for (int r0 = 0; r0 < w.rows; r0 += NPU_ROW_TILE)
+        {
+            const int sliceCount = (w.rows - r0) < NPU_ROW_TILE ? (w.rows - r0) : NPU_ROW_TILE;
+            const QuantMatrix sub = sliceRows(w, r0, sliceCount);
+            this->gemvOut32(sub, x, out.subspan(static_cast<size_t>(r0), static_cast<size_t>(sliceCount)));
+        }
         return;
     }
 
@@ -360,6 +385,27 @@ int NPUBackend::gemvArgmax(const QuantMatrix& w, Span<const int8_t> x)
         return CPUBackend::gemvArgmax(w, x);
     }
 
+    if (w.rows > NPU_MAX_ROWS)
+    {
+        int bestRow = 0;
+        int32_t bestVal = 0;
+        for (int r0 = 0; r0 < w.rows; r0 += NPU_MAX_ROWS)
+        {
+            const int sliceCount = (w.rows - r0) < NPU_MAX_ROWS ? (w.rows - r0) : NPU_MAX_ROWS;
+            const QuantMatrix sub = sliceRows(w, r0, sliceCount);
+            const int bestLocal = this->gemvArgmax(sub, x);
+            const QuantMatrix singleRow = sliceRows(w, r0 + bestLocal, 1);
+            int32_t val = 0;
+            CPUGemv::gemvOut32(singleRow, x, Span<int32_t>(&val, 1u));
+            if (r0 == 0 || val > bestVal)
+            {
+                bestVal = val;
+                bestRow = r0 + bestLocal;
+            }
+        }
+        return bestRow;
+    }
+
     ScopedProfile profile(ProfileOp::Gemv);
     const size_t xStride = alignUp(static_cast<size_t>(w.cols), DMA_ALIGNMENT);
     const void* srcPtr = x.data();
@@ -401,7 +447,7 @@ void NPUBackend::gemmOut8(const QuantMatrix& w, MatrixView<const int8_t> x, Matr
 {
     const int numTokens = static_cast<int>(x.rows());
     const int chunkMax = this->chooseChunkSize(w, Epilogue::Out8, numTokens);
-    if (numTokens <= 0 || !this->canAccelerateLinear(w) || chunkMax < 1)
+    if (numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
     {
         CPUBackend::gemmOut8(w, x, out);
         return;
@@ -430,7 +476,7 @@ void NPUBackend::gemmOut16(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
 {
     const int numTokens = static_cast<int>(x.rows());
     const int chunkMax = this->chooseChunkSize(w, Epilogue::Out16, numTokens);
-    if (numTokens <= 0 || !this->canAccelerateLinear(w) || chunkMax < 1)
+    if (numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
     {
         CPUBackend::gemmOut16(w, x, out);
         return;
@@ -459,7 +505,7 @@ void NPUBackend::gemmResidual(const QuantMatrix& w, MatrixView<const int8_t> x, 
 {
     const int numTokens = static_cast<int>(x.rows());
     const int chunkMax = this->chooseChunkSize(w, Epilogue::Residual, numTokens);
-    if (numTokens <= 0 || !this->canAccelerateLinear(w) || chunkMax < 1)
+    if (numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
     {
         CPUBackend::gemmResidual(w, x, accOut);
         return;
@@ -491,6 +537,19 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
     if (numTokens <= 0 || !this->canAccelerateLinear(w) || chunkMax < 1)
     {
         CPUBackend::gemmOut32(w, x, out);
+        return;
+    }
+
+    if (w.rows > NPU_MAX_ROWS)
+    {
+        for (int r0 = 0; r0 < w.rows; r0 += NPU_ROW_TILE)
+        {
+            const int sliceCount = (w.rows - r0) < NPU_ROW_TILE ? (w.rows - r0) : NPU_ROW_TILE;
+            const QuantMatrix sub = sliceRows(w, r0, sliceCount);
+            MatrixView<int32_t> outSlice(out.data() + static_cast<size_t>(r0), out.rows(),
+                                         static_cast<size_t>(sliceCount), out.stride());
+            this->gemmOut32(sub, x, outSlice);
+        }
         return;
     }
 

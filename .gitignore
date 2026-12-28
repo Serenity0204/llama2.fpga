@@ -5,6 +5,7 @@ utils_1/
 build/
 Platform/sw/project.mk
 Platform/sw/__pycache__/
+Platform/tools/__pycache__/
 Platform/hw/srcs/sources_1/bd/MMIO/ipshared/
 vivado*.jou
 vivado*.log

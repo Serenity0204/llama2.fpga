@@ -1,8 +1,9 @@
-"""Host terminal and SentencePiece handling for the Llama2 UART protocol.
+"""Host terminal and tokenizer handling for the Llama2 UART protocol.
 
 The board shares one UART between the menu console and Llama2. Protocol lines are
-prefixed with FRAME (see Platform/sw/llama2/console.cc):
-  board -> host: READY <mode> <vocab> <context> <clock_hz> | T <token> (sent after generation) |
+prefixed with FRAME (see Platform/sw/console/LLMConsole.cpp):
+  board -> host: READY <mode> <vocab> <context> <clock_hz> [<bos> <eos>] |
+                 T <token> (sent after generation) |
                  P <name> <value> (backend, forward count and per-op cycles) |
                  DONE <count> <ttft_cycles> <decode_cycles> | ERR <reason>
   host -> board: G <count> <token>... | X
@@ -10,6 +11,7 @@ prefixed with FRAME (see Platform/sw/llama2/console.cc):
 
 import codecs
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import select
@@ -23,10 +25,33 @@ FRAME = b"@LLM1 "
 MAX_FRAME_BYTES = 160  # longest legal board frame is far shorter; longer lines are plain text
 TOKENIZER = Path(__file__).resolve().parent.parent / "assets" / "llama2" / "tok512.model"
 FIXED_PROMPT = "Once upon a time"
+FIXED_INSTRUCT_PROMPT = "What is artificial intelligence?"
+CHAT_TEMPLATES = ("none", "alpaca", "chatml")
+ALPACA_TEMPLATE = (
+    "Below is an instruction that describes a task. "
+    "Write a response that appropriately completes the request.\n\n"
+    "### Instruction:\n{prompt}\n\n### Response:\n"
+)
+CHATML_TEMPLATE = (
+    "<|im_start|>system\n"
+    "You are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n"
+    "<|im_start|>user\n{prompt}<|im_end|>\n"
+    "<|im_start|>assistant\n"
+)
 MAX_PROMPT_BYTES = 255
 TYPEWRITER_DELAY_S = 0.01  # per character when printing a finished generation
 BACKSPACE = (8, 127)
 ENTER = (10, 13)
+
+
+def format_prompt(prompt, chat_template="none"):
+    if chat_template == "alpaca":
+        return ALPACA_TEMPLATE.format(prompt=prompt)
+    if chat_template == "chatml":
+        return CHATML_TEMPLATE.format(prompt=prompt)
+    if chat_template == "none":
+        return prompt
+    raise ValueError(f"unsupported chat template {chat_template!r}")
 
 
 def utf8_stream():
@@ -38,18 +63,133 @@ def printable(text):
     return "".join(c for c in text if c in "\t\n\r" or ord(c) >= 32 and not 127 <= ord(c) <= 159)
 
 
-def load_tokenizer(path, vocab_size):
-    """Load tok512.model and check it matches the vocabulary the board reported."""
-    import sentencepiece  # optional dependency, only needed once Llama2 starts
+class SentencePieceTokenizer:
+    """Adapter around sentencepiece.SentencePieceProcessor."""
 
-    tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(path))
-    check_tokenizer(tokenizer, vocab_size)
+    is_hf = False
+
+    def __init__(self, path):
+        import sentencepiece  # optional dependency, only needed once Llama2 starts
+        self._sp = sentencepiece.SentencePieceProcessor(model_file=str(path))
+
+    def vocab_size(self):
+        return self._sp.vocab_size()
+
+    def bos_id(self):
+        return self._sp.bos_id()
+
+    def eos_id(self):
+        return self._sp.eos_id()
+
+    def unk_id(self):
+        return self._sp.unk_id()
+
+    def id_to_piece(self, token):
+        return self._sp.id_to_piece(token)
+
+    def is_byte(self, token):
+        return self._sp.is_byte(token)
+
+    def decode(self, tokens):
+        return self._sp.decode(tokens)
+
+    def encode(self, text, add_bos=True, add_eos=False):
+        return self._sp.encode(text, add_bos=add_bos, add_eos=add_eos)
+
+
+def _read_hf_special_ids(tokenizer_path, tok):
+    bos = eos = None
+    parent = Path(tokenizer_path).parent
+    cfg_path = parent / "config.json"
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text())
+        if "bos_token_id" in cfg and cfg["bos_token_id"] is not None:
+            bos = int(cfg["bos_token_id"])
+        raw_eos = cfg.get("eos_token_id")
+        if isinstance(raw_eos, list) and raw_eos:
+            eos = int(raw_eos[0])
+        elif raw_eos is not None:
+            eos = int(raw_eos)
+    tok_cfg_path = parent / "tokenizer_config.json"
+    if tok_cfg_path.exists() and (bos is None or eos is None):
+        tok_cfg = json.loads(tok_cfg_path.read_text())
+        for attr, cur in (("bos_token", bos), ("eos_token", eos)):
+            if cur is not None:
+                continue
+            val = tok_cfg.get(attr)
+            if isinstance(val, dict):
+                val = val.get("content")
+            if isinstance(val, str):
+                tid = tok.token_to_id(val)
+                if tid is not None:
+                    if attr == "bos_token":
+                        bos = int(tid)
+                    else:
+                        eos = int(tid)
+    return bos, eos
+
+
+class HFTokenizer:
+    """Adapter around HuggingFace tokenizers JSON files (supports 0.x and 1.x)."""
+
+    is_hf = True
+
+    def __init__(self, path):
+        from tokenizers import Tokenizer  # optional dependency, only needed for HF models
+        raw = Tokenizer.from_file(str(path))
+        self._tok = raw.compile() if hasattr(raw, "compile") else raw
+        self._bos, self._eos = _read_hf_special_ids(path, self._tok)
+
+    def vocab_size(self):
+        return int(self._tok.get_vocab_size())
+
+    def bos_id(self):
+        return self._bos
+
+    def eos_id(self):
+        return self._eos
+
+    def set_special_tokens(self, bos_id=None, eos_id=None):
+        if self._bos is None and bos_id is not None:
+            self._bos = int(bos_id)
+        if self._eos is None and eos_id is not None:
+            self._eos = int(eos_id)
+
+    def encode(self, text, add_bos=True, add_eos=False):
+        ids = list(self._tok.encode(text, add_special_tokens=False).ids) if text else []
+        if add_bos and self._bos is not None and self._bos >= 0 and (not ids or ids[0] != self._bos):
+            ids = [self._bos] + ids
+        if add_eos and self._eos is not None and self._eos >= 0 and (not ids or ids[-1] != self._eos):
+            ids = ids + [self._eos]
+        return ids
+
+    def decode(self, tokens, skip_special_tokens=True):
+        return self._tok.decode(list(tokens), skip_special_tokens=skip_special_tokens)
+
+
+def load_tokenizer(path, vocab_size, board_bos=None, board_eos=None):
+    """Load a SentencePiece (.model) or HuggingFace (.json) tokenizer."""
+    if str(path).endswith(".json"):
+        tokenizer = HFTokenizer(path)
+    else:
+        tokenizer = SentencePieceTokenizer(path)
+    check_tokenizer(tokenizer, vocab_size, board_bos=board_bos, board_eos=board_eos)
     return tokenizer
 
 
-def check_tokenizer(tokenizer, vocab_size):
-    if (tokenizer.vocab_size(), tokenizer.bos_id(), tokenizer.eos_id()) != (vocab_size, 1, 2):
-        raise ValueError("tok512.model does not match the FPGA vocabulary")
+def check_tokenizer(tokenizer, vocab_size, board_bos=None, board_eos=None):
+    if tokenizer.vocab_size() != vocab_size:
+        raise ValueError(
+            f"tokenizer vocabulary ({tokenizer.vocab_size()}) does not match the FPGA vocabulary ({vocab_size})"
+        )
+    if getattr(tokenizer, "is_hf", False):
+        if hasattr(tokenizer, "set_special_tokens"):
+            tokenizer.set_special_tokens(bos_id=board_bos, eos_id=board_eos)
+        return
+    expected_bos = 1 if board_bos is None else board_bos
+    expected_eos = 2 if board_eos is None else board_eos
+    if (tokenizer.bos_id(), tokenizer.eos_id()) != (expected_bos, expected_eos):
+        raise ValueError("tokenizer special tokens do not match the FPGA vocabulary")
 
 
 class FrameReader:
@@ -138,14 +278,27 @@ class LineEditor:
 
 
 class Detokenizer:
-    """Turn generated token IDs into text, matching llama2.c's decode()."""
+    """Turn generated token IDs into text for SentencePiece or HF tokenizers."""
 
     def __init__(self, tokenizer, previous):
         self.tokenizer = tokenizer
         self.previous = previous
-        self.decoder = utf8_stream()
+        self.is_hf = bool(getattr(tokenizer, "is_hf", False))
+        if self.is_hf:
+            self.tokens = []
+            self.emitted = 0
+        else:
+            self.decoder = utf8_stream()
 
     def push(self, token):
+        if self.is_hf:
+            self.tokens.append(token)
+            full = self.tokenizer.decode(self.tokens, skip_special_tokens=True)
+            tail = full[self.emitted:]
+            if "\ufffd" in tail:
+                return ""
+            self.emitted = len(full)
+            return tail
         piece = self.tokenizer.id_to_piece(token)
         if self.tokenizer.is_byte(token):
             data = bytes([int(piece[3:5], 16)])  # "<0xAB>"
@@ -161,6 +314,11 @@ class Detokenizer:
         return self.decoder.decode(data)
 
     def finish(self):
+        if self.is_hf:
+            full = self.tokenizer.decode(self.tokens, skip_special_tokens=True)
+            tail = full[self.emitted:]
+            self.emitted = len(full)
+            return tail
         return self.decoder.decode(b"", final=True)
 
 
@@ -293,12 +451,15 @@ class Session:
 
     def __init__(self, send, write, tokenizer_path=TOKENIZER, tokenizer=None,
                  sleep=time.sleep, typewriter_delay=TYPEWRITER_DELAY_S,
-                 show_profile=False):
+                 show_profile=False, chat_template="none"):
+        if chat_template not in CHAT_TEMPLATES:
+            raise ValueError(f"unsupported chat template {chat_template!r}")
         self.send = send
         self.write = write
         self.sleep = sleep
         self.typewriter_delay = typewriter_delay
         self.show_profile = show_profile
+        self.chat_template = chat_template
         self.tokenizer_path = tokenizer_path
         self.tokenizer = tokenizer
         self.frames = FrameReader()
@@ -306,6 +467,8 @@ class Session:
         self.editor = LineEditor()
         self.mode = None
         self.generation = None
+        self.bos_id = None
+        self.eos_id = None
         self.skip_lf = False  # swallow the LF of a CR LF that submitted a prompt
 
     def text(self, value):
@@ -342,16 +505,27 @@ class Session:
 
     def ready(self, body):
         try:
-            mode, vocab, context, clock_hz = body.split()
-            vocab, context, clock_hz = map(int, (vocab, context, clock_hz))
+            parts = body.split()
+            if len(parts) == 4:
+                mode, vocab_s, context_s, clock_s = parts
+                board_bos = board_eos = None
+            elif len(parts) == 6:
+                mode, vocab_s, context_s, clock_s, bos_s, eos_s = parts
+                board_bos, board_eos = int(bos_s), int(eos_s)
+            else:
+                raise ValueError("invalid FPGA model metadata")
+            vocab, context, clock_hz = map(int, (vocab_s, context_s, clock_s))
             if mode not in ("t", "i") or min(vocab, context, clock_hz) <= 0:
                 raise ValueError("invalid FPGA model metadata")
             if self.tokenizer is None:
-                self.tokenizer = load_tokenizer(self.tokenizer_path, vocab)
+                self.tokenizer = load_tokenizer(self.tokenizer_path, vocab,
+                                                board_bos=board_bos, board_eos=board_eos)
             else:
-                check_tokenizer(self.tokenizer, vocab)
+                check_tokenizer(self.tokenizer, vocab,
+                                board_bos=board_bos, board_eos=board_eos)
         except ImportError:
-            self.text("Llama2 requires SentencePiece. Install it with python3 -m pip install sentencepiece.\n")
+            pkg = "tokenizers" if str(self.tokenizer_path).endswith(".json") else "sentencepiece"
+            self.text(f"Llama2 requires {pkg}. Install it with python3 -m pip install {pkg}.\n")
             self.exit_mode()
             return
         except (OSError, RuntimeError, ValueError) as exc:
@@ -361,12 +535,16 @@ class Session:
         self.mode = mode
         self.context = context
         self.clock_hz = clock_hz
+        self.bos_id = board_bos
+        self.eos_id = board_eos
         self.editor.reset()
         if mode == "t":
-            self.text(f"Prompt: {FIXED_PROMPT}\n")
-            self.submit(FIXED_PROMPT)
+            prompt = FIXED_PROMPT if self.chat_template == "none" else FIXED_INSTRUCT_PROMPT
+            self.text(f"Prompt: {prompt}\n")
+            self.submit(prompt)
         else:
-            self.text("Enter a story prompt or /exit to return to the menu.\nprompt> ")
+            kind = "story prompt" if self.chat_template == "none" else "prompt"
+            self.text(f"Enter a {kind} or /exit to return to the menu.\nprompt> ")
 
     def typewrite(self, text):
         for char in printable(text):
@@ -378,7 +556,11 @@ class Session:
         if count != generation.count or min(ttft_cycles, decode_cycles) < 0:
             raise ValueError("FPGA sent invalid generation statistics")
         self.text("\n")
-        self.typewrite(generation.prompt + generation.text + generation.decoder.finish())
+        generated = generation.text + generation.decoder.finish()
+        if self.chat_template == "none":
+            self.typewrite(generation.prompt + generated)
+        else:
+            self.typewrite(f"Prompt: {generation.prompt}\n\n{generated}")
         self.text("\n\n" + format_stats(count, ttft_cycles, decode_cycles, self.clock_hz) + "\n")
         if self.show_profile and generation.profile:
             self.text(format_profile(generation.profile) + "\n")
@@ -391,7 +573,8 @@ class Session:
     # Host -> board
 
     def submit(self, prompt):
-        ids = self.tokenizer.encode(prompt, add_bos=True, add_eos=False)
+        formatted = format_prompt(prompt, self.chat_template)
+        ids = self.tokenizer.encode(formatted, add_bos=True, add_eos=False)
         if len(ids) > self.context:
             self.text("Prompt exceeds model context.\n")
             self.next_prompt()
@@ -453,14 +636,15 @@ class Session:
             self.text("prompt> ")
 
 
-def run_terminal(serial_port, tokenizer_path=TOKENIZER, show_profile=False):
+def run_terminal(serial_port, tokenizer_path=TOKENIZER, show_profile=False,
+                 chat_template="none"):
     def write(text):
         if text:
             sys.stdout.write(text)
             sys.stdout.flush()
 
     session = Session(serial_port.write, write, tokenizer_path=tokenizer_path,
-                      show_profile=show_profile)
+                      show_profile=show_profile, chat_template=chat_template)
     fd = sys.stdin.fileno()
     original = termios.tcgetattr(fd)
     try:

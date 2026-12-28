@@ -129,7 +129,7 @@ bool readNumber(const char** cursor, int limit, int& number)
     return true;
 }
 
-int parsePrompt(const char* line, int vocabSize, int context, Span<int> tokensOut)
+int parsePrompt(const char* line, int vocabSize, int context, int bosTokenId, Span<int> tokensOut)
 {
     constexpr char COMMAND[] = "@LLM1 G";
     constexpr size_t COMMAND_LEN = sizeof(COMMAND) - 1u;
@@ -145,7 +145,7 @@ int parsePrompt(const char* line, int vocabSize, int context, Span<int> tokensOu
         if (!readNumber(&cursor, vocabSize - 1, tokensOut[static_cast<size_t>(i)])) return 0;
     }
 
-    if (*cursor != '\0' || tokensOut[0] != TOKEN_BOS) return 0;
+    if (*cursor != '\0' || (bosTokenId >= 0 && tokensOut[0] != bosTokenId)) return 0;
     return count;
 }
 
@@ -209,7 +209,8 @@ void serve(char mode)
     int context = cfg.seqLen;
     if (context > MAX_PROMPT_TOKENS) context = MAX_PROMPT_TOKENS;
 
-    printf("%sREADY %c %d %d %u\n", FRAME_PREFIX, mode, vocabSize, context, static_cast<unsigned>(PLATFORM_CLOCK_HZ));
+    printf("%sREADY %c %d %d %u %d %d\n", FRAME_PREFIX, mode, vocabSize, context,
+           static_cast<unsigned>(PLATFORM_CLOCK_HZ), cfg.bosTokenId, cfg.eosTokenId);
     fflush(stdout);
 
     for (;;)
@@ -224,7 +225,7 @@ void serve(char mode)
         if (strcmp(line, "@LLM1 X") == 0) return;
 
         static int tokens[MAX_PROMPT_TOKENS];
-        const int count = parsePrompt(line, vocabSize, context, Span<int>(tokens));
+        const int count = parsePrompt(line, vocabSize, context, cfg.bosTokenId, Span<int>(tokens));
         if (count <= 0)
         {
             reportError("invalid token request");

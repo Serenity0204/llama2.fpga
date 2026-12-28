@@ -1,8 +1,23 @@
 """Board-free tests for llama2_host.py. Run: python3 -m unittest test_llama2_host"""
 
+from pathlib import Path
 import unittest
 
-from llama2_host import FRAME, MAX_PROMPT_BYTES, FrameReader, LineEditor, Session
+from llama2_host import (
+    FIXED_INSTRUCT_PROMPT,
+    FRAME,
+    MAX_PROMPT_BYTES,
+    Detokenizer,
+    FrameReader,
+    HFTokenizer,
+    LineEditor,
+    Session,
+    format_prompt,
+    load_tokenizer,
+)
+
+SUPRA_TOK_PATH = Path.home() / "Downloads/supra50m-c/model/Supra-50M-Instruct/tokenizer.json"
+SMOLLM2_TOK_PATH = Path(__file__).resolve().parent.parent / "assets/llama2/hf/SmolLM2-135M-Instruct/tokenizer.json"
 
 
 class StubTokenizer:
@@ -218,6 +233,102 @@ class SessionTest(unittest.TestCase):
         h.session.read_board(ready("t"))
         with self.assertRaises(ValueError):
             h.session.read_board(FRAME + b"T 99\n")
+
+
+class CustomBosTokenizer(StubTokenizer):
+    """Stub tokenizer with bos=0, eos=2 (matching Supra-50M-Instruct)."""
+
+    def bos_id(self):
+        return 0
+
+    def encode(self, text, add_bos, add_eos):
+        ids = [self.PIECES.index("▁" + word) for word in text.split() if "▁" + word in self.PIECES]
+        return ([0] + ids) if add_bos else ids
+
+
+class GenericLlamaHostTest(unittest.TestCase):
+    def test_six_field_ready_with_custom_bos_eos(self):
+        sent, out = [], []
+        session = Session(sent.append, out.append, tokenizer=CustomBosTokenizer(),
+                          sleep=lambda _: None)
+        session.read_board(FRAME + f"READY t {len(StubTokenizer.PIECES)} 8 1000 0 2\n".encode())
+        self.assertEqual(session.bos_id, 0)
+        self.assertEqual(session.eos_id, 2)
+        self.assertEqual(sent, [FRAME + b"G 5 0 4 5 6 7\n"])
+
+    def test_six_field_ready_rejects_mismatched_sp_bos(self):
+        sent, out = [], []
+        session = Session(sent.append, out.append, tokenizer=StubTokenizer(),
+                          sleep=lambda _: None)
+        session.read_board(FRAME + f"READY t {len(StubTokenizer.PIECES)} 8 1000 0 2\n".encode())
+        self.assertIn("could not start", "".join(out))
+        self.assertEqual(sent, [FRAME + b"X\n"])
+
+    def test_format_prompt_templates(self):
+        self.assertEqual(format_prompt("Hi", "none"), "Hi")
+        alpaca = format_prompt("Hi", "alpaca")
+        self.assertIn("### Instruction:\nHi\n\n### Response:\n", alpaca)
+        chatml = format_prompt("Hi", "chatml")
+        self.assertTrue(chatml.startswith("<|im_start|>system\n"))
+        self.assertIn("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n", chatml)
+        with self.assertRaises(ValueError):
+            format_prompt("Hi", "unknown")
+
+    def test_hf_tokenizer_supra_and_alpaca_session(self):
+        if not SUPRA_TOK_PATH.exists():
+            self.skipTest(f"missing {SUPRA_TOK_PATH}")
+        tok = load_tokenizer(SUPRA_TOK_PATH, 32000, board_bos=0, board_eos=2)
+        self.assertIsInstance(tok, HFTokenizer)
+        self.assertEqual((tok.vocab_size(), tok.bos_id(), tok.eos_id()), (32000, 0, 2))
+        sent, out = [], []
+        session = Session(sent.append, out.append, tokenizer=tok,
+                          sleep=lambda _: None, chat_template="alpaca")
+        session.read_board(FRAME + b"READY t 32000 1024 100000000 0 2\n")
+        self.assertEqual(len(sent), 1)
+        g_tokens = list(map(int, sent[0].decode().strip().split()[3:]))
+        self.assertEqual(g_tokens[0], 0)
+        reply_ids = tok.encode("AI is awesome.", add_bos=False, add_eos=False)
+        for tid in reply_ids:
+            session.read_board(FRAME + f"T {tid}\n".encode())
+        session.read_board(FRAME + f"DONE {len(reply_ids)} 100 200\n".encode())
+        screen = "".join(out)
+        self.assertIn(f"Prompt: {FIXED_INSTRUCT_PROMPT}\r\n\r\nAI is awesome.", screen)
+        self.assertNotIn("### Instruction:", screen)
+
+    def test_hf_tokenizer_smollm2_and_chatml_session(self):
+        if not SMOLLM2_TOK_PATH.exists():
+            self.skipTest(f"missing {SMOLLM2_TOK_PATH}")
+        tok = load_tokenizer(SMOLLM2_TOK_PATH, 49152, board_bos=1, board_eos=2)
+        self.assertIsInstance(tok, HFTokenizer)
+        self.assertEqual((tok.vocab_size(), tok.bos_id(), tok.eos_id()), (49152, 1, 2))
+        sent, out = [], []
+        session = Session(sent.append, out.append, tokenizer=tok,
+                          sleep=lambda _: None, chat_template="chatml")
+        session.read_board(FRAME + b"READY t 49152 1024 100000000 1 2\n")
+        self.assertEqual(len(sent), 1)
+        g_tokens = list(map(int, sent[0].decode().strip().split()[3:]))
+        # <|im_start|> is token 1 (bos_id): must NOT be double-prepended!
+        self.assertEqual(g_tokens[0], 1)
+        self.assertNotEqual(g_tokens[1], 1)
+        reply_ids = tok.encode("Hello! 😀", add_bos=False, add_eos=False)
+        for tid in reply_ids:
+            session.read_board(FRAME + f"T {tid}\n".encode())
+        session.read_board(FRAME + f"DONE {len(reply_ids)} 100 200\n".encode())
+        screen = "".join(out)
+        self.assertIn(f"Prompt: {FIXED_INSTRUCT_PROMPT}\r\n\r\nHello! 😀", screen)
+        self.assertNotIn("<|im_start|>", screen)
+        self.assertNotIn("<|im_end|>", screen)
+
+    def test_hf_detokenizer_multibyte_utf8(self):
+        path = SMOLLM2_TOK_PATH if SMOLLM2_TOK_PATH.exists() else SUPRA_TOK_PATH
+        if not path.exists():
+            self.skipTest("no HF tokenizer available")
+        tok = HFTokenizer(path)
+        expected = "Hello, world! Café 😀"
+        ids = tok.encode(expected, add_bos=False, add_eos=False)
+        detok = Detokenizer(tok, 1)
+        out = "".join(detok.push(tid) for tid in ids) + detok.finish()
+        self.assertEqual(out, expected)
 
 
 if __name__ == "__main__":

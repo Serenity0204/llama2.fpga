@@ -9,11 +9,26 @@ LLAMA2      ?= 260K
 WBITS       ?= 8
 CLS_BITS    ?= $(WBITS)
 LLAMA2_QUANT := $(if $(filter 8-8,$(WBITS)-$(CLS_BITS)),,-w$(WBITS)c$(CLS_BITS))
-LLAMA2_MODEL ?= $(ROOT_DIR)/assets/llama2/stories$(LLAMA2)$(LLAMA2_QUANT).lmdl
-LLAMA2_TOKENIZER ?= $(ROOT_DIR)/assets/llama2/$(if $(filter 260K,$(LLAMA2)),tok512.model,tokenizer.model)
+LLAMA2_ASSET_DIR := $(ROOT_DIR)/assets/llama2
+ifeq ($(LLAMA2),supra50M)
+LLAMA2_MODEL_NAME := supra50M
+LLAMA2_MODEL ?= $(LLAMA2_ASSET_DIR)/supra50M$(LLAMA2_QUANT).lmdl
+LLAMA2_TOKENIZER ?= $(if $(wildcard $(LLAMA2_ASSET_DIR)/hf/Supra-50M-Instruct/tokenizer.json),$(LLAMA2_ASSET_DIR)/hf/Supra-50M-Instruct/tokenizer.json,$(HOME)/Downloads/supra50m-c/model/Supra-50M-Instruct/tokenizer.json)
+CHAT_TEMPLATE ?= alpaca
+else ifeq ($(LLAMA2),smollm2-135M)
+LLAMA2_MODEL_NAME := smollm2-135M
+LLAMA2_MODEL ?= $(LLAMA2_ASSET_DIR)/smollm2-135M$(LLAMA2_QUANT).lmdl
+LLAMA2_TOKENIZER ?= $(LLAMA2_ASSET_DIR)/hf/SmolLM2-135M-Instruct/tokenizer.json
+CHAT_TEMPLATE ?= chatml
+else
+LLAMA2_MODEL_NAME := stories$(LLAMA2)
+LLAMA2_MODEL ?= $(LLAMA2_ASSET_DIR)/stories$(LLAMA2)$(LLAMA2_QUANT).lmdl
+LLAMA2_TOKENIZER ?= $(LLAMA2_ASSET_DIR)/$(if $(filter 260K,$(LLAMA2)),tok512.model,tokenizer.model)
+CHAT_TEMPLATE ?= none
+endif
 PROFILE     ?= 0
 PROFILE_FLAG := $(if $(filter 1,$(PROFILE)),--profile,)
-export LLAMA2 WBITS CLS_BITS LLAMA2_MODEL LLAMA2_TOKENIZER PROFILE
+export LLAMA2 WBITS CLS_BITS LLAMA2_MODEL LLAMA2_TOKENIZER CHAT_TEMPLATE PROFILE
 
 VIVADO_JUNK := *.str *.debug *.log *.jou *.pb vivado*.backup.* .Xil/
 
@@ -39,7 +54,7 @@ run: kill_server
 	@$(MAKE) -C $(SW_DIR) $(LLAMA2_MODEL)
 	@echo ">> [UART] Starting pipeline..."
 	@$(MAKE) clean_logs
-	python3 $(SW_DIR)/upload.py $(BUILD_DIR)/sw/main.bin --model $(LLAMA2_MODEL) --tokenizer $(LLAMA2_TOKENIZER) $(PROFILE_FLAG)
+	python3 $(SW_DIR)/upload.py $(BUILD_DIR)/sw/main.bin --model $(LLAMA2_MODEL) --tokenizer $(LLAMA2_TOKENIZER) --chat-template $(CHAT_TEMPLATE) $(PROFILE_FLAG)
 
 model:
 	$(MAKE) -C $(SW_DIR) model

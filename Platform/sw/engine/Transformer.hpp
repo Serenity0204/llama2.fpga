@@ -67,6 +67,8 @@ private:
 
     // Prefill / batch tile scratch buffers ([PREFILL_TILE_TOKENS, ...]).
     AlignedBuffer<int16_t> xTile;
+    AlignedBuffer<int32_t> x32Tile;
+    AlignedBuffer<int32_t> resDelta32Tile;
     AlignedBuffer<int8_t> xbTile;
     AlignedBuffer<int16_t> q16Tile;
     AlignedBuffer<int16_t> k16Tile;
@@ -76,10 +78,14 @@ private:
     AlignedBuffer<int8_t> attnTile;
     AlignedBuffer<int8_t> h1Tile;
     AlignedBuffer<int8_t> h3Tile;
+    AlignedBuffer<int16_t> h1_16Tile;
+    AlignedBuffer<int16_t> h3_16Tile;
     AlignedBuffer<int8_t> hpTile;
 
     // Single-token decode scratch buffers.
     AlignedBuffer<int16_t> x;
+    AlignedBuffer<int32_t> x32;
+    AlignedBuffer<int32_t> resDelta32;
     AlignedBuffer<int8_t> xb;
     AlignedBuffer<int16_t> q16;
     AlignedBuffer<int16_t> k16;
@@ -89,6 +95,9 @@ private:
     AlignedBuffer<int8_t> attn;
     AlignedBuffer<int8_t> h1;
     AlignedBuffer<int8_t> h3;
+    AlignedBuffer<int16_t> h1_16;
+    AlignedBuffer<int16_t> h3_16;
+    AlignedBuffer<int32_t> hpTmp32;
     AlignedBuffer<int8_t> hp;
     AlignedBuffer<int32_t> logits;
 };

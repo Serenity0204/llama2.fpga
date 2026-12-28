@@ -18,7 +18,8 @@ int InferenceEngine::generate(Span<const int> promptTokens, int maxNewTokens, To
     }
 
     const ModelConfig& cfg = this->transformer->getConfig();
-    if (promptTokens.empty() || promptTokens.size() > static_cast<size_t>(cfg.seqLen) || promptTokens[0] != TOKEN_BOS)
+    if (promptTokens.empty() || promptTokens.size() > static_cast<size_t>(cfg.seqLen) ||
+        (cfg.bosTokenId >= 0 && promptTokens[0] != cfg.bosTokenId))
     {
         return -1;
     }
@@ -53,7 +54,11 @@ int InferenceEngine::generate(Span<const int> promptTokens, int maxNewTokens, To
     int generated = 0;
     for (;;)
     {
-        if (token == TOKEN_BOS || token == TOKEN_EOS) break;
+        if (token == cfg.eosTokenId || (cfg.altEosTokenId >= 0 && token == cfg.altEosTokenId) ||
+            (cfg.bosTokenId >= 0 && token == cfg.bosTokenId))
+        {
+            break;
+        }
         if (onToken != nullptr) onToken(token, userData);
         ++generated;
         if (generated >= maxNewTokens || seq.currentPos >= cfg.seqLen) break;

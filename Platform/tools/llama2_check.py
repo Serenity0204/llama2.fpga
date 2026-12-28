@@ -27,6 +27,17 @@ def run(binary, backend, model, ref):
     return teacher, generated
 
 
+def load_decoder(tokenizer_path):
+    if str(tokenizer_path).endswith(".json"):
+        from tokenizers import Tokenizer
+        raw = Tokenizer.from_file(str(tokenizer_path))
+        tok = raw.compile() if hasattr(raw, "compile") else raw
+        return True, (lambda ids: tok.decode(ids, skip_special_tokens=True))
+    import sentencepiece as spm
+    sp = spm.SentencePieceProcessor(model_file=str(tokenizer_path))
+    return False, (lambda ids: sp.decode(ids))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("binary", type=Path)
@@ -48,8 +59,7 @@ def main():
             return 1
         print(f"CPU and NPU backends are bit-identical on {len(cpu[0])} prompts")
 
-    import sentencepiece as spm
-    sp = spm.SentencePieceProcessor(model_file=str(args.tokenizer))
+    is_hf, decode = load_decoder(args.tokenizer)
     refs = [list(map(int, line.split())) for line in args.ref.read_text().splitlines()]
     matched = total = 0
     for (m, t, _), gen, ref in zip(cpu[0], cpu[1], refs):
@@ -57,7 +67,7 @@ def main():
         total += t
         prompt = ref[1:1 + ref[0]]
         print(f"\n[{m}/{t} = {100.0 * m / t:.1f}% top-1 match with FP32]")
-        print(sp.decode(prompt[1:] + gen))
+        print(decode((prompt if is_hf else prompt[1:]) + gen))
     print(f"\nOverall top-1 agreement with FP32: {matched}/{total} = {100.0 * matched / total:.1f}%")
     return 0
 

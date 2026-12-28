@@ -210,7 +210,10 @@ def main():
     parser = argparse.ArgumentParser(description="Upload firmware over JTAG and open a UART terminal")
     parser.add_argument("bin_path")
     parser.add_argument("--port", help="UART device (defaults to the detected USB serial port)")
-    parser.add_argument("--tokenizer", default=TOKENIZER, help="SentencePiece model for Llama2 (default: %(default)s)")
+    parser.add_argument("--tokenizer", default=TOKENIZER,
+                        help="Tokenizer model (.model or .json) for Llama2 (default: %(default)s)")
+    parser.add_argument("--chat-template", default="none", choices=["none", "alpaca", "chatml"],
+                        help="Prompt chat template for Llama2 (default: %(default)s)")
     parser.add_argument("--model", help="LMDL model image to keep in the DDR model region")
     parser.add_argument("--force-model", action="store_true", help="upload the model even if DDR already holds it")
     parser.add_argument("--profile", action="store_true", default=False,
@@ -254,7 +257,8 @@ def main():
         print(">> Jump to 0x60000000")
 
         try:
-            run_terminal(ser, args.tokenizer, show_profile=args.profile)
+            run_terminal(ser, args.tokenizer, show_profile=args.profile,
+                         chat_template=args.chat_template)
         except KeyboardInterrupt:
             pass
         except ValueError as exc:

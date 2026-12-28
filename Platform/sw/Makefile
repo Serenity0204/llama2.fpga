@@ -22,9 +22,28 @@ LLAMA2         ?= 260K
 WBITS          ?= 8
 CLS_BITS       ?= $(WBITS)
 LLAMA2_QUANT   := $(if $(filter 8-8,$(WBITS)-$(CLS_BITS)),,-w$(WBITS)c$(CLS_BITS))
-LLAMA2_MODEL   ?= $(LLAMA2_ASSET_DIR)/stories$(LLAMA2)$(LLAMA2_QUANT).lmdl
-LLAMA2_REF     ?= $(LLAMA2_ASSET_DIR)/stories$(LLAMA2)-fp32-ref.txt
-LLAMA2_TOKENIZER ?= $(LLAMA2_ASSET_DIR)/$(if $(filter 260K,$(LLAMA2)),tok512.model,tokenizer.model)
+ifeq ($(LLAMA2),supra50M)
+LLAMA2_MODEL_NAME := supra50M
+LLAMA2_HF_DIR     ?= $(if $(wildcard $(LLAMA2_ASSET_DIR)/hf/Supra-50M-Instruct/config.json),$(LLAMA2_ASSET_DIR)/hf/Supra-50M-Instruct,$(HOME)/Downloads/supra50m-c/model/Supra-50M-Instruct)
+LLAMA2_TOKENIZER  ?= $(LLAMA2_HF_DIR)/tokenizer.json
+CHAT_TEMPLATE     ?= alpaca
+SMOOTHQUANT       ?= 0.5
+else ifeq ($(LLAMA2),smollm2-135M)
+LLAMA2_MODEL_NAME := smollm2-135M
+LLAMA2_HF_DIR     ?= $(LLAMA2_ASSET_DIR)/hf/SmolLM2-135M-Instruct
+LLAMA2_TOKENIZER  ?= $(LLAMA2_HF_DIR)/tokenizer.json
+CHAT_TEMPLATE     ?= chatml
+SMOOTHQUANT       ?= 0.5
+else
+LLAMA2_MODEL_NAME := stories$(LLAMA2)
+LLAMA2_HF_DIR     ?=
+LLAMA2_TOKENIZER  ?= $(LLAMA2_ASSET_DIR)/$(if $(filter 260K,$(LLAMA2)),tok512.model,tokenizer.model)
+CHAT_TEMPLATE     ?= none
+SMOOTHQUANT       ?= 0.0
+endif
+LLAMA2_MODEL   ?= $(LLAMA2_ASSET_DIR)/$(LLAMA2_MODEL_NAME)$(LLAMA2_QUANT).lmdl
+LLAMA2_REF     ?= $(LLAMA2_ASSET_DIR)/$(LLAMA2_MODEL_NAME)-fp32-ref.txt
+MAX_SEQ        ?= 1024
 PROFILE        ?= 0
 PROFILE_FLAG   := $(if $(filter 1,$(PROFILE)),--profile,)
 PYTHON         ?= python3
@@ -88,7 +107,8 @@ help:
 	@printf "Useful overrides:\n"
 	@printf "  TARGET_PREFIX=riscv64-unknown-elf\n"
 	@printf "  PROJECT_CONFIG=project.mk\n"
-	@printf "  LLAMA2=260K|15M|42M|110M\n"
+	@printf "  LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M\n"
+	@printf "  CHAT_TEMPLATE=none|alpaca|chatml\n"
 	@printf "  WBITS=8|4 CLS_BITS=8|4   weight bits (layers, classifier)\n"
 	@printf "  PROFILE=0|1              show per-op prefill/decode profiling tables\n"
 	@printf "\n"
@@ -102,6 +122,8 @@ config:
 	@printf "TARGET_PREFIX=%s\n" "$(TARGET_PREFIX)"
 	@printf "RISCV_ISA=%s\n" "$(RISCV_ISA)"
 	@printf "LLAMA2_MODEL=%s\n" "$(LLAMA2_MODEL)"
+	@printf "LLAMA2_TOKENIZER=%s\n" "$(LLAMA2_TOKENIZER)"
+	@printf "CHAT_TEMPLATE=%s\n" "$(CHAT_TEMPLATE)"
 	@printf "USE_SOFTWARE_CFU=%s\n" "$(USE_SOFTWARE_CFU)"
 	@printf "PROFILE=%s\n" "$(PROFILE)"
 	@printf "BUILD_DIR=%s\n" "$(BUILD_DIR)"
@@ -139,11 +161,22 @@ $(STARTUP_OBJ): $(STARTUP_SRC)
 
 run: all
 	@sudo chmod 666 /dev/ttyUSB1 2>/dev/null || true
-	sudo python3 upload.py $(BUILD_DIR)/main.bin --model $(LLAMA2_MODEL) --tokenizer $(LLAMA2_TOKENIZER) $(PROFILE_FLAG)
+	sudo python3 upload.py $(BUILD_DIR)/main.bin --model $(LLAMA2_MODEL) --tokenizer $(LLAMA2_TOKENIZER) --chat-template $(CHAT_TEMPLATE) $(PROFILE_FLAG)
 
 model $(LLAMA2_MODEL):
+ifdef LLAMA2_HF_DIR
+ifneq ($(strip $(LLAMA2_HF_DIR)),)
+	$(PYTHON) ../tools/quantize_llama2.py --hf-dir $(LLAMA2_HF_DIR) --name $(LLAMA2_MODEL_NAME) \
+	    --max-seq $(MAX_SEQ) --prompt-style $(CHAT_TEMPLATE) --smoothquant $(SMOOTHQUANT) \
+	    --wbits $(WBITS) --cls-bits $(CLS_BITS) --out $(LLAMA2_MODEL) --ref $(LLAMA2_REF)
+else
 	$(PYTHON) ../tools/quantize_llama2.py --size $(LLAMA2) --wbits $(WBITS) --cls-bits $(CLS_BITS) \
 	    --out $(LLAMA2_MODEL) --ref $(LLAMA2_REF)
+endif
+else
+	$(PYTHON) ../tools/quantize_llama2.py --size $(LLAMA2) --wbits $(WBITS) --cls-bits $(CLS_BITS) \
+	    --out $(LLAMA2_MODEL) --ref $(LLAMA2_REF)
+endif
 
 clean:
 	rm -rf $(BUILD_DIR)

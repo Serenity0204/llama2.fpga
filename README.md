@@ -13,7 +13,7 @@
 
 ## Platform Overview
 
-This repository runs quantized Llama2 inference (`stories260K`, `stories15M`, `stories42M`, and `stories110M`) on an RV32IM Tiny RISC-V SoC targeting the **Arty A7-100T** FPGA, combining a bare-metal C++17 firmware stack with a modular streaming NPU connected via `CUSTOM-0` instructions and a 128-bit AXI4 master.
+This repository runs quantized Llama-family inference (`stories260K`, `stories15M`, `stories42M`, `stories110M`, `Supra-50M-Instruct`, `SmolLM2-135M-Instruct`, and other HuggingFace `LlamaForCausalLM` checkpoints fitting in 188 MiB DDR3) on an RV32IM Tiny RISC-V SoC targeting the **Arty A7-100T** FPGA, combining a bare-metal C++17 firmware stack with a modular streaming NPU connected via `CUSTOM-0` instructions and a 128-bit AXI4 master.
 
 <img alt="SoC Architecture Diagram" src="images/SoC_Arch_Diagram.svg" />
 
@@ -93,7 +93,13 @@ chmod +x Platform/hw/run_hw.sh
 source env/bin/activate
 ```
 
-Activate `env/` in every new shell before running `make run`. Pass `--models` to `./setup_env.sh` to also download the optional `15M`, `42M`, and `110M` checkpoints (~1.3 GB).
+Activate `env/` in every new shell before running `make run`. Download optional checkpoints after cloning:
+
+- `./setup_env.sh --models` — download TinyStories `15M`, `42M`, and `110M` checkpoints (~1.3 GB) into `Platform/assets/llama2/tinyllamas/`.
+- `./setup_env.sh --hf-models` — download HuggingFace Instruct models (`SupraLabs/Supra-50M-Instruct` and `HuggingFaceTB/SmolLM2-135M-Instruct`, ~360 MB total) into `Platform/assets/llama2/hf/`.
+- `./setup_env.sh --all-models` — download both sets.
+
+`stories260K.lmdl` is bundled in the repository and works immediately without downloading additional checkpoints. Larger `.lmdl` images are git-ignored and are built automatically by `make -C Platform run` (or explicitly via `make -C Platform model`) once the source checkpoints are downloaded.
 
 ## Software Architecture (`Platform/sw/`)
 
@@ -128,33 +134,57 @@ make -C Platform prog
 ### Build & Run Firmware on FPGA
 
 ```bash
-make -C Platform run [LLAMA2=260K|15M|42M|110M] [WBITS=8|4] [CLS_BITS=8|4] [USE_SOFTWARE_CFU=1] [PROFILE=1]
+make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|4] [CLS_BITS=8|4] [CHAT_TEMPLATE=none|alpaca|chatml] [USE_SOFTWARE_CFU=1] [PROFILE=1]
 ```
+
+#### Make Flags Reference
+
+| Flag | Default | Description |
+|---|---|---|
+| `LLAMA2` | `260K` | Model preset to build/upload/run (`260K`, `15M`, `42M`, `110M`, `supra50M`, `smollm2-135M`). Automatically selects the `.lmdl` path, tokenizer, and default chat template. |
+| `WBITS` | `8` | Weight quantization bit-width (`8` = `int8`, `4` = group-wise `int4`) for Transformer layer matrices (`wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`). |
+| `CLS_BITS` | `$(WBITS)` | Weight quantization bit-width (`8` or `4`) for the final classifier (`lm_head`). Setting `WBITS=4 CLS_BITS=8` (`w4c8`) compresses layer weights to 4-bit while keeping the vocabulary projection at 8-bit. |
+| `CHAT_TEMPLATE` | Auto per model | Prompt template applied by the host console (`none` for TinyStories, `alpaca` for `supra50M`, `chatml` for `smollm2-135M`). |
+| `PROFILE` | `0` | Set `PROFILE=1` (or pass `--profile` to `upload.py`) to display detailed per-op Prefill/Decode cycle tables and NPU counters after generation. Default (`0`) shows only the generated text and compact summary table. |
+| `USE_SOFTWARE_CFU` | `0` | Set `USE_SOFTWARE_CFU=1` to disable `CUSTOM-0` hardware instructions and run strictly on the CPU integer backend. |
+| `MAX_SEQ` | `1024` | Maximum context length exported when quantizing HuggingFace models via `make -C Platform model`. |
+
+#### Supported Model Presets
+
+| `LLAMA2` Preset | Source Checkpoint | Tokenizer | Default `CHAT_TEMPLATE` | How to Obtain After Cloning |
+|---|---|---|---|---|
+| `260K` | `karpathy/tinyllamas` (bundled) | `tok512.model` (SentencePiece) | `none` | Included in repo (`stories260K.lmdl`) |
+| `15M` / `42M` / `110M` | `karpathy/tinyllamas` | `tokenizer.model` (SentencePiece, 32K) | `none` | `./setup_env.sh --models`, then `make -C Platform run LLAMA2=<size>` |
+| `supra50M` | `SupraLabs/Supra-50M-Instruct` | `tokenizer.json` (HF BPE, 32K) | `alpaca` | `./setup_env.sh --hf-models`, then `make -C Platform run LLAMA2=supra50M` |
+| `smollm2-135M` | `HuggingFaceTB/SmolLM2-135M-Instruct` | `tokenizer.json` (HF BPE, 49K) | `chatml` | `./setup_env.sh --hf-models`, then `make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=8` |
 
 Common invocations:
 
 ```bash
-make -C Platform run                         # stories260K (int8, NPU backend)
-make -C Platform run LLAMA2=15M              # stories15M (int8, NPU backend)
-make -C Platform run LLAMA2=15M WBITS=4      # stories15M (int4 weights & classifier)
-make -C Platform run LLAMA2=42M              # stories42M (int8, NPU backend)
-make -C Platform run LLAMA2=110M             # stories110M (int8, NPU backend)
-make -C Platform run USE_SOFTWARE_CFU=1      # CPU integer backend fallback
-make -C Platform run LLAMA2=15M PROFILE=1    # Print detailed per-op profiling tables
+make -C Platform run                                          # stories260K (int8, bundled)
+make -C Platform run LLAMA2=15M                               # stories15M (int8)
+make -C Platform run LLAMA2=15M WBITS=4                       # stories15M (int4 layers & classifier)
+make -C Platform run LLAMA2=42M                               # stories42M (int8)
+make -C Platform run LLAMA2=110M                              # stories110M (int8)
+make -C Platform run LLAMA2=supra50M                          # Supra-50M-Instruct (int8, Alpaca)
+make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=8   # SmolLM2-135M-Instruct (int4 layers + int8 classifier, ChatML)
+make -C Platform run LLAMA2=smollm2-135M                      # SmolLM2-135M-Instruct (int8, ChatML)
+make -C Platform run USE_SOFTWARE_CFU=1                       # CPU integer backend fallback
+make -C Platform run LLAMA2=15M PROFILE=1                     # Print detailed per-op profiling tables
 ```
 
-- By default (`PROFILE=0`), only the generated text and the compact summary table are printed. Pass `PROFILE=1` (or `--profile` to `Platform/sw/upload.py`) to display the detailed per-op Prefill/Decode profiling tables and NPU hardware counters.
 - The board must be in the bootloader before each `make run`: run `make -C Platform prog` first, or press **CPU Reset** if the uploader prints `No bootloader yet`.
 - The firmware verifies the NPU at startup with a self-test and falls back to the CPU backend if the NPU is unavailable or built with `USE_SOFTWARE_CFU=1`.
 
 ### Additional Build & Verification Targets
 
 ```bash
-make -C Platform sw_build                        # Build ELF/binary under Platform/build/sw/
-make -C Platform model LLAMA2=110M               # Quantize a checkpoint to .lmdl
-make -C Platform host_check LLAMA2=260K          # Verify CPU == NPU bit-exactness & FP32 agreement on host
-(cd Platform/sw && python3 -m unittest test_llama2_host)  # Host UART terminal unit tests (no board needed)
-make -C Platform/sw npu_sim                      # NPU RTL simulation & vector check (iverilog + vvp)
+make -C Platform sw_build                                       # Build ELF/binary under Platform/build/sw/
+make -C Platform model LLAMA2=supra50M                          # Quantize a preset checkpoint to .lmdl
+make -C Platform host_check LLAMA2=260K                         # Verify CPU == NPU bit-exactness & FP32 agreement on host
+make -C Platform host_check LLAMA2=supra50M                     # Verify Supra-50M-Instruct on host
+(cd Platform/sw && python3 -m unittest test_llama2_host)        # Host UART terminal unit tests (no board needed)
+make -C Platform/sw npu_sim                                     # NPU RTL simulation & vector check (iverilog + vvp)
 ```
 
 ## Llama2 on Tiny RISC-V
@@ -183,18 +213,24 @@ After `make run` opens the serial console, use the following menu options:
 | `a` | Platform test |
 | `s` | System info (platform constants, DDR3 range, clock, model region) |
 
-The `260K` model uses `tok512.model`; `15M`, `42M`, and `110M` use the 32,000-token `tokenizer.model`. Both are stored under `Platform/assets/llama2/`. Each request accepts up to 255 bytes of prompt text and generates up to 128 new tokens (`MAX_NEW_TOKENS`). All reported timings come from the on-chip 64-bit cycle counter (`mcycle`/`mcycleh`), excluding UART transfer time.
+The host terminal supports both SentencePiece (`.model` for TinyStories `260K`/`15M`/`42M`/`110M`) and HuggingFace BPE (`tokenizer.json` for `Supra-50M-Instruct`, `SmolLM2-135M-Instruct`, and other HF models). Each request accepts up to 255 bytes of prompt text and generates up to 128 new tokens (`MAX_NEW_TOKENS`). All reported timings come from the on-chip 64-bit cycle counter (`mcycle`/`mcycleh`), excluding UART transfer time.
 
 ### Integer Model Format (`Platform/tools/quantize_llama2.py`)
 
-`quantize_llama2.py` converts FP32 `llama2.c` checkpoints into `.lmdl` full-integer images using symmetric quantization (no floating point on the FPGA):
+`quantize_llama2.py` converts both FP32 `llama2.c` `.bin` checkpoints (`LQI8 v4`) and HuggingFace `LlamaForCausalLM` safetensors directories (`LQI8 v5`) into full-integer `.lmdl` images (no floating point on the FPGA):
 
-- Layer matmul weights are quantized to `int8` (or packed `int4` with `WBITS=4`) with per-row scales.
-- The token embedding table is quantized per row and shared with the classifier (`CLS_BITS=8|4`).
-- Activations use static per-tensor scales calibrated over self-generated prompts.
-- The residual stream is `int16`; matmul inputs, `q`/`k`/`v`, and the KV cache are `int8`.
+- Layer matmul weights are quantized to `int8` (`WBITS=8`) or group-wise packed `int4` (`WBITS=4`) with per-row scales.
+- The token embedding table is quantized per row; the classifier supports `CLS_BITS=8|4` independently of `WBITS`.
 - Softmax `exp`, SiLU, and RoPE `cos`/`sin` are stored as lookup tables in the model image; `rmsnorm` uses integer square root.
-- The script also emits `stories<size>-fp32-ref.txt` containing greedy FP32 reference tokens for five test prompts.
+- `LQI8 v5` stores per-model `bos`/`eos`/`alt_eos` token IDs and supports arbitrary `rms_norm_eps` and `rope_theta` directly from `config.json`.
+- To quantize any custom HuggingFace `LlamaForCausalLM` directory (fitting within the 188 MiB DDR3 model region):
+
+```bash
+python3 Platform/tools/quantize_llama2.py \
+    --hf-dir /path/to/hf-model-dir \
+    --name mymodel --max-seq 1024 \
+    --prompt-style chatml --wbits 4 --cls-bits 8
+```
 
 ## Optimizations & Performance
 

@@ -15,9 +15,19 @@ void CPUBackend::embed(Span<const int8_t> weightRow, Requant rq, Span<int16_t> o
     CPUVectorOps::embed(weightRow, rq, out);
 }
 
+void CPUBackend::embed32(Span<const int8_t> weightRow, Requant rq, Span<int32_t> out)
+{
+    CPUVectorOps::embed32(weightRow, rq, out);
+}
+
 void CPUBackend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out)
 {
     CPUVectorOps::rmsNorm(x, weights, eps, out);
+}
+
+void CPUBackend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out)
+{
+    CPUVectorOps::rmsNorm32(x, weights, eps, out);
 }
 
 void CPUBackend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRow, int headSize, Requant rq,
@@ -30,6 +40,12 @@ void CPUBackend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const
                         Span<int8_t> out)
 {
     CPUVectorOps::swiglu(h1, h3, siluLut, rq, out);
+}
+
+int CPUBackend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span<const int16_t> siluLut257, Requant rq,
+                            Span<int32_t> tmp32, Span<int8_t> out)
+{
+    return CPUVectorOps::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
 }
 
 void CPUBackend::requantizeAll(Span<const int32_t> acc, Requant rq, Span<int8_t> out)
