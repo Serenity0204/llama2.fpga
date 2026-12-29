@@ -9,7 +9,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 module attn_value_dp #(
-    parameter integer ACT_AW = 11
+    parameter integer ACT_AW = 12
 ) (
     input  wire              clk,
     input  wire              rst_n,

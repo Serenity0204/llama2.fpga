@@ -21,7 +21,7 @@
 class Transformer
 {
 public:
-    static constexpr int PREFILL_TILE_TOKENS = 16;
+    static constexpr int PREFILL_TILE_TOKENS = 8;
 
     Transformer();
 
@@ -56,6 +56,8 @@ private:
     void allocateWorkspaces();
     void runTileLayers(Span<const int> tileTokens, int startPos, int seqId);
     void runSingleTokenLayers(int token, int pos, int seqId);
+    bool canUseResidentDecode() const;
+    bool runResidentDecodeLayers(int token, int pos, int seqId, uint16_t& xbActOut, uint16_t& argmaxScratchOut);
     AttentionParams makeAttentionParams(const LayerWeights& layer) const;
 
     ModelConfig config;

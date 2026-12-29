@@ -66,6 +66,9 @@ DEFINES      := $(APP_DEFINES)
 ifeq ($(USE_SOFTWARE_CFU),1)
 DEFINES      += -DCFU_SOFTWARE_DEFINED
 endif
+ifeq ($(PROFILE),1)
+DEFINES      += -DPROFILE_SYNC_NPU
+endif
 COMMON_FLAGS := $(ARCH_FLAGS) -O3 -g -ffunction-sections -fdata-sections -fno-builtin \
                 -Wall -Wextra --param ggc-min-expand=0 --param ggc-min-heapsize=1024000 \
                 -MMD -MP

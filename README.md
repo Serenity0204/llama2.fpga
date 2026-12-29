@@ -22,7 +22,7 @@ This repository runs quantized Llama-family inference (`stories260K`, `stories15
 - **ISA**: RV32IM with M-mode `mcycle`/`mcycleh` counters, `fence.i`, and the `Zicbom` cache-block management extension (`clean` / `invalidate` for explicit DMA coherency).
 - **CPU & SoC RTL (`Platform/hw/srcs/sources_1/imports/`)**: Contains the CPU pipeline, instruction/data caches, AXI bridges, and SoC top-level in a flat layout. Extending the accelerator does not require modifying CPU RTL.
 - **Constraints (`Platform/hw/srcs/constrs_1/new/`)**: `Arty-A7-100T-Master.xdc` and `mig.xdc`.
-- **Accelerator (`Platform/hw/srcs/NPU.v` + `Platform/hw/srcs/npu/`)**: Top-level structural wrapper `NPU.v` connecting the CPU `CUSTOM-0` interface and a 128-bit AXI4 master to modular submodules under `Platform/hw/srcs/npu/` (`top/`, `dma/`, `memory/`, `common/`, `sys/`, `compute/linear/`, `compute/attn/`).
+- **Accelerator (`Platform/hw/srcs/NPU.v` + `Platform/hw/srcs/npu/`)**: Top-level structural wrapper `NPU.v` connecting the CPU `CUSTOM-0` interface and a 128-bit AXI4 master to modular submodules under `Platform/hw/srcs/npu/` (`top/`, `dma/`, `memory/`, `common/`, `sys/`, `compute/linear/`, `compute/vec/`, `compute/attn/`).
 
 ### Extended ISA (`CUSTOM-0`)
 
@@ -30,7 +30,7 @@ The platform uses the official RISC-V `CUSTOM-0` R-type opcode to dispatch comma
 
 ![R-type](images/R-type.png)
 
-- `funct3` selects the accelerator unit (`4` = linear, `6` = attention, `7` = system/status/counters).
+- `funct3` selects the accelerator unit (`4` = linear, `5` = vector, `6` = attention, `7` = system/status/counters).
 - `funct7`, `rs1`, and `rs2` encode the operation, argument registers, and operands.
 - The CPU asserts `NPU_start` to issue an instruction and resumes once the NPU places the 32-bit result on `NPU_out` and asserts `NPU_done`.
 
@@ -234,7 +234,7 @@ python3 Platform/tools/quantize_llama2.py \
 
 ## Optimizations & Performance
 
-For SoC clock unification, CPU/NPU microarchitecture design, profiling analysis, post-route timing, FPGA resource utilization, and real-board benchmark results across `260K`, `15M`, `42M`, and `110M`, see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
+For SoC clock unification, CPU/NPU v6 microarchitecture design, profiling analysis, post-route timing, FPGA resource utilization, and real-board benchmark results across TinyStories (`260K`–`110M`) and HuggingFace Instruct models (`Supra-50M`, `SmolLM2-135M`), see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
 
 ## Upstream Attribution & Optional Host Tools
 

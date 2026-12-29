@@ -82,6 +82,7 @@ add_files -norecurse [make_wrapper -files [get_files MMIO.bd] -top]
 
 set_property top SoC [current_fileset]
 update_compile_order -fileset sources_1
+set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs 8
 wait_on_run impl_1
 

@@ -1,17 +1,18 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // System control & DMA unit (funct3 = 7):
-//   op 0: INFO            -> {16'h4E05, 8'(NVEC), 8'(ACT_KB)} = 32'h4E05_0420
+//   op 0: INFO            -> {16'h4E06, 8'(NVEC), 8'(ACT_KB)} = 32'h4E06_0840
 //   op 1: COUNTER         -> rs1[1:0]: 0=busy, 1=rd_beats, 2=rd_stalls, 3=wr_beats
 //   op 2: CLEAR_COUNTERS  -> clear all 4 performance counters
 //   op 3: DMA_LOAD        -> copy DDR (rs1) -> act_sram (rs2[15:0]), bytes=rs2[31:16]
 //   op 4: DMA_STORE       -> copy act_sram (rs2[15:0]) -> DDR (rs1), bytes=rs2[31:16]
+//   op 5: WAIT            -> handled by npu_dispatcher (no-op OK here)
 //////////////////////////////////////////////////////////////////////////////////
 
 module sys_unit #(
-    parameter integer NVEC   = 4,
-    parameter integer ACT_KB = 32,
-    parameter integer ACT_AW = 11
+    parameter integer NVEC   = 8,
+    parameter integer ACT_KB = 64,
+    parameter integer ACT_AW = 12
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -71,11 +72,12 @@ module sys_unit #(
     localparam [5:0] OP_CLEAR  = 6'd2;
     localparam [5:0] OP_LOAD   = 6'd3;
     localparam [5:0] OP_STORE  = 6'd4;
+    localparam [5:0] OP_WAIT   = 6'd5;
 
     localparam [31:0] STATUS_OK   = 32'd0;
     localparam [31:0] STATUS_BAD  = {2'd1, 30'd0};
     localparam [31:0] STATUS_ERR  = {2'd2, 30'd0};
-    localparam [31:0] INFO_WORD   = {16'h4E05, NVEC[7:0], ACT_KB[7:0]};
+    localparam [31:0] INFO_WORD   = {16'h4E06, NVEC[7:0], ACT_KB[7:0]};
     localparam integer ACT_BYTES  = ACT_KB * 1024;
 
     localparam [2:0] ST_IDLE       = 3'd0;
@@ -206,6 +208,10 @@ module sys_unit #(
                                     total_beats_r <= {1'b0, req_bytes[15:4]};
                                     state         <= ST_ST_CMD;
                                 end
+                            end
+                            OP_WAIT: begin
+                                done_o   <= 1'b1;
+                                result_o <= STATUS_OK;
                             end
                             default: begin
                                 done_o   <= 1'b1;

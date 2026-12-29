@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Linear engine epilogue:
+// Linear engine epilogue (NPU v6, NVEC=8, ACT_AW=12):
 //   - Row result FIFO (hides requant latency behind weight streaming)
 //   - Shared pipelined requant_pipe (bit-exact with FixedPoint.hpp)
 //   - Fused output stages:
@@ -8,12 +8,14 @@
 //       1: Out16    (sat16 -> act_sram halfword write)
 //       2: Residual (sat16(old + v) -> act_sram RMW)
 //       3: Out32    (int32 stream -> axi_wr_dma, 4 words/beat with tail WSTRB)
-//       4: Argmax   (strict >, first row wins ties; writes best_r[0..nvec-1])
+//       4: Argmax   (strict >, first row wins ties; writes 1 beat when nvec<=4,
+//                    2 consecutive beats [0..3] & [4..7] when nvec>4)
 //////////////////////////////////////////////////////////////////////////////////
 
 module linear_epilogue #(
-    parameter integer NVEC   = 4,
-    parameter integer ACT_AW = 11
+    parameter integer NVEC   = 8,
+    parameter integer ACT_AW = 12,
+    parameter integer VEC_W  = (NVEC > 1) ? $clog2(NVEC) : 1
 ) (
     input  wire                   clk,
     input  wire                   rst_n,
@@ -21,7 +23,7 @@ module linear_epilogue #(
     // Job config
     input  wire                   cfg_start_pulse_i,
     input  wire [2:0]             cfg_epi_i,
-    input  wire [1:0]             cfg_nvec_m1_i,
+    input  wire [VEC_W-1:0]       cfg_nvec_m1_i,
     input  wire [15:0]            cfg_rows_i,
     input  wire [15:0]            cfg_out_act_i,
     input  wire [15:0]            cfg_out_stride_i,
@@ -61,7 +63,8 @@ module linear_epilogue #(
     localparam [2:0] EPI_OUT32  = 3'd3;
     localparam [2:0] EPI_ARGMAX = 3'd4;
 
-    localparam integer ROW_FIFO_W = 16 + 32 + 32 + NVEC*32; // 208 bits
+    localparam integer ROW_FIFO_W = 16 + 32 + 32 + NVEC*32; // 336 bits for NVEC=8
+    localparam integer META_W     = 1 + 1 + VEC_W + 16;     // 21 bits for NVEC=8
 
     // ------------------------------------------------------------------------
     // Row result FIFO (DEPTH=16, backpressure at count >= 8)
@@ -134,7 +137,7 @@ module linear_epilogue #(
     // ------------------------------------------------------------------------
     // Issue elements (j = 0..nvec_m1) into requant_pipe
     // ------------------------------------------------------------------------
-    reg [1:0]         iss_j;
+    reg [VEC_W-1:0]   iss_j;
     reg               iss_active;
     reg [NVEC*32-1:0] iss_acc_r;
     reg signed [31:0] iss_m_r;
@@ -145,15 +148,15 @@ module linear_epilogue #(
     reg signed [31:0] rq_x_i;
     reg signed [31:0] rq_m_i;
     reg [31:0]        rq_s_i;
-    // Meta: {is_last_row, is_last_vec, j[1:0], row_idx[15:0]} = 20 bits
-    reg [19:0]        rq_meta_i;
+    // Meta: {is_last_row, is_last_vec, j[VEC_W-1:0], row_idx[15:0]}
+    reg [META_W-1:0]  rq_meta_i;
 
     wire              rq_valid_o;
     wire signed [31:0] rq_out_o;
-    wire [19:0]       rq_meta_o;
+    wire [META_W-1:0] rq_meta_o;
 
     requant_pipe #(
-        .META_W(20)
+        .META_W(META_W)
     ) u_requant (
         .clk    (clk),
         .rst_n  (rst_n),
@@ -203,15 +206,15 @@ module linear_epilogue #(
     endfunction
 
     // Output metadata decoded from requant_pipe output
-    wire        out_last_row = rq_meta_o[19];
-    wire        out_last_vec = rq_meta_o[18];
-    wire [1:0]  out_j        = rq_meta_o[17:16];
-    wire [15:0] out_row_idx  = rq_meta_o[15:0];
+    wire             out_last_row = rq_meta_o[META_W-1];
+    wire             out_last_vec = rq_meta_o[META_W-2];
+    wire [VEC_W-1:0] out_j        = rq_meta_o[16 +: VEC_W];
+    wire [15:0]      out_row_idx  = rq_meta_o[15:0];
 
-    // Address calculation for Out8 / Out16 / Residual
-    wire [17:0] out_base_off = {2'd0, cfg_out_act_i} + (out_j * cfg_out_stride_i);
-    wire [17:0] addr_o8      = out_base_off + {2'd0, out_row_idx};
-    wire [17:0] addr_o16     = out_base_off + {1'b0, out_row_idx, 1'b0};
+    // Address calculation for Out8 / Out16 / Residual (widened for NVEC=8 & 64 KiB)
+    wire [19:0] out_base_off = {4'd0, cfg_out_act_i} + (out_j * cfg_out_stride_i);
+    wire [19:0] addr_o8      = out_base_off + {4'd0, out_row_idx};
+    wire [19:0] addr_o16     = out_base_off + {3'd0, out_row_idx, 1'b0};
 
     wire [7:0]  s8_val  = sat8_fn(rq_out_o);
     wire [15:0] s16_val = sat16_fn({rq_out_o[31], rq_out_o});
@@ -226,16 +229,36 @@ module linear_epilogue #(
     reg [15:0]  pack_strb_r;
     reg [1:0]   pack_idx_r;
 
-    // Argmax tracking registers
+    // Argmax tracking registers (1 beat if nvec <= 4, 2 beats if nvec > 4)
     reg signed [31:0] best_v_r [0:NVEC-1];
     reg [31:0]        best_idx_r [0:NVEC-1];
-    reg               argmax_wr_pend;
+    reg [1:0]         argmax_wr_state;
+    localparam [1:0] AM_IDLE  = 2'd0;
+    localparam [1:0] AM_BEAT0 = 2'd1;
+    localparam [1:0] AM_BEAT1 = 2'd2;
 
     assign argmax_r0_o = best_idx_r[0];
 
-    wire [15:0] argmax_strb = (cfg_nvec_m1_i == 2'd0) ? 16'h000F :
-                              (cfg_nvec_m1_i == 2'd1) ? 16'h00FF :
-                              (cfg_nvec_m1_i == 2'd2) ? 16'h0FFF : 16'hFFFF;
+    wire [255:0] best_idx_flat;
+    genvar gi;
+    generate
+        for (gi = 0; gi < 8; gi = gi + 1) begin : gen_am_flat
+            if (gi < NVEC) begin : gen_am_valid
+                assign best_idx_flat[32*gi +: 32] = best_idx_r[gi];
+            end else begin : gen_am_zero
+                assign best_idx_flat[32*gi +: 32] = 32'd0;
+            end
+        end
+    endgenerate
+
+    wire [3:0]  nvec_m1_ext  = {{(4-VEC_W){1'b0}}, cfg_nvec_m1_i};
+    wire        am_two_beats = (nvec_m1_ext >= 4'd4);
+    wire [15:0] argmax_strb0 = (nvec_m1_ext == 4'd0) ? 16'h000F :
+                               (nvec_m1_ext == 4'd1) ? 16'h00FF :
+                               (nvec_m1_ext == 4'd2) ? 16'h0FFF : 16'hFFFF;
+    wire [15:0] argmax_strb1 = (nvec_m1_ext == 4'd4) ? 16'h000F :
+                               (nvec_m1_ext == 4'd5) ? 16'h00FF :
+                               (nvec_m1_ext == 4'd6) ? 16'h0FFF : 16'hFFFF;
 
     // Combinational next state for Out32 packer
     reg [127:0] next_pack_data;
@@ -246,7 +269,7 @@ module linear_epilogue #(
     integer a;
     always @(posedge clk) begin
         if (!rst_n) begin
-            iss_j             <= 2'd0;
+            iss_j             <= {VEC_W{1'b0}};
             iss_active        <= 1'b0;
             iss_acc_r         <= {(NVEC*32){1'b0}};
             iss_m_r           <= 32'sd0;
@@ -256,7 +279,7 @@ module linear_epilogue #(
             rq_x_i            <= 32'sd0;
             rq_m_i            <= 32'sd0;
             rq_s_i            <= 32'd0;
-            rq_meta_i         <= 20'd0;
+            rq_meta_i         <= {META_W{1'b0}};
             rq_inflight       <= 4'd0;
             sram_wr_en_o      <= 1'b0;
             sram_wr_addr_o    <= {ACT_AW{1'b0}};
@@ -273,7 +296,7 @@ module linear_epilogue #(
             pack_idx_r        <= 2'd0;
             pack_fifo_wr_en   <= 1'b0;
             pack_fifo_wr_data <= 144'd0;
-            argmax_wr_pend    <= 1'b0;
+            argmax_wr_state   <= AM_IDLE;
             for (a = 0; a < NVEC; a = a + 1) begin
                 best_v_r[a]   <= 32'sd0;
                 best_idx_r[a] <= 32'd0;
@@ -285,14 +308,14 @@ module linear_epilogue #(
             pack_fifo_wr_en <= 1'b0;
 
             if (cfg_start_pulse_i) begin
-                iss_active     <= 1'b0;
-                iss_j          <= 2'd0;
-                rq_inflight    <= 4'd0;
-                res_state      <= RES_IDLE;
-                pack_data_r    <= 128'd0;
-                pack_strb_r    <= 16'd0;
-                pack_idx_r     <= 2'd0;
-                argmax_wr_pend <= 1'b0;
+                iss_active      <= 1'b0;
+                iss_j           <= {VEC_W{1'b0}};
+                rq_inflight     <= 4'd0;
+                res_state       <= RES_IDLE;
+                pack_data_r     <= 128'd0;
+                pack_strb_r     <= 16'd0;
+                pack_idx_r      <= 2'd0;
+                argmax_wr_state <= AM_IDLE;
                 for (a = 0; a < NVEC; a = a + 1) begin
                     best_v_r[a]   <= 32'sd0;
                     best_idx_r[a] <= 32'd0;
@@ -314,18 +337,18 @@ module linear_epilogue #(
                         iss_m_r    <= rf_m;
                         iss_s_r    <= rf_s;
                         iss_idx_r  <= rf_idx;
-                        iss_j      <= 2'd1;
+                        iss_j      <= {{(VEC_W-1){1'b0}}, 1'b1};
 
                         rq_valid_i <= 1'b1;
                         rq_x_i     <= $signed(rf_acc[31:0]);
                         rq_m_i     <= rf_m;
                         rq_s_i     <= rf_s;
                         rq_meta_i  <= {(rf_idx + 16'd1 >= cfg_rows_i),
-                                       (cfg_nvec_m1_i == 2'd0),
-                                       2'd0,
+                                       (cfg_nvec_m1_i == {VEC_W{1'b0}}),
+                                       {VEC_W{1'b0}},
                                        rf_idx};
 
-                        iss_active <= (cfg_nvec_m1_i != 2'd0);
+                        iss_active <= (cfg_nvec_m1_i != {VEC_W{1'b0}});
                     end
                 end else if (can_issue) begin
                     rq_valid_i <= 1'b1;
@@ -338,9 +361,9 @@ module linear_epilogue #(
                                    iss_idx_r};
                     if (iss_j == cfg_nvec_m1_i) begin
                         iss_active <= 1'b0;
-                        iss_j      <= 2'd0;
+                        iss_j      <= {VEC_W{1'b0}};
                     end else begin
-                        iss_j <= iss_j + 2'd1;
+                        iss_j <= iss_j + {{(VEC_W-1){1'b0}}, 1'b1};
                     end
                 end
 
@@ -397,7 +420,7 @@ module linear_epilogue #(
                                 best_idx_r[out_j] <= {16'd0, out_row_idx};
                             end
                             if (out_last_row && out_last_vec) begin
-                                argmax_wr_pend <= 1'b1;
+                                argmax_wr_state <= AM_BEAT0;
                             end
                         end
 
@@ -419,13 +442,19 @@ module linear_epilogue #(
                     res_state      <= RES_IDLE;
                 end
 
-                // Argmax final write (after last best_idx_r update has settled)
-                if (argmax_wr_pend) begin
-                    sram_wr_en_o   <= 1'b1;
-                    sram_wr_addr_o <= cfg_out_act_i[ACT_AW+3:4];
-                    sram_wr_data_o <= {best_idx_r[3], best_idx_r[2], best_idx_r[1], best_idx_r[0]};
-                    sram_wr_strb_o <= argmax_strb;
-                    argmax_wr_pend <= 1'b0;
+                // Argmax final write(s) after last best_idx_r update has settled
+                if (argmax_wr_state == AM_BEAT0) begin
+                    sram_wr_en_o    <= 1'b1;
+                    sram_wr_addr_o  <= cfg_out_act_i[ACT_AW+3:4];
+                    sram_wr_data_o  <= best_idx_flat[127:0];
+                    sram_wr_strb_o  <= argmax_strb0;
+                    argmax_wr_state <= am_two_beats ? AM_BEAT1 : AM_IDLE;
+                end else if (argmax_wr_state == AM_BEAT1) begin
+                    sram_wr_en_o    <= 1'b1;
+                    sram_wr_addr_o  <= cfg_out_act_i[ACT_AW+3:4] + {{(ACT_AW-1){1'b0}}, 1'b1};
+                    sram_wr_data_o  <= best_idx_flat[255:128];
+                    sram_wr_strb_o  <= argmax_strb1;
+                    argmax_wr_state <= AM_IDLE;
                 end
             end
         end
@@ -433,6 +462,6 @@ module linear_epilogue #(
 
     assign busy_o = !rf_empty || iss_active || rq_valid_i || (rq_inflight != 4'd0) ||
                     (res_state != RES_IDLE) || !pack_fifo_empty || pack_fifo_wr_en ||
-                    argmax_wr_pend;
+                    (argmax_wr_state != AM_IDLE);
 
 endmodule

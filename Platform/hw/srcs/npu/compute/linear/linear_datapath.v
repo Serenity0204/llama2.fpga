@@ -1,23 +1,27 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Linear engine datapath:
-//   - NVEC=4 local activation buffers (even/odd banked for 2-beat int4 reads)
+// Linear engine datapath (NPU v6):
+//   - NVEC=8 local activation buffers (even/odd banked for 2-beat int4 reads)
 //   - 64-byte int4 group scale register buffer
-//   - NVEC=4 pipelined mac_lanes instances (1 weight beat/cycle throughput)
+//   - NVEC/2=4 pipelined mac_lanes_pair DSP48E1 SIMD instances
+//     (128 int8 MACs/cycle, 256 int4 MACs/cycle, 1 weight beat/cycle throughput)
+//   - 4-stage metadata delay matching mac_lanes_pair latency
 //   - 3-stage group-scale multiply & int32 accumulator pipeline
 //////////////////////////////////////////////////////////////////////////////////
 
 module linear_datapath #(
-    parameter integer NVEC = 4
+    parameter integer NVEC  = 8,
+    parameter integer VEC_W = (NVEC > 1) ? $clog2(NVEC) : 1
 ) (
     input  wire                clk,
     input  wire                rst_n,
 
     input  wire                cfg_is_int4_i,
+    input  wire [VEC_W-1:0]    cfg_nvec_m1_i,
 
     // Preload ports
     input  wire                x_wr_en_i,
-    input  wire [1:0]          x_wr_vec_i,
+    input  wire [VEC_W-1:0]    x_wr_vec_i,
     input  wire [6:0]          x_wr_beat_i,
     input  wire [127:0]        x_wr_data_i,
 
@@ -47,6 +51,8 @@ module linear_datapath #(
 
     output wire                busy_o
 );
+
+    localparam integer NPAIRS = NVEC / 2;
 
     // ------------------------------------------------------------------------
     // Group scale buffer (64 x uint8, zero-latency read on feed cycle)
@@ -116,68 +122,87 @@ module linear_datapath #(
     end
 
     // ------------------------------------------------------------------------
-    // NVEC banked activation buffers + mac_lanes instances
+    // NVEC/2 pairs of banked activation buffers + DSP48E1 SIMD mac_lanes_pair
     // ------------------------------------------------------------------------
-    wire               mac_valid [0:NVEC-1];
+    wire               mac_valid [0:NPAIRS-1];
     wire signed [21:0] mac_sum   [0:NVEC-1];
 
-    genvar j;
+    genvar p;
     generate
-        for (j = 0; j < NVEC; j = j + 1) begin : gen_vec
-            (* ram_style = "block" *) reg [127:0] x_even [0:63];
-            (* ram_style = "block" *) reg [127:0] x_odd  [0:63];
-            reg [127:0] x_even_q;
-            reg [127:0] x_odd_q;
+        for (p = 0; p < NPAIRS; p = p + 1) begin : gen_pair
+            localparam [VEC_W-1:0] IDX0 = 2 * p;
+            localparam [VEC_W-1:0] IDX1 = 2 * p + 1;
 
-            wire wr_this_even = x_wr_en_i && (x_wr_vec_i == j[1:0]) && !x_wr_beat_i[0];
-            wire wr_this_odd  = x_wr_en_i && (x_wr_vec_i == j[1:0]) &&  x_wr_beat_i[0];
+            (* ram_style = "block" *) reg [127:0] x0_even [0:63];
+            (* ram_style = "block" *) reg [127:0] x0_odd  [0:63];
+            (* ram_style = "block" *) reg [127:0] x1_even [0:63];
+            (* ram_style = "block" *) reg [127:0] x1_odd  [0:63];
+            reg [127:0] x0_even_q, x0_odd_q;
+            reg [127:0] x1_even_q, x1_odd_q;
+
+            wire wr0_even = x_wr_en_i && (x_wr_vec_i == IDX0) && !x_wr_beat_i[0];
+            wire wr0_odd  = x_wr_en_i && (x_wr_vec_i == IDX0) &&  x_wr_beat_i[0];
+            wire wr1_even = x_wr_en_i && (x_wr_vec_i == IDX1) && !x_wr_beat_i[0];
+            wire wr1_odd  = x_wr_en_i && (x_wr_vec_i == IDX1) &&  x_wr_beat_i[0];
 
             always @(posedge clk) begin
-                if (wr_this_even) x_even[x_wr_beat_i[6:1]] <= x_wr_data_i;
-                if (wr_this_odd)  x_odd[x_wr_beat_i[6:1]]  <= x_wr_data_i;
+                if (wr0_even) x0_even[x_wr_beat_i[6:1]] <= x_wr_data_i;
+                if (wr0_odd)  x0_odd[x_wr_beat_i[6:1]]  <= x_wr_data_i;
+                if (wr1_even) x1_even[x_wr_beat_i[6:1]] <= x_wr_data_i;
+                if (wr1_odd)  x1_odd[x_wr_beat_i[6:1]]  <= x_wr_data_i;
                 if (feed_valid_i) begin
-                    x_even_q <= x_even[x_rd_addr];
-                    x_odd_q  <= x_odd[x_rd_addr];
+                    x0_even_q <= x0_even[x_rd_addr];
+                    x0_odd_q  <= x0_odd[x_rd_addr];
+                    x1_even_q <= x1_even[x_rd_addr];
+                    x1_odd_q  <= x1_odd[x_rd_addr];
                 end
             end
 
-            wire [127:0] x_b0 = is_int4_a0 ? x_even_q : (x_odd_sel_a0 ? x_odd_q : x_even_q);
-            wire [127:0] x_b1 = x_odd_q;
+            wire lane0_act = (IDX0 <= cfg_nvec_m1_i);
+            wire lane1_act = (IDX1 <= cfg_nvec_m1_i);
 
-            mac_lanes u_mac (
-                .clk      (clk),
-                .rst_n    (rst_n),
-                .valid_i  (v_a0),
-                .is_int4_i(is_int4_a0),
-                .w_beat_i (w_beat_a0),
-                .x_beat0_i(x_b0),
-                .x_beat1_i(x_b1),
-                .valid_o  (mac_valid[j]),
-                .sum_o    (mac_sum[j])
+            wire [127:0] x0_b0 = lane0_act ? (is_int4_a0 ? x0_even_q : (x_odd_sel_a0 ? x0_odd_q : x0_even_q)) : 128'd0;
+            wire [127:0] x0_b1 = lane0_act ? x0_odd_q : 128'd0;
+            wire [127:0] x1_b0 = lane1_act ? (is_int4_a0 ? x1_even_q : (x_odd_sel_a0 ? x1_odd_q : x1_even_q)) : 128'd0;
+            wire [127:0] x1_b1 = lane1_act ? x1_odd_q : 128'd0;
+
+            mac_lanes_pair u_mac_pair (
+                .clk       (clk),
+                .rst_n     (rst_n),
+                .valid_i   (v_a0),
+                .is_int4_i (is_int4_a0),
+                .w_beat_i  (w_beat_a0),
+                .x0_beat0_i(x0_b0),
+                .x0_beat1_i(x0_b1),
+                .x1_beat0_i(x1_b0),
+                .x1_beat1_i(x1_b1),
+                .valid_o   (mac_valid[p]),
+                .sum0_o    (mac_sum[2*p]),
+                .sum1_o    (mac_sum[2*p+1])
             );
         end
     endgenerate
 
     // ------------------------------------------------------------------------
-    // Metadata delay matching mac_lanes 3-cycle latency (m1 -> m2 -> m3)
+    // Metadata delay matching mac_lanes_pair 4-cycle latency (m0 -> m1 -> m2 -> m3)
     // ------------------------------------------------------------------------
-    reg [2:0]         v_m;
-    reg               is_int4_m   [0:2];
-    reg [7:0]         scale_m     [0:2];
-    reg [15:0]        row_idx_m   [0:2];
-    reg signed [31:0] m_m         [0:2];
-    reg [31:0]        s_m         [0:2];
-    reg [5:0]         grp_idx_m   [0:2];
-    reg               grp_first_m [0:2];
-    reg               grp_last_m  [0:2];
-    reg               row_first_m [0:2];
-    reg               row_last_m  [0:2];
+    reg [3:0]         v_m;
+    reg               is_int4_m   [0:3];
+    reg [7:0]         scale_m     [0:3];
+    reg [15:0]        row_idx_m   [0:3];
+    reg signed [31:0] m_m         [0:3];
+    reg [31:0]        s_m         [0:3];
+    reg [5:0]         grp_idx_m   [0:3];
+    reg               grp_first_m [0:3];
+    reg               grp_last_m  [0:3];
+    reg               row_first_m [0:3];
+    reg               row_last_m  [0:3];
 
     integer st;
     always @(posedge clk) begin
         if (!rst_n) begin
-            v_m <= 3'd0;
-            for (st = 0; st < 3; st = st + 1) begin
+            v_m <= 4'd0;
+            for (st = 0; st < 4; st = st + 1) begin
                 is_int4_m[st]   <= 1'b0;
                 scale_m[st]     <= 8'd0;
                 row_idx_m[st]   <= 16'd0;
@@ -202,7 +227,7 @@ module linear_datapath #(
             row_first_m[0] <= row_first_a0;
             row_last_m[0]  <= row_last_a0;
 
-            for (st = 1; st < 3; st = st + 1) begin
+            for (st = 1; st < 4; st = st + 1) begin
                 v_m[st]         <= v_m[st-1];
                 is_int4_m[st]   <= is_int4_m[st-1];
                 scale_m[st]     <= scale_m[st-1];
@@ -255,19 +280,19 @@ module linear_datapath #(
         end else begin
             v_s1 <= mac_valid[0];
             if (mac_valid[0]) begin
-                is_int4_s1   <= is_int4_m[2];
-                scale_s1     <= scale_m[2];
-                emit_term_s1 <= !is_int4_m[2] || grp_last_m[2];
-                acc_first_s1 <= is_int4_m[2] ? (grp_idx_m[2] == 6'd0) : row_first_m[2];
-                acc_last_s1  <= row_last_m[2];
-                row_idx_s1   <= row_idx_m[2];
-                m_s1         <= m_m[2];
-                s_s1         <= s_m[2];
+                is_int4_s1   <= is_int4_m[3];
+                scale_s1     <= scale_m[3];
+                emit_term_s1 <= !is_int4_m[3] || grp_last_m[3];
+                acc_first_s1 <= is_int4_m[3] ? (grp_idx_m[3] == 6'd0) : row_first_m[3];
+                acc_last_s1  <= row_last_m[3];
+                row_idx_s1   <= row_idx_m[3];
+                m_s1         <= m_m[3];
+                s_s1         <= s_m[3];
 
                 for (v = 0; v < NVEC; v = v + 1) begin
                     sum_ext   = {{10{mac_sum[v][21]}}, mac_sum[v]};
-                    next_gsum = (is_int4_m[2] && !grp_first_m[2]) ? (gsum_r[v] + sum_ext) : sum_ext;
-                    if (is_int4_m[2]) begin
+                    next_gsum = (is_int4_m[3] && !grp_first_m[3]) ? (gsum_r[v] + sum_ext) : sum_ext;
+                    if (is_int4_m[3]) begin
                         gsum_r[v] <= next_gsum;
                     end
                     gs_s1[v] <= next_gsum;
@@ -354,6 +379,6 @@ module linear_datapath #(
         end
     end
 
-    assign busy_o = feed_valid_i || v_a0 || (v_m != 3'd0) || v_s1 || v_s2 || row_out_valid_o;
+    assign busy_o = feed_valid_i || v_a0 || (v_m != 4'd0) || v_s1 || v_s2 || row_out_valid_o;
 
 endmodule

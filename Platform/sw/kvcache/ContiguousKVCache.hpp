@@ -26,6 +26,7 @@ public:
     void append(int seqId, int layer, int pos, Span<const int8_t> k, Span<const int8_t> v) override;
     void appendBatch(int seqId, int layer, int startPos, MatrixView<const int8_t> kBatch,
                      MatrixView<const int8_t> vBatch) override;
+    bool directAppendPtrs(int seqId, int layer, int pos, int8_t** kOut, int8_t** vOut) override;
 
     void visitBlocks(int seqId, int layer, int posCount, KVBlockVisitor visitor, void* userData) const override;
     void rollback(int seqId, int newLen) override;

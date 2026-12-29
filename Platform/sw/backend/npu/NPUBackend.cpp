@@ -12,23 +12,23 @@
 namespace
 {
 
-constexpr int NPU_MAX_ROWS = 65535;
-// Multiple of 4 so int32 row-tiled output offsets remain 16-byte aligned.
-constexpr int NPU_ROW_TILE = 65532;
+    constexpr int NPU_MAX_ROWS = 65535;
+    // Multiple of 4 so int32 row-tiled output offsets remain 16-byte aligned.
+    constexpr int NPU_ROW_TILE = 65532;
 
-bool isAligned16(const void* ptr)
-{
-    return (reinterpret_cast<uintptr_t>(ptr) & (DMA_ALIGNMENT - 1u)) == 0u;
-}
+    bool isAligned16(const void* ptr)
+    {
+        return (reinterpret_cast<uintptr_t>(ptr) & (DMA_ALIGNMENT - 1u)) == 0u;
+    }
 
-QuantMatrix sliceRows(const QuantMatrix& w, int rowStart, int numRows)
-{
-    QuantMatrix sub = w;
-    sub.rows = numRows;
-    sub.data = w.data.subspan(static_cast<size_t>(rowStart) * static_cast<size_t>(w.recordBytes),
-                              static_cast<size_t>(numRows) * static_cast<size_t>(w.recordBytes));
-    return sub;
-}
+    QuantMatrix sliceRows(const QuantMatrix& w, int rowStart, int numRows)
+    {
+        QuantMatrix sub = w;
+        sub.rows = numRows;
+        sub.data = w.data.subspan(static_cast<size_t>(rowStart) * static_cast<size_t>(w.recordBytes),
+                                  static_cast<size_t>(numRows) * static_cast<size_t>(w.recordBytes));
+        return sub;
+    }
 
 } // namespace
 
@@ -62,7 +62,7 @@ bool NPUBackend::canAccelerateLinear(const QuantMatrix& w) const
 
 int NPUBackend::chooseChunkSize(const QuantMatrix& w, Epilogue epi, int maxTokens) const
 {
-    const size_t actLimit = static_cast<size_t>(NPUDriver::NPU_MAX_ACT_BYTES);
+    const size_t actLimit = static_cast<size_t>(NPUDriver::actBytes());
     const size_t xStride = alignUp(static_cast<size_t>(w.cols), DMA_ALIGNMENT);
 
     size_t outStride = 0u;
@@ -75,16 +75,18 @@ int NPUBackend::chooseChunkSize(const QuantMatrix& w, Epilogue epi, int maxToken
         outStride = alignUp(static_cast<size_t>(w.rows) * sizeof(int16_t), DMA_ALIGNMENT);
     }
 
-    int limit = NPUDriver::NPU_MAX_NVEC;
+    int limit = NPUDriver::maxVectors();
+    if (limit > NPUDriver::NPU_MAX_NVEC) limit = NPUDriver::NPU_MAX_NVEC;
     if (maxTokens < limit) limit = maxTokens;
 
     for (int n = limit; n >= 1; --n)
     {
         const size_t xTotal = static_cast<size_t>(n) * xStride;
+        const size_t amBytes = (n > 4) ? (2u * DMA_ALIGNMENT) : DMA_ALIGNMENT;
         const size_t needed =
             (epi == Epilogue::Out32)
                 ? xTotal
-                : (epi == Epilogue::Argmax ? (xTotal + DMA_ALIGNMENT) : (xTotal + static_cast<size_t>(n) * outStride));
+                : (epi == Epilogue::Argmax ? (xTotal + amBytes) : (xTotal + static_cast<size_t>(n) * outStride));
         if (needed <= actLimit)
         {
             return n;
@@ -111,6 +113,232 @@ bool NPUBackend::ensureInt32Scratch(AlignedBuffer<int32_t>& buf, size_t count)
     return buf.resize(count);
 }
 
+bool NPUBackend::stageToAct(uint16_t actOffset, const void* src, size_t rawBytes, size_t alignedBytes)
+{
+    const void* ptr = src;
+    if (!isAligned16(src) || (rawBytes != alignedBytes))
+    {
+        if (!this->ensureByteScratch(this->inScratch, alignedBytes))
+        {
+            return false;
+        }
+        memcpy(this->inScratch.data(), src, rawBytes);
+        if (alignedBytes > rawBytes)
+        {
+            memset(this->inScratch.data() + rawBytes, 0, alignedBytes - rawBytes);
+        }
+        ptr = this->inScratch.data();
+    }
+    CacheOps::cleanRange(ptr, alignedBytes);
+    return NPUDriver::dmaLoad(actOffset, ptr, static_cast<uint16_t>(alignedBytes)).ok();
+}
+
+bool NPUBackend::storeFromAct(void* dst, uint16_t actOffset, size_t rawBytes, size_t alignedBytes)
+{
+    if (isAligned16(dst) && (rawBytes == alignedBytes))
+    {
+        CacheOps::cleanRange(dst, alignedBytes);
+        if (!NPUDriver::dmaStore(dst, actOffset, static_cast<uint16_t>(alignedBytes)).ok())
+        {
+            return false;
+        }
+        CacheOps::invalidateRange(dst, alignedBytes);
+        return true;
+    }
+    if (!this->ensureByteScratch(this->outScratch, alignedBytes))
+    {
+        return false;
+    }
+    CacheOps::cleanRange(this->outScratch.data(), alignedBytes);
+    if (!NPUDriver::dmaStore(this->outScratch.data(), actOffset, static_cast<uint16_t>(alignedBytes)).ok())
+    {
+        return false;
+    }
+    CacheOps::invalidateRange(this->outScratch.data(), alignedBytes);
+    memcpy(dst, this->outScratch.data(), rawBytes);
+    return true;
+}
+
+void NPUBackend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out)
+{
+    const size_t size = x.size();
+    if (!NPUDriver::isV6() || size < 1u || size > 4096u || weights.rq.size() < size || out.size() < size ||
+        !isAligned16(weights.rq.data()))
+    {
+        CPUBackend::rmsNorm(x, weights, eps, out);
+        return;
+    }
+
+    const size_t xRaw = size * sizeof(int16_t);
+    const size_t xAl = alignUp(xRaw, DMA_ALIGNMENT);
+    const size_t outAl = alignUp(size, DMA_ALIGNMENT);
+    if (xAl + outAl > static_cast<size_t>(NPUDriver::actBytes()))
+    {
+        CPUBackend::rmsNorm(x, weights, eps, out);
+        return;
+    }
+
+    const uint16_t xAct = 0u;
+    const uint16_t outAct = static_cast<uint16_t>(xAl);
+    if (!this->stageToAct(xAct, x.data(), xRaw, xAl))
+    {
+        CPUBackend::rmsNorm(x, weights, eps, out);
+        return;
+    }
+
+    CacheOps::cleanRange(weights.rq.data(), alignUp(size * sizeof(Requant), DMA_ALIGNMENT));
+    const NPUDriver::VecRmsNormCmd cmd = {xAct, outAct, static_cast<int>(size), false, weights.rq.data(), eps};
+    if (!NPUDriver::vecRmsNorm(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
+    {
+        CPUBackend::rmsNorm(x, weights, eps, out);
+    }
+}
+
+void NPUBackend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out)
+{
+    const size_t size = x.size();
+    if (!NPUDriver::isV6() || size < 1u || size > 4096u || weights.rq.size() < size || out.size() < size ||
+        !isAligned16(weights.rq.data()))
+    {
+        CPUBackend::rmsNorm32(x, weights, eps, out);
+        return;
+    }
+
+    const size_t xRaw = size * sizeof(int32_t);
+    const size_t xAl = alignUp(xRaw, DMA_ALIGNMENT);
+    const size_t outAl = alignUp(size, DMA_ALIGNMENT);
+    if (xAl + outAl > static_cast<size_t>(NPUDriver::actBytes()))
+    {
+        CPUBackend::rmsNorm32(x, weights, eps, out);
+        return;
+    }
+
+    const uint16_t xAct = 0u;
+    const uint16_t outAct = static_cast<uint16_t>(xAl);
+    if (!this->stageToAct(xAct, x.data(), xRaw, xAl))
+    {
+        CPUBackend::rmsNorm32(x, weights, eps, out);
+        return;
+    }
+
+    CacheOps::cleanRange(weights.rq.data(), alignUp(size * sizeof(Requant), DMA_ALIGNMENT));
+    const NPUDriver::VecRmsNormCmd cmd = {xAct, outAct, static_cast<int>(size), true, weights.rq.data(), eps};
+    if (!NPUDriver::vecRmsNorm(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
+    {
+        CPUBackend::rmsNorm32(x, weights, eps, out);
+    }
+}
+
+void NPUBackend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRow, int headSize, Requant rq,
+                            Span<int8_t> out)
+{
+    const size_t dim = in.size();
+    if (!NPUDriver::isV6() || dim < 2u || dim > 4096u || (dim & 1u) != 0u || headSize < 2 || headSize > 128 ||
+        (headSize & 1) != 0 || dim < static_cast<size_t>(headSize) || (dim % static_cast<size_t>(headSize)) != 0u ||
+        out.size() < dim || !isAligned16(cosSinRow.data()))
+    {
+        CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
+        return;
+    }
+
+    const size_t inRaw = dim * sizeof(int16_t);
+    const size_t inAl = alignUp(inRaw, DMA_ALIGNMENT);
+    const size_t outAl = alignUp(dim, DMA_ALIGNMENT);
+    if (inAl + outAl > static_cast<size_t>(NPUDriver::actBytes()))
+    {
+        CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
+        return;
+    }
+
+    const uint16_t inAct = 0u;
+    const uint16_t outAct = static_cast<uint16_t>(inAl);
+    if (!this->stageToAct(inAct, in.data(), inRaw, inAl))
+    {
+        CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
+        return;
+    }
+
+    CacheOps::cleanRange(cosSinRow.data(), alignUp(static_cast<size_t>(headSize) * sizeof(int16_t), DMA_ALIGNMENT));
+    const NPUDriver::VecRopeCmd cmd = {inAct, outAct, static_cast<int>(dim), headSize, cosSinRow.data(), rq};
+    if (!NPUDriver::vecRope(cmd).ok() || !this->storeFromAct(out.data(), outAct, dim, outAl))
+    {
+        CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
+    }
+}
+
+void NPUBackend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const int16_t> siluLut, Requant rq,
+                        Span<int8_t> out)
+{
+    const size_t size = h1.size();
+    if (!NPUDriver::isV6() || size < 1u || size > 4096u || h3.size() < size || out.size() < size ||
+        siluLut.size() < 256u || !isAligned16(siluLut.data()))
+    {
+        CPUBackend::swiglu(h1, h3, siluLut, rq, out);
+        return;
+    }
+
+    const size_t vAl = alignUp(size, DMA_ALIGNMENT);
+    if (vAl * 3u > static_cast<size_t>(NPUDriver::actBytes()))
+    {
+        CPUBackend::swiglu(h1, h3, siluLut, rq, out);
+        return;
+    }
+
+    const uint16_t h1Act = 0u;
+    const uint16_t h3Act = static_cast<uint16_t>(vAl);
+    const uint16_t outAct = static_cast<uint16_t>(vAl * 2u);
+    if (!this->stageToAct(h1Act, h1.data(), size, vAl) || !this->stageToAct(h3Act, h3.data(), size, vAl))
+    {
+        CPUBackend::swiglu(h1, h3, siluLut, rq, out);
+        return;
+    }
+
+    CacheOps::cleanRange(siluLut.data(), 512u);
+    const NPUDriver::VecSwiglu8Cmd cmd = {h1Act, h3Act, outAct, static_cast<int>(size), siluLut.data(), rq};
+    if (!NPUDriver::vecSwiglu8(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, vAl))
+    {
+        CPUBackend::swiglu(h1, h3, siluLut, rq, out);
+    }
+}
+
+int NPUBackend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span<const int16_t> siluLut257, Requant rq,
+                            Span<int32_t> tmp32, Span<int8_t> out)
+{
+    const size_t size = h1.size();
+    if (!NPUDriver::isV6() || size < 1u || size > 4096u || h3.size() < size || out.size() < size ||
+        siluLut257.size() < 257u || !isAligned16(siluLut257.data()))
+    {
+        return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
+    }
+
+    const size_t inRaw = size * sizeof(int16_t);
+    const size_t inAl = alignUp(inRaw, DMA_ALIGNMENT);
+    const size_t outAl = alignUp(size, DMA_ALIGNMENT);
+    const size_t tmpAl = alignUp(size * sizeof(int32_t), DMA_ALIGNMENT);
+    if (inAl * 2u + outAl + tmpAl > static_cast<size_t>(NPUDriver::actBytes()))
+    {
+        return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
+    }
+
+    const uint16_t h1Act = 0u;
+    const uint16_t h3Act = static_cast<uint16_t>(inAl);
+    const uint16_t outAct = static_cast<uint16_t>(inAl * 2u);
+    const uint16_t tmpAct = static_cast<uint16_t>(inAl * 2u + outAl);
+    if (!this->stageToAct(h1Act, h1.data(), inRaw, inAl) || !this->stageToAct(h3Act, h3.data(), inRaw, inAl))
+    {
+        return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
+    }
+
+    CacheOps::cleanRange(siluLut257.data(), 528u);
+    const NPUDriver::VecSwiglu16DynCmd cmd = {h1Act, h3Act, outAct, tmpAct, static_cast<int>(size), siluLut257.data(), rq};
+    const NPUResult res = NPUDriver::vecSwiglu16Dyn(cmd);
+    if (!res.ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
+    {
+        return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
+    }
+    return static_cast<int>(NPUDriver::decodeSigned30(res.value));
+}
+
 bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> x, size_t t0, int n, Epilogue epi,
                                  size_t elemSize, uint8_t* outBase, size_t outRowStrideBytes)
 {
@@ -124,22 +352,29 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
     for (int j = 0; j < n; ++j)
     {
         const Span<const int8_t> xRow = x[t0 + static_cast<size_t>(j)];
-        const void* srcPtr = xRow.data();
-        if (!isAligned16(srcPtr))
+        const uint16_t dstAct = static_cast<uint16_t>(static_cast<size_t>(j) * xStride);
+        if (isAligned16(xRow.data()))
+        {
+            CacheOps::cleanRange(xRow.data(), xStride);
+            if (!NPUDriver::dmaLoadAsync(dstAct, xRow.data(), static_cast<uint16_t>(xStride)).ok())
+            {
+                (void)NPUDriver::wait();
+                return false;
+            }
+        }
+        else
         {
             if (!this->ensureByteScratch(this->inScratch, xStride))
             {
+                (void)NPUDriver::wait();
                 return false;
             }
             memcpy(this->inScratch.data(), xRow.data(), xBytes);
-            srcPtr = this->inScratch.data();
-        }
-        CacheOps::cleanRange(srcPtr, xStride);
-        const NPUResult ldRes = NPUDriver::dmaLoad(static_cast<uint16_t>(static_cast<size_t>(j) * xStride), srcPtr,
-                                                   static_cast<uint16_t>(xStride));
-        if (!ldRes.ok())
-        {
-            return false;
+            CacheOps::cleanRange(this->inScratch.data(), xStride);
+            if (!NPUDriver::dmaLoad(dstAct, this->inScratch.data(), static_cast<uint16_t>(xStride)).ok())
+            {
+                return false;
+            }
         }
     }
 
@@ -149,23 +384,29 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
         for (int j = 0; j < n; ++j)
         {
             const uint8_t* dstRow = outBase + (t0 + static_cast<size_t>(j)) * outRowStrideBytes;
-            const void* srcPtr = dstRow;
-            if (!isAligned16(srcPtr))
+            const uint16_t dstAct = static_cast<uint16_t>(outAct + static_cast<size_t>(j) * outStride);
+            if (isAligned16(dstRow))
+            {
+                CacheOps::cleanRange(dstRow, outStride);
+                if (!NPUDriver::dmaLoadAsync(dstAct, dstRow, static_cast<uint16_t>(outStride)).ok())
+                {
+                    (void)NPUDriver::wait();
+                    return false;
+                }
+            }
+            else
             {
                 if (!this->ensureByteScratch(this->outScratch, outStride))
                 {
+                    (void)NPUDriver::wait();
                     return false;
                 }
                 memcpy(this->outScratch.data(), dstRow, outBytes);
-                srcPtr = this->outScratch.data();
-            }
-            CacheOps::cleanRange(srcPtr, outStride);
-            const NPUResult ldRes =
-                NPUDriver::dmaLoad(static_cast<uint16_t>(outAct + static_cast<size_t>(j) * outStride), srcPtr,
-                                   static_cast<uint16_t>(outStride));
-            if (!ldRes.ok())
-            {
-                return false;
+                CacheOps::cleanRange(this->outScratch.data(), outStride);
+                if (!NPUDriver::dmaLoad(dstAct, this->outScratch.data(), static_cast<uint16_t>(outStride)).ok())
+                {
+                    return false;
+                }
             }
         }
     }
@@ -180,45 +421,59 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
     cmd.outStride = static_cast<uint16_t>(outStride);
     cmd.ddrOut = nullptr;
 
-    const NPUResult runRes = NPUDriver::linear(cmd);
-    if (!runRes.ok())
+    if (!NPUDriver::linearAsync(cmd).ok())
     {
+        (void)NPUDriver::wait();
         return false;
     }
 
     // Store n output vectors back to DDR.
+    bool needWait = true;
+    for (int j = 0; j < n; ++j)
+    {
+        uint8_t* dstRow = outBase + (t0 + static_cast<size_t>(j)) * outRowStrideBytes;
+        const uint16_t srcAct = static_cast<uint16_t>(outAct + static_cast<size_t>(j) * outStride);
+        const bool directStore = isAligned16(dstRow) && ((outBytes == outStride) || (outRowStrideBytes >= outStride));
+        if (directStore)
+        {
+            CacheOps::cleanRange(dstRow, outStride);
+            if (!NPUDriver::dmaStoreAsync(dstRow, srcAct, static_cast<uint16_t>(outStride)).ok())
+            {
+                (void)NPUDriver::wait();
+                return false;
+            }
+            needWait = true;
+        }
+        else
+        {
+            if (!this->ensureByteScratch(this->outScratch, outStride))
+            {
+                (void)NPUDriver::wait();
+                return false;
+            }
+            CacheOps::cleanRange(this->outScratch.data(), outStride);
+            if (!NPUDriver::dmaStore(this->outScratch.data(), srcAct, static_cast<uint16_t>(outStride)).ok())
+            {
+                return false;
+            }
+            CacheOps::invalidateRange(this->outScratch.data(), outStride);
+            memcpy(dstRow, this->outScratch.data(), outBytes);
+            needWait = false;
+        }
+    }
+
+    if (needWait && !NPUDriver::wait().ok())
+    {
+        return false;
+    }
+
     for (int j = 0; j < n; ++j)
     {
         uint8_t* dstRow = outBase + (t0 + static_cast<size_t>(j)) * outRowStrideBytes;
         const bool directStore = isAligned16(dstRow) && ((outBytes == outStride) || (outRowStrideBytes >= outStride));
         if (directStore)
         {
-            CacheOps::cleanRange(dstRow, outStride);
-            const NPUResult stRes =
-                NPUDriver::dmaStore(dstRow, static_cast<uint16_t>(outAct + static_cast<size_t>(j) * outStride),
-                                    static_cast<uint16_t>(outStride));
-            if (!stRes.ok())
-            {
-                return false;
-            }
             CacheOps::invalidateRange(dstRow, outStride);
-        }
-        else
-        {
-            if (!this->ensureByteScratch(this->outScratch, outStride))
-            {
-                return false;
-            }
-            CacheOps::cleanRange(this->outScratch.data(), outStride);
-            const NPUResult stRes = NPUDriver::dmaStore(
-                this->outScratch.data(), static_cast<uint16_t>(outAct + static_cast<size_t>(j) * outStride),
-                static_cast<uint16_t>(outStride));
-            if (!stRes.ok())
-            {
-                return false;
-            }
-            CacheOps::invalidateRange(this->outScratch.data(), outStride);
-            memcpy(dstRow, this->outScratch.data(), outBytes);
         }
     }
 
@@ -566,24 +821,32 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
         for (int j = 0; j < n; ++j)
         {
             const Span<const int8_t> xRow = x[static_cast<size_t>(t + j)];
-            const void* srcPtr = xRow.data();
-            if (!isAligned16(srcPtr))
+            const uint16_t dstAct = static_cast<uint16_t>(static_cast<size_t>(j) * xStride);
+            if (isAligned16(xRow.data()))
+            {
+                CacheOps::cleanRange(xRow.data(), xStride);
+                if (!NPUDriver::dmaLoadAsync(dstAct, xRow.data(), static_cast<uint16_t>(xStride)).ok())
+                {
+                    (void)NPUDriver::wait();
+                    loadOk = false;
+                    break;
+                }
+            }
+            else
             {
                 if (!this->ensureByteScratch(this->inScratch, xStride))
                 {
+                    (void)NPUDriver::wait();
                     loadOk = false;
                     break;
                 }
                 memcpy(this->inScratch.data(), xRow.data(), static_cast<size_t>(w.cols));
-                srcPtr = this->inScratch.data();
-            }
-            CacheOps::cleanRange(srcPtr, xStride);
-            if (!NPUDriver::dmaLoad(static_cast<uint16_t>(static_cast<size_t>(j) * xStride), srcPtr,
-                                    static_cast<uint16_t>(xStride))
-                     .ok())
-            {
-                loadOk = false;
-                break;
+                CacheOps::cleanRange(this->inScratch.data(), xStride);
+                if (!NPUDriver::dmaLoad(dstAct, this->inScratch.data(), static_cast<uint16_t>(xStride)).ok())
+                {
+                    loadOk = false;
+                    break;
+                }
             }
         }
 
@@ -603,6 +866,7 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
         {
             if (!this->ensureInt32Scratch(this->out32Scratch, totalElems))
             {
+                (void)NPUDriver::wait();
                 CPUBackend::gemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
                                       out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
                 return;
@@ -622,8 +886,9 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
         cmd.outStride = 0u;
         cmd.ddrOut = dstPtr;
 
-        if (!NPUDriver::linear(cmd).ok())
+        if (!NPUDriver::linearAsync(cmd).ok() || !NPUDriver::wait().ok())
         {
+            (void)NPUDriver::wait();
             CPUBackend::gemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
                                   out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
             return;

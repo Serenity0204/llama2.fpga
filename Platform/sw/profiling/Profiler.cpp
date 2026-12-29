@@ -60,6 +60,15 @@ void Profiler::reset()
     this->activePhase = ProfilePhase::Prefill;
 }
 
+bool Profiler::isEnabled() const
+{
+#ifdef PROFILE_SYNC_NPU
+    return true;
+#else
+    return false;
+#endif
+}
+
 void Profiler::setPhase(ProfilePhase phase)
 {
     if (static_cast<size_t>(phase) < PHASE_COUNT)

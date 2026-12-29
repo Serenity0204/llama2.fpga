@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Muxes axi_rd_dma and axi_wr_dma ports across active NPU unit
-// (sys_unit, linear_unit, attn_unit). Only one unit is active at a time.
+// (sys_unit, linear_unit, vec_unit [read-only], attn_unit). Only one unit is active at a time.
 //////////////////////////////////////////////////////////////////////////////////
 
 module axi_dma_arbiter (
@@ -22,6 +22,14 @@ module axi_dma_arbiter (
     input  wire [31:0]  lin_rd_cmd_row_stride,
     input  wire [15:0]  lin_rd_cmd_num_rows,
     input  wire         lin_rd_out_ready,
+
+    // vec_unit read DMA client (read-only)
+    input  wire         vec_rd_cmd_valid,
+    input  wire [31:0]  vec_rd_cmd_addr,
+    input  wire [23:0]  vec_rd_cmd_row_beats,
+    input  wire [31:0]  vec_rd_cmd_row_stride,
+    input  wire [15:0]  vec_rd_cmd_num_rows,
+    input  wire         vec_rd_out_ready,
 
     // attn_unit read DMA client
     input  wire         attn_rd_cmd_valid,
@@ -73,6 +81,7 @@ module axi_dma_arbiter (
 );
 
     localparam [2:0] UNIT_LINEAR = 3'd4;
+    localparam [2:0] UNIT_VEC    = 3'd5;
     localparam [2:0] UNIT_ATTN   = 3'd6;
     localparam [2:0] UNIT_SYS    = 3'd7;
 
@@ -121,6 +130,14 @@ module axi_dma_arbiter (
                 wr_in_valid        = lin_wr_in_valid;
                 wr_in_data         = lin_wr_in_data;
                 wr_in_strb         = lin_wr_in_strb;
+            end
+            UNIT_VEC: begin
+                rd_cmd_valid       = vec_rd_cmd_valid;
+                rd_cmd_addr        = vec_rd_cmd_addr;
+                rd_cmd_row_beats   = vec_rd_cmd_row_beats;
+                rd_cmd_row_stride  = vec_rd_cmd_row_stride;
+                rd_cmd_num_rows    = vec_rd_cmd_num_rows;
+                rd_out_ready       = vec_rd_out_ready;
             end
             UNIT_ATTN: begin
                 rd_cmd_valid       = attn_rd_cmd_valid;

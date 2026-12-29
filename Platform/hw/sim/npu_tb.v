@@ -690,6 +690,88 @@ module npu_tb;
         end
     endtask
 
+    // TinyRISC-V style held-NPU_start handshake: keeps NPU_start HIGH until
+    // the cycle after NPU_done is sampled HIGH. Ensures no double-accept!
+    task automatic exec_cmd_hold(
+        input  [3:0]  f3,
+        input  [31:0] f7,
+        input  [31:0] r1,
+        input  [31:0] r2,
+        output [31:0] out_val,
+        output        ok_flag
+    );
+        integer wc;
+        begin
+            @(negedge clk);
+            funct3_i  = f3;
+            funct7_i  = f7;
+            rs1_i     = r1;
+            rs2_i     = r2;
+            NPU_start = 1'b1;
+            wc = 0;
+            @(posedge clk);
+            #1;
+            while (!NPU_done && wc < 500000) begin
+                @(posedge clk);
+                #1;
+                wc = wc + 1;
+            end
+            if (!NPU_done) begin
+                $display("FAIL [%0s]: HOLD TIMEOUT after %0d cycles", cur_label, wc);
+                errors  = errors + 1;
+                out_val = 32'hDEAD_BEEF;
+                ok_flag = 1'b0;
+            end else begin
+                out_val = NPU_out;
+                ok_flag = 1'b1;
+            end
+            @(negedge clk);
+            NPU_start = 1'b0;
+            @(posedge clk);
+            #1;
+            if (NPU_done !== 1'b0) begin
+                $display("FAIL [%0s]: HOLD NPU_done did not deassert cleanly!", cur_label);
+                errors = errors + 1;
+            end
+        end
+    endtask
+
+    // Back-to-back NPU_start immediately on the cycle after NPU_done!
+    task automatic run_b2b_test;
+        reg [31:0] out1, out2;
+        integer wc;
+        begin
+            // First cmd: scalar(1, 2, f7=3) = 6, held high until NPU_done
+            @(negedge clk);
+            funct3_i  = 4'd0;
+            funct7_i  = 32'd3;
+            rs1_i     = 32'd1;
+            rs2_i     = 32'd2;
+            NPU_start = 1'b1;
+            wc = 0;
+            @(posedge clk); #1;
+            while (!NPU_done && wc < 100) begin @(posedge clk); #1; wc = wc + 1; end
+            out1 = NPU_out;
+            // Immediately change operands & keep NPU_start=1 on the very next cycle!
+            @(negedge clk);
+            funct3_i  = 4'd0;
+            funct7_i  = 32'd5;
+            rs1_i     = 32'd100;
+            rs2_i     = 32'd200;
+            NPU_start = 1'b1;
+            wc = 0;
+            @(posedge clk); #1;
+            while (!NPU_done && wc < 100) begin @(posedge clk); #1; wc = wc + 1; end
+            out2 = NPU_out;
+            @(negedge clk);
+            NPU_start = 1'b0;
+            if (out1 !== 32'd6 || out2 !== 32'd305) begin
+                $display("FAIL [%0s]: B2B got out1=%0d (exp 6) out2=%0d (exp 305)", cur_label, out1, out2);
+                errors = errors + 1;
+            end
+        end
+    endtask
+
     // ------------------------------------------------------------------------
     // Script interpreter
     // ------------------------------------------------------------------------
@@ -775,6 +857,18 @@ module npu_tb;
                                  cur_label, t_f3, t_f7, t_r1, t_r2, got_out, t_exp);
                         errors = errors + 1;
                     end
+                end else if (tok == "CMD_HOLD") begin
+                    rc = $fscanf(fd, "%x %x %x %x %x", t_f3, t_f7, t_r1, t_r2, t_exp);
+                    exec_cmd_hold(t_f3[3:0], t_f7, t_r1, t_r2, got_out, got_ok);
+                    cmd_count = cmd_count + 1;
+                    if (got_ok && got_out !== t_exp) begin
+                        $display("FAIL [%0s]: cmd_hold f3=%x f7=%0d got=%08x exp=%08x",
+                                 cur_label, t_f3, t_f7, got_out, t_exp);
+                        errors = errors + 1;
+                    end
+                end else if (tok == "B2B_TEST") begin
+                    run_b2b_test();
+                    cmd_count = cmd_count + 1;
                 end else if (tok == "CMD_MASK") begin
                     rc = $fscanf(fd, "%x %x %x %x %x %x", t_f3, t_f7, t_r1, t_r2, t_exp, t_mask);
                     exec_cmd(t_f3[3:0], t_f7, t_r1, t_r2, got_out, got_ok);

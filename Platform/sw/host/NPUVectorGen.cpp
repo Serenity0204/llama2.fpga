@@ -37,29 +37,40 @@ namespace
 {
 
     constexpr uint32_t kDdrSize = 4u * 1024u * 1024u; // 4 MiB
-    constexpr uint32_t kActSize = 32u * 1024u;        // 32 KiB
+    constexpr uint32_t kActSize = 64u * 1024u;        // 64 KiB
     constexpr uint32_t kSentinelDdr = 0xA5u;
     constexpr uint32_t kSentinelAct = 0x5Au;
 
     constexpr uint32_t kStatusOk = 0x00000000u;
     constexpr uint32_t kStatusBad = 0x40000000u;
     constexpr uint32_t kStatusErr = 0x80000000u;
-    constexpr uint32_t kInfoWord = 0x4E050420u;
+    constexpr uint32_t kInfoWord = 0x4E060840u;
 
     constexpr uint32_t kF3Scalar = 0u;
     constexpr uint32_t kF3Linear = 4u;
+    constexpr uint32_t kF3Vec = 5u;
     constexpr uint32_t kF3Attn = 6u;
     constexpr uint32_t kF3Sys = 7u;
+
+    constexpr uint32_t kAsyncBit = 32u;
 
     constexpr uint32_t kSysInfo = 64u + 0u;
     constexpr uint32_t kSysCounter = 64u + 1u;
     constexpr uint32_t kSysClear = 64u + 2u;
     constexpr uint32_t kSysLoad = 64u + 3u;
     constexpr uint32_t kSysStore = 64u + 4u;
+    constexpr uint32_t kSysWait = 64u + 5u;
 
     constexpr uint32_t kLinRun = 64u + 0u;
+    constexpr uint32_t kVecRmsNorm = 64u + 0u;
+    constexpr uint32_t kVecRope = 64u + 1u;
+    constexpr uint32_t kVecSwiglu8 = 64u + 2u;
+    constexpr uint32_t kVecSwiglu16Dyn = 64u + 3u;
+    constexpr uint32_t kVecResAdd32 = 64u + 4u;
+    constexpr uint32_t kVecRequant = 64u + 5u;
     constexpr uint32_t kAttnScores = 64u + 0u;
     constexpr uint32_t kAttnValues = 64u + 1u;
+    constexpr uint32_t kAttnFlash = 64u + 2u;
 
     enum Epi : uint32_t
     {
@@ -188,6 +199,20 @@ namespace
             char buf[256];
             snprintf(buf, sizeof(buf), "%s %x %x %08x %08x %08x", perf ? "CMD_PERF" : "CMD", f3, f7, rs1, rs2, expOut);
             this->cmds.push_back(buf);
+            ++this->testCount;
+        }
+
+        void cmdHold(uint32_t f3, uint32_t f7, uint32_t rs1, uint32_t rs2, uint32_t expOut)
+        {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "CMD_HOLD %x %x %08x %08x %08x", f3, f7, rs1, rs2, expOut);
+            this->cmds.push_back(buf);
+            ++this->testCount;
+        }
+
+        void cmdB2bTest()
+        {
+            this->cmds.push_back("B2B_TEST");
             ++this->testCount;
         }
 
@@ -624,10 +649,10 @@ namespace
         }
         else if (epi == EPI_ARGMAX)
         {
-            outActBytes = 16u;
-            actInit.assign(16u, static_cast<uint8_t>(kSentinelAct));
+            outActBytes = (nvec > 4) ? 32u : 16u;
+            actInit.assign(outActBytes, static_cast<uint8_t>(kSentinelAct));
             actExp = actInit;
-            sb.loadBytesToAct(outAct, actInit.data(), 16u);
+            sb.loadBytesToAct(outAct, actInit.data(), outActBytes);
 
             int best0 = 0;
             for (int t = 0; t < nvec; ++t)
@@ -889,16 +914,32 @@ namespace
         // Invalid configs (BadConfig)
         sb.label("sys_bad_config");
         sb.cmd(7u, 16u, 0u, 0u, kStatusBad);                // invalid funct7 in 16..63
-        sb.cmd(5u, 64u, 0u, 0u, kStatusBad);                // invalid funct3=5
-        sb.cmd(kF3Sys, 64u + 5u, 0u, 0u, kStatusBad);       // invalid sys op=5
+        sb.cmd(kF3Vec, 64u + 6u, 0u, 0u, kStatusBad);       // invalid VEC op=6 -> BadConfig
+        sb.cmd(3u, 64u, 0u, 0u, kStatusBad);                // invalid funct3=3
+        sb.cmd(kF3Sys, 64u + 6u, 0u, 0u, kStatusBad);       // invalid sys op=6
+        sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusOk);        // SYS_WAIT when idle -> OK
         sb.dmaLoad(0x00004004u, 0x0000u, 16u, kStatusBad);  // unaligned DDR addr
         sb.dmaLoad(0x00004000u, 0x0004u, 16u, kStatusBad);  // unaligned act addr
         sb.dmaLoad(0x00004000u, 0x0000u, 20u, kStatusBad);  // unaligned bytes
         sb.dmaLoad(0x00004000u, 0x0000u, 0u, kStatusBad);   // bytes=0
-        sb.dmaLoad(0x00004000u, 0x7FF0u, 32u, kStatusBad);  // act overflow (>32 KiB)
+        sb.dmaLoad(0x00004000u, 0xFFF0u, 32u, kStatusBad);  // act overflow (>64 KiB)
         sb.dmaStore(0x00004008u, 0x0000u, 16u, kStatusBad); // unaligned DDR addr
         sb.dmaStore(0x00004000u, 0x0000u, 0u, kStatusBad);  // bytes=0
-        sb.dmaStore(0x00004000u, 0x7FE0u, 64u, kStatusBad); // act overflow
+        sb.dmaStore(0x00004000u, 0xFFE0u, 64u, kStatusBad); // act overflow (>64 KiB)
+
+        // High 64 KiB act_sram offset test (0x8000..0xFFFF)
+        sb.label("sys_dma_high_64k_sram");
+        {
+            const uint32_t sz = 256u;
+            std::vector<uint8_t> pat(sz);
+            for (uint32_t b = 0; b < sz; ++b) pat[b] = rng.nextU8();
+            const uint32_t src = sb.alloc(sz);
+            const uint32_t dst = sb.alloc(sz);
+            sb.writeDdr(src, pat.data(), sz);
+            sb.dmaLoad(src, 0xFF00u, sz, kStatusOk); // exact top 256 B of 64 KiB act_sram
+            sb.dmaStore(dst, 0xFF00u, sz, kStatusOk);
+            sb.checkDdr(dst, pat.data(), sz);
+        }
 
         // Verify perf counters are non-zero after DMA traffic
         sb.label("sys_perf_nonzero");
@@ -1171,7 +1212,7 @@ namespace
         checkBad(65u, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);            // bad op
         checkBad(kLinRun, packLinearMode(5u, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);              // bad epi
         checkBad(kLinRun, (3u << 4) | (1u << 3), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);                        // bad gshift
-        checkBad(kLinRun, (4u << 8), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);                                    // nvec=5
+        checkBad(kLinRun, (8u << 8), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);                                    // nvec=9
         checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 0, 32, 0, 0, 64, 0);        // rows=0
         checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 16, 0, 0, 64, 0);        // cols<32
         checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 48, 0, 0, 64, 0);        // cols%32!=0
@@ -1179,11 +1220,11 @@ namespace
         checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4004u, 0x5000u, 4, 32, 0, 0, 64, 0);        // unalign w
         checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 4, 0, 64, 0);        // unalign x
         checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 2), 0x4000u, 0x5000u, 4, 32, 0, 36, 64, 16);      // unalign x_stride
-        checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 64, 0x7FE0u, 0, 64, 0);  // x overflow
-        checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 0, 0, 0x7FFEu, 0);   // out unalign
-        checkBad(kLinRun, packLinearMode(EPI_OUT16, false, 0, 1), 0x4000u, 0x5000u, 16, 32, 0, 0, 0x7FF0u, 0); // out overflow
+        checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 64, 0xFFE0u, 0, 64, 0);  // x overflow (>64 KiB)
+        checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 0, 0, 0xFFFEu, 0);   // out unalign
+        checkBad(kLinRun, packLinearMode(EPI_OUT16, false, 0, 1), 0x4000u, 0x5000u, 16, 32, 0, 0, 0xFFF0u, 0); // out overflow (>64 KiB)
         checkBad(kLinRun, packLinearMode(EPI_OUT32, false, 0, 1), 0x4000u, 0x5008u, 4, 32, 0, 0, 0, 0);        // ddr_out unalign
-        checkBad(kLinRun, packLinearMode(EPI_ARGMAX, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 0, 0, 0x8000u, 0); // am overflow
+        checkBad(kLinRun, packLinearMode(EPI_ARGMAX, false, 0, 5), 0x4000u, 0x5000u, 4, 32, 0, 0, 0xFFF0u, 0); // 2-beat am overflow
 
         // --- linear negative AXI SLVERR tests & recovery ---
         sb.label("lin_rerr_and_recovery");
@@ -1271,7 +1312,7 @@ namespace
             sb.writeArg(kF3Attn, 1u, static_cast<uint64_t>(accAct));
             sb.cmd(kF3Attn, f7, rs1, rs2, kStatusBad);
         };
-        checkAttnBad(66u, 0x4000u, 0x5000u, 0x0100u, 4, 2, 8, 8);            // invalid op=2
+        checkAttnBad(67u, 0x4000u, 0x5000u, 0x0100u, 4, 2, 8, 8);            // invalid op=3
         checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0100u, 4, 3, 8, 8);    // numHeads % kvMul != 0
         checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0100u, 4, 1, 4, 12);   // headSize not mult of 8
         checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0100u, 4, 2, 2, 8);    // kvDim=8 not mult of 16
@@ -1309,6 +1350,909 @@ namespace
         }
     }
 
+    void buildAttnFlashTests(SimBuilder& sb, Rng& rng)
+    {
+        auto signExt40 = [](int64_t v) -> int64_t
+        {
+            const uint64_t u = static_cast<uint64_t>(v) & 0xFFFFFFFFFFull;
+            return (u & (1ull << 39u)) != 0ull ? static_cast<int64_t>(u | 0xFFFFFF0000000000ull) : static_cast<int64_t>(u);
+        };
+
+        auto makeExpLut = [&](int mode) -> std::vector<int32_t>
+        {
+            std::vector<int32_t> lut(1024u, 0);
+            lut[0] = 32768;
+            for (int i = 1; i < 1024; ++i)
+            {
+                if (mode == 0)
+                    lut[static_cast<size_t>(i)] = static_cast<int32_t>(32768 / (1 + (i >> 3)));
+                else
+                    lut[static_cast<size_t>(i)] = static_cast<int32_t>(32768 / (1 + (i >> 4)));
+            }
+            return lut;
+        };
+
+        const std::vector<int32_t> expA = makeExpLut(0);
+        const std::vector<int32_t> expB = makeExpLut(1);
+        const uint32_t expADdr = sb.alloc(4096u);
+        const uint32_t expBDdr = sb.alloc(4096u);
+        sb.writeDdr(expADdr, expA.data(), 4096u);
+        sb.writeDdr(expBDdr, expB.data(), 4096u);
+
+        auto runFlashTest = [&](const std::string& name, int numHeads, int kvMul, int headSize,
+                                const std::vector<int>& blockLens, uint32_t expDdr, const std::vector<int32_t>& expLut,
+                                Requant scoreRq, Requant attendRq, bool forceRescaleUp = false, bool forceNoRescale = false,
+                                bool extremeVals = false, bool checkCacheHit = false, bool perf = false)
+        {
+            sb.label(name);
+            const int numKvHeads = numHeads / kvMul;
+            const int dim = numHeads * headSize;
+            const int kvDim = numKvHeads * headSize;
+            int totalLen = 0;
+            for (int bl : blockLens) totalLen += bl;
+
+            std::vector<int8_t> q(static_cast<size_t>(dim));
+            std::vector<int8_t> keys(static_cast<size_t>(totalLen * kvDim));
+            std::vector<int8_t> vals(static_cast<size_t>(totalLen * kvDim));
+            for (int i = 0; i < dim; ++i)
+            {
+                q[static_cast<size_t>(i)] = (forceRescaleUp || forceNoRescale) ? static_cast<int8_t>(100) : extremeVals ? static_cast<int8_t>((i & 1) ? -128 : 127)
+                                                                                                                        : rng.nextI8();
+            }
+            for (int t = 0; t < totalLen; ++t)
+            {
+                for (int i = 0; i < kvDim; ++i)
+                {
+                    if (forceRescaleUp)
+                    {
+                        // Tile 0 (0..63) has small score, Tile 1 (64..127) medium, Tile 2+ largest!
+                        const int8_t kv = static_cast<int8_t>(5 + (t / 64) * 35);
+                        keys[static_cast<size_t>(t * kvDim + i)] = kv;
+                    }
+                    else if (forceNoRescale)
+                    {
+                        // Tile 0 (0..63) has largest score, subsequent tiles smaller -> tests new_max <= old_max!
+                        const int8_t kv = static_cast<int8_t>((t < 64) ? 100 : 10);
+                        keys[static_cast<size_t>(t * kvDim + i)] = kv;
+                    }
+                    else if (extremeVals)
+                    {
+                        keys[static_cast<size_t>(t * kvDim + i)] = static_cast<int8_t>((t & 1) ? -128 : 127);
+                    }
+                    else
+                    {
+                        keys[static_cast<size_t>(t * kvDim + i)] = rng.nextI8();
+                    }
+                    vals[static_cast<size_t>(t * kvDim + i)] =
+                        extremeVals ? static_cast<int8_t>(((t + i) & 1) ? -128 : 127) : rng.nextI8();
+                }
+            }
+
+            // Golden exact block-tiled online-softmax model
+            std::vector<bool> mValid(static_cast<size_t>(numHeads), false);
+            std::vector<int32_t> mReg(static_cast<size_t>(numHeads), 0);
+            std::vector<uint32_t> lReg(static_cast<size_t>(numHeads), 0u);
+            std::vector<int64_t> accMem(static_cast<size_t>(dim), 0);
+
+            const uint32_t qAct = 0x0100u;
+            const uint32_t outAct = 0x8000u;
+            sb.loadBytesToAct(qAct, reinterpret_cast<const uint8_t*>(q.data()), static_cast<uint32_t>(dim));
+            std::vector<uint8_t> outInit(static_cast<size_t>(dim), static_cast<uint8_t>(kSentinelAct));
+            sb.loadBytesToAct(outAct, outInit.data(), static_cast<uint32_t>(dim));
+
+            if (checkCacheHit)
+            {
+                sb.clearCounters();
+            }
+
+            int posBase = 0;
+            uint32_t expectedKvBeats = 0u;
+            for (size_t bi = 0; bi < blockLens.size(); ++bi)
+            {
+                const int blen = blockLens[bi];
+                const bool firstBlock = (bi == 0u);
+                const bool lastBlock = (bi + 1u == blockLens.size());
+                const uint32_t kvBytes = static_cast<uint32_t>(blen * kvDim);
+                const uint32_t kDdr = sb.alloc(kvBytes);
+                const uint32_t vDdr = sb.alloc(kvBytes);
+                sb.writeDdr(kDdr, &keys[static_cast<size_t>(posBase * kvDim)], kvBytes);
+                sb.writeDdr(vDdr, &vals[static_cast<size_t>(posBase * kvDim)], kvBytes);
+                expectedKvBeats += 2u * (kvBytes >> 4u);
+
+                // Compute golden update
+                for (int ts = 0; ts < blen; ts += 64)
+                {
+                    const int tlen = (blen - ts > 64) ? 64 : (blen - ts);
+                    std::vector<int32_t> scoreTile(static_cast<size_t>(tlen * numHeads), 0);
+                    std::vector<int32_t> tileMax(static_cast<size_t>(numHeads), 0);
+                    for (int t = 0; t < tlen; ++t)
+                    {
+                        const int pos = posBase + ts + t;
+                        for (int h = 0; h < numHeads; ++h)
+                        {
+                            const int kh = h / kvMul;
+                            int32_t sum = 0;
+                            for (int d = 0; d < headSize; ++d)
+                            {
+                                sum += static_cast<int32_t>(q[static_cast<size_t>(h * headSize + d)]) *
+                                       static_cast<int32_t>(keys[static_cast<size_t>(pos * kvDim + kh * headSize + d)]);
+                            }
+                            scoreTile[static_cast<size_t>(t * numHeads + h)] = sum;
+                            if (t == 0 || sum > tileMax[static_cast<size_t>(h)])
+                            {
+                                tileMax[static_cast<size_t>(h)] = sum;
+                            }
+                        }
+                    }
+                    for (int h = 0; h < numHeads; ++h)
+                    {
+                        const size_t hs = static_cast<size_t>(h);
+                        if (!mValid[hs])
+                        {
+                            mReg[hs] = tileMax[hs];
+                            mValid[hs] = true;
+                        }
+                        else if (tileMax[hs] > mReg[hs])
+                        {
+                            int32_t idx = requantize(tileMax[hs] - mReg[hs], scoreRq);
+                            if (idx < 0) idx = 0;
+                            const uint16_t alpha = (idx < 1024) ? static_cast<uint16_t>(expLut[static_cast<size_t>(idx)] & 0xFFFFu) : 0u;
+                            lReg[hs] = static_cast<uint32_t>((static_cast<uint64_t>(lReg[hs]) * alpha + 16384ull) >> 15u);
+                            for (int d = 0; d < headSize; ++d)
+                            {
+                                const size_t ai = static_cast<size_t>(h * headSize + d);
+                                accMem[ai] = signExt40((accMem[ai] * static_cast<int64_t>(alpha) + 16384ll) >> 15);
+                            }
+                            mReg[hs] = tileMax[hs];
+                        }
+                    }
+                    for (int t = 0; t < tlen; ++t)
+                    {
+                        const int pos = posBase + ts + t;
+                        for (int h = 0; h < numHeads; ++h)
+                        {
+                            const size_t hs = static_cast<size_t>(h);
+                            int32_t idx = requantize(mReg[hs] - scoreTile[static_cast<size_t>(t * numHeads + h)], scoreRq);
+                            if (idx < 0) idx = 0;
+                            const uint16_t p = (idx < 1024) ? static_cast<uint16_t>(expLut[static_cast<size_t>(idx)] & 0xFFFFu) : 0u;
+                            lReg[hs] += p;
+                            const int kh = h / kvMul;
+                            for (int d = 0; d < headSize; ++d)
+                            {
+                                const size_t ai = static_cast<size_t>(h * headSize + d);
+                                accMem[ai] = signExt40(accMem[ai] + static_cast<int64_t>(p) *
+                                                                        static_cast<int64_t>(vals[static_cast<size_t>(pos * kvDim + kh * headSize + d)]));
+                            }
+                        }
+                    }
+                }
+
+                const uint64_t arg0 = (static_cast<uint64_t>(headSize) << 48) | (static_cast<uint64_t>(numHeads) << 40) |
+                                      (static_cast<uint64_t>(kvMul) << 32) | (static_cast<uint64_t>(blen) << 16) | qAct;
+                const uint32_t arg1Lo = outAct | (firstBlock ? (1u << 16) : 0u) | (lastBlock ? (1u << 17) : 0u) |
+                                        ((static_cast<uint32_t>(scoreRq.s) & 0x3Fu) << 18) |
+                                        ((static_cast<uint32_t>(attendRq.s) & 0x3Fu) << 24);
+                const uint64_t arg1 = static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expDdr) << 32);
+                const uint64_t arg2 = static_cast<uint64_t>(static_cast<uint32_t>(scoreRq.m)) |
+                                      (static_cast<uint64_t>(static_cast<uint32_t>(attendRq.m)) << 32);
+                sb.writeArg(kF3Attn, 0u, arg0);
+                sb.writeArg(kF3Attn, 1u, arg1);
+                sb.writeArg(kF3Attn, 2u, arg2);
+                sb.cmd(kF3Attn, kAttnFlash, kDdr, vDdr, kStatusOk, perf && lastBlock);
+                posBase += blen;
+            }
+
+            if (checkCacheHit)
+            {
+                // Verify exact rd_beats == expectedKvBeats (proves 0 DDR beats read for cached exp_lut!)
+                sb.cmd(kF3Sys, kSysCounter, 1u, 0u, expectedKvBeats);
+            }
+
+            std::vector<int8_t> expOut(static_cast<size_t>(dim), 0);
+            for (int h = 0; h < numHeads; ++h)
+            {
+                const size_t hs = static_cast<size_t>(h);
+                const uint64_t invL = (lReg[hs] > 0u) ? ((uint64_t{1} << 47u) / lReg[hs]) : 0ull;
+                for (int d = 0; d < headSize; ++d)
+                {
+                    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(accMem[static_cast<size_t>(h * headSize + d)]) * invL);
+                    const int32_t norm32 = static_cast<int32_t>((prod + (int64_t{1} << 31)) >> 32);
+                    expOut[static_cast<size_t>(h * headSize + d)] = sat8(requantize(norm32, attendRq));
+                }
+            }
+            sb.verifyActBytes(outAct, reinterpret_cast<const uint8_t*>(expOut.data()), static_cast<uint32_t>(dim));
+        };
+
+        const Requant sRq = {2048, 14};
+        const Requant aRq = {1024, 15};
+
+        // 1. Single-tile MHA & GQA (block_len = 1, 7, 64, headSize = 8, 16, 64, kvMul = 1, 2, 3)
+        runFlashTest("attn_fl_len1_gqa2_h8_miss", 8, 2, 8, {1}, expADdr, expA, sRq, aRq);
+        runFlashTest("attn_fl_len7_gqa3_h16_hit", 6, 3, 16, {7}, expADdr, expA, sRq, aRq, false, false, false, true);
+        runFlashTest("attn_fl_len64_mha_h64_hit", 8, 1, 64, {64}, expADdr, expA, sRq, aRq, false, false, false, true, true);
+        runFlashTest("attn_fl_len16_expB_miss", 4, 2, 16, {16}, expBDdr, expB, sRq, aRq);
+
+        // 2. Multi-tile within single call forcing online rescale UP and NO rescale!
+        runFlashTest("attn_fl_len100_rescale_up", 4, 2, 16, {100}, expADdr, expA, {512, 12}, aRq, true, false);
+        runFlashTest("attn_fl_len150_no_rescale", 4, 1, 16, {150}, expADdr, expA, {512, 12}, aRq, false, true);
+
+        // 3. Multi-block across 3 separate ATTN_FLASH calls (1/0 -> 0/0 -> 0/1)
+        runFlashTest("attn_fl_3blk_40_50_30", 8, 2, 8, {40, 50, 30}, expADdr, expA, sRq, aRq);
+
+        // 4. Extreme values & long context (block_len = 512, zero 40-bit overflow!)
+        runFlashTest("attn_fl_len512_extreme_260K", 8, 2, 8, {512}, expADdr, expA, {1024, 14}, {1024, 16}, false, false, true, false, true);
+
+        // 5. BadConfig cases for ATTN_FLASH
+        sb.label("attn_fl_bad_config");
+        auto checkFlBad = [&](uint32_t kDdr, uint32_t vDdr, uint32_t qAct, uint32_t outAct, uint32_t blen,
+                              uint32_t sRqS, uint32_t aRqS, uint32_t expD, bool lastB = true)
+        {
+            const uint64_t arg0 = (8ull << 48) | (8ull << 40) | (2ull << 32) | (static_cast<uint64_t>(blen) << 16) | qAct;
+            const uint32_t arg1Lo = outAct | (1u << 16) | (lastB ? (1u << 17) : 0u) | (sRqS << 18) | (aRqS << 24);
+            const uint64_t arg1 = static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expD) << 32);
+            sb.writeArg(kF3Attn, 0u, arg0);
+            sb.writeArg(kF3Attn, 1u, arg1);
+            sb.writeArg(kF3Attn, 2u, 0x040000000400ull);
+            sb.cmd(kF3Attn, kAttnFlash, kDdr, vDdr, kStatusBad);
+        };
+        checkFlBad(0x4004u, 0x5000u, 0x0100u, 0x8000u, 4, 14, 15, expADdr);       // k unaligned
+        checkFlBad(0x4000u, 0x5008u, 0x0100u, 0x8000u, 4, 14, 15, expADdr);       // v unaligned
+        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 4, 14, 15, expADdr + 4u);  // exp unaligned
+        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 4, 0, 15, expADdr);        // scoreRqS=0
+        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 4, 14, 63, expADdr);       // attendRqS=63
+        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x8004u, 4, 14, 15, expADdr, true); // out unaligned when last=1
+        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0xFFE0u, 4, 14, 15, expADdr, true); // out overflow
+
+        // 6. AXI RERR during exp_lut load invalidates cache & recovers cleanly!
+        sb.label("attn_fl_rerr_and_recovery");
+        {
+            const uint32_t kDdr = sb.alloc(4u * 32u);
+            const uint32_t vDdr = sb.alloc(4u * 32u);
+            sb.fillDdr(kDdr, 4u * 32u, 1u);
+            sb.fillDdr(vDdr, 4u * 32u, 2u);
+            const uint64_t arg0 = (8ull << 48) | (8ull << 40) | (2ull << 32) | (4ull << 16) | 0x0100ull;
+            const uint32_t arg1Lo = 0x8000u | (1u << 16) | (1u << 17) | (14u << 18) | (15u << 24);
+            sb.writeArg(kF3Attn, 0u, arg0);
+            sb.writeArg(kF3Attn, 1u, static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expBDdr) << 32));
+            sb.writeArg(kF3Attn, 2u, 0x040000000400ull);
+            sb.injectRerr(kDdr);
+            sb.cmd(kF3Attn, kAttnFlash, kDdr, vDdr, kStatusErr);
+            // Clean recovery with expA (must reload because error invalidated cache!)
+            runFlashTest("attn_fl_after_rerr_recovery", 8, 2, 8, {5}, expADdr, expA, sRq, aRq);
+        }
+    }
+
+    void buildV6Tests(SimBuilder& sb, Rng& rng)
+    {
+        // --- 1. Exhaustive DSP48E1 SIMD sign/borrow corner cases (int8 & int4) ---
+        sb.label("v6_simd_corner_int8");
+        {
+            const int8_t xs[6] = {-128, -127, -1, 0, 1, 127};
+            const int8_t ws[6] = {-128, -127, -1, 0, 1, 127};
+            const int rows = 216; // every (x0, x1, w) triplet!
+            const int cols = 32;
+            const int recBytes = 16 + cols;
+            BuiltMatrix bm;
+            bm.raw.assign(static_cast<size_t>(rows * recBytes), 0u);
+            // Put one triplet per row, repeated across all 16 byte positions in lanes 0 & 1
+            // (lanes 2..7 also exercise mixed combinations).
+            std::vector<int8_t> x(static_cast<size_t>(8 * cols), 0);
+            for (int c = 0; c < cols; ++c)
+            {
+                x[static_cast<size_t>(0 * cols + c)] = xs[c % 6];
+                x[static_cast<size_t>(1 * cols + c)] = xs[(c / 6) % 6];
+                x[static_cast<size_t>(2 * cols + c)] = xs[(c + 1) % 6];
+                x[static_cast<size_t>(3 * cols + c)] = xs[(c + 2) % 6];
+                x[static_cast<size_t>(4 * cols + c)] = xs[(c + 3) % 6];
+                x[static_cast<size_t>(5 * cols + c)] = xs[(c + 4) % 6];
+                x[static_cast<size_t>(6 * cols + c)] = xs[(c + 5) % 6];
+                x[static_cast<size_t>(7 * cols + c)] = xs[(5 - (c % 6))];
+            }
+            // Dedicated exact 216-row matrix where x0 = single value, x1 = single value per row?
+            // Use Out32 with non-overlapping single-lane active rows for exact per-product check!
+            // Here we test all 6x6x6 triplets directly in pairs across 6 distinct x batches:
+            for (int r = 0; r < rows; ++r)
+            {
+                uint8_t* rec = &bm.raw[static_cast<size_t>(r * recBytes)];
+                Requant rq = {1, 1};
+                // Force exact sum without rounding loss: m=2, s=1 -> (acc*2 + 1)>>1 = acc
+                rq.m = 2;
+                rq.s = 1;
+                memcpy(rec, &rq, sizeof(Requant));
+                const int8_t wVal = ws[r % 6];
+                const int lanePos = (r / 6) % 32;
+                rec[16 + lanePos] = static_cast<uint8_t>(wVal);
+            }
+            bm.view = {Span<const uint8_t>(bm.raw.data(), bm.raw.size()), rows, cols, 8, 0, recBytes};
+            runLinearTest(sb, "v6_simd_corner_int8_all8", bm, x, 8, EPI_OUT32, rng);
+
+            // Second matrix: EVERY (x0, x1, w) in all 6x6x6 combinations in pair (0,1) using 36-col-like 6 passes
+            for (int ix0 = 0; ix0 < 6; ++ix0)
+            {
+                std::vector<int8_t> xc(static_cast<size_t>(2 * cols), 0);
+                for (int c = 0; c < cols; ++c)
+                {
+                    xc[static_cast<size_t>(0 * cols + c)] = xs[ix0];
+                    xc[static_cast<size_t>(1 * cols + c)] = xs[c % 6];
+                }
+                BuiltMatrix bmc;
+                bmc.raw.assign(static_cast<size_t>(36 * recBytes), 0u);
+                for (int r = 0; r < 36; ++r)
+                {
+                    uint8_t* rec = &bmc.raw[static_cast<size_t>(r * recBytes)];
+                    Requant rq = {2, 1};
+                    memcpy(rec, &rq, sizeof(Requant));
+                    const int ix1 = r / 6;
+                    const int iw = r % 6;
+                    rec[16 + ix1] = static_cast<uint8_t>(ws[iw]); // tests exact (xs[ix0], xs[ix1], ws[iw])!
+                }
+                bmc.view = {Span<const uint8_t>(bmc.raw.data(), bmc.raw.size()), 36, cols, 8, 0, recBytes};
+                char nm[64];
+                snprintf(nm, sizeof(nm), "v6_simd_i8_trip_x0_%d", ix0);
+                runLinearTest(sb, nm, bmc, xc, 2, EPI_OUT32, rng);
+            }
+        }
+
+        sb.label("v6_simd_corner_int4");
+        {
+            const int8_t xs[6] = {-128, -127, -1, 0, 1, 127};
+            const int8_t ws4[6] = {-8, -7, -1, 0, 1, 7};
+            const int cols = 32;
+            const int scaleBytes = 16;
+            const int recBytes = 16 + scaleBytes + cols / 2;
+            for (int ix0 = 0; ix0 < 6; ++ix0)
+            {
+                std::vector<int8_t> xc(static_cast<size_t>(2 * cols), 0);
+                for (int c = 0; c < cols; ++c)
+                {
+                    xc[static_cast<size_t>(0 * cols + c)] = xs[ix0];
+                    xc[static_cast<size_t>(1 * cols + c)] = xs[(c / 2) % 6];
+                }
+                BuiltMatrix bmc;
+                bmc.raw.assign(static_cast<size_t>(72 * recBytes), 0u);
+                for (int r = 0; r < 72; ++r)
+                {
+                    uint8_t* rec = &bmc.raw[static_cast<size_t>(r * recBytes)];
+                    Requant rq = {2, 1};
+                    memcpy(rec, &rq, sizeof(Requant));
+                    rec[16] = 1u;           // group scale = 1
+                    const int nib = r / 36; // 0 = lo nibble, 1 = hi nibble
+                    const int ix1 = (r % 36) / 6;
+                    const int iw = r % 6;
+                    const int byteIdx = ix1; // even elem = 2*ix1, odd elem = 2*ix1+1
+                    const int8_t lo = (nib == 0) ? ws4[iw] : 0;
+                    const int8_t hi = (nib == 1) ? ws4[iw] : 0;
+                    rec[16 + scaleBytes + byteIdx] = packI4(lo, hi);
+                }
+                bmc.view = {Span<const uint8_t>(bmc.raw.data(), bmc.raw.size()), 72, cols, 4, 5, recBytes};
+                char nm[64];
+                snprintf(nm, sizeof(nm), "v6_simd_i4_trip_x0_%d", ix0);
+                runLinearTest(sb, nm, bmc, xc, 2, EPI_OUT32, rng);
+            }
+        }
+
+        // --- 2. NVEC = 5 & 8 across ALL 5 epilogues (verifies 2-beat Argmax!) ---
+        {
+            const int hiNvecs[2] = {5, 8};
+            const Epi allEpis[5] = {EPI_OUT8, EPI_OUT16, EPI_RES, EPI_OUT32, EPI_ARGMAX};
+            auto m8 = buildQuantMatrix(19, 64, false, 0, rng);
+            auto m4 = buildQuantMatrix(17, 64, true, 5, rng);
+            for (int ni = 0; ni < 2; ++ni)
+            {
+                const int nv = hiNvecs[ni];
+                auto x = makeXBatch(nv, 64, rng);
+                for (int e = 0; e < 5; ++e)
+                {
+                    char nm[64];
+                    snprintf(nm, sizeof(nm), "v6_i8_r19c64_n%d_e%d", nv, e);
+                    runLinearTest(sb, nm, m8, x, nv, allEpis[e], rng, false, false, (nv == 8 && e == 0));
+                }
+                char nm[64];
+                snprintf(nm, sizeof(nm), "v6_i4_r17c64_n%d_o32", nv);
+                runLinearTest(sb, nm, m4, x, nv, EPI_OUT32, rng, false, false, (nv == 8));
+                snprintf(nm, sizeof(nm), "v6_i4_r17c64_n%d_am", nv);
+                runLinearTest(sb, nm, m4, x, nv, EPI_ARGMAX, rng);
+            }
+            // High act_sram offset test (>32 KiB) for linear unit
+            auto mHi = buildQuantMatrix(16, 64, false, 0, rng);
+            auto xHi = makeXBatch(8, 64, rng);
+            const uint32_t wDdr = sb.alloc(static_cast<uint32_t>(mHi.raw.size()));
+            sb.writeDdr(wDdr, mHi.raw.data(), static_cast<uint32_t>(mHi.raw.size()));
+            sb.loadBytesToAct(0xC000u, reinterpret_cast<const uint8_t*>(xHi.data()), 8u * 64u);
+            std::vector<int8_t> outRef(8u * 16u, 0);
+            MatrixView<const int8_t> xMat(xHi.data(), 8u, 64u, 64u);
+            MatrixView<int8_t> oMat(outRef.data(), 8u, 16u, 16u);
+            CPUGemm::gemmOut8(mHi.view, xMat, oMat);
+            sb.writeArg(kF3Linear, 0u, static_cast<uint64_t>(wDdr));
+            sb.writeArg(kF3Linear, 1u, (64ull << 32) | 16ull);
+            sb.writeArg(kF3Linear, 2u, (16ull << 48) | (0xE000ull << 32) | (64ull << 16) | 0xC000ull);
+            sb.cmd(kF3Linear, kLinRun, packLinearMode(EPI_OUT8, false, 0, 8), 0u, kStatusOk);
+            sb.verifyActBytes(0xE000u, reinterpret_cast<const uint8_t*>(outRef.data()), 8u * 16u);
+        }
+
+        // --- 3. Held NPU_start & Back-to-Back NPU_start handshake safety ---
+        sb.label("v6_handshake_hold_and_b2b");
+        sb.cmdHold(kF3Scalar, 10u, 20u, 30u, 60u);
+        sb.cmdHold(kF3Sys, kSysInfo, 0u, 0u, kInfoWord);
+        sb.cmdB2bTest();
+
+        // --- 4. Async FIFO burst (12 back-to-back async cmds -> fills depth-8 FIFO!) ---
+        sb.label("v6_async_burst_and_snapshot");
+        {
+            const uint32_t sz = 64u;
+            std::vector<uint32_t> srcAddrs(12u), dstAddrs(12u);
+            std::vector<std::vector<uint8_t>> pats(12u);
+            for (int i = 0; i < 12; ++i)
+            {
+                pats[static_cast<size_t>(i)].resize(sz);
+                for (uint32_t b = 0; b < sz; ++b) pats[static_cast<size_t>(i)][b] = rng.nextU8();
+                srcAddrs[static_cast<size_t>(i)] = sb.alloc(sz);
+                dstAddrs[static_cast<size_t>(i)] = sb.alloc(sz);
+                sb.writeDdr(srcAddrs[static_cast<size_t>(i)], pats[static_cast<size_t>(i)].data(), sz);
+            }
+            // Enqueue 12 async DMA_LOADs into distinct high act_sram slots (fills & backpressures depth-8 FIFO!)
+            for (int i = 0; i < 12; ++i)
+            {
+                const uint32_t actOff = 0x8000u + static_cast<uint32_t>(i) * sz;
+                sb.cmd(kF3Sys, kSysLoad | kAsyncBit, srcAddrs[static_cast<size_t>(i)], (sz << 16) | actOff, kStatusOk);
+            }
+            // Enqueue 12 async DMA_STOREs right behind them
+            for (int i = 0; i < 12; ++i)
+            {
+                const uint32_t actOff = 0x8000u + static_cast<uint32_t>(i) * sz;
+                sb.cmd(kF3Sys, kSysStore | kAsyncBit, dstAddrs[static_cast<size_t>(i)], (sz << 16) | actOff, kStatusOk);
+            }
+            // Drain with SYS_WAIT -> must return OK!
+            sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusOk);
+            for (int i = 0; i < 12; ++i)
+            {
+                sb.checkDdr(dstAddrs[static_cast<size_t>(i)], pats[static_cast<size_t>(i)].data(), sz);
+            }
+
+            // Arg snapshot isolation: enqueue linearAsync(A), immediately overwrite arg0..2 for linearSync(B)!
+            auto mA = buildQuantMatrix(8, 32, false, 0, rng);
+            auto mB = buildQuantMatrix(8, 32, false, 0, rng);
+            auto xA = makeXBatch(1, 32, rng);
+            auto xB = makeXBatch(1, 32, rng);
+            const uint32_t wA = sb.alloc(static_cast<uint32_t>(mA.raw.size()));
+            const uint32_t wB = sb.alloc(static_cast<uint32_t>(mB.raw.size()));
+            sb.writeDdr(wA, mA.raw.data(), static_cast<uint32_t>(mA.raw.size()));
+            sb.writeDdr(wB, mB.raw.data(), static_cast<uint32_t>(mB.raw.size()));
+            sb.loadBytesToAct(0x9000u, reinterpret_cast<const uint8_t*>(xA.data()), 32u);
+            sb.loadBytesToAct(0x9100u, reinterpret_cast<const uint8_t*>(xB.data()), 32u);
+
+            std::vector<int8_t> refA(8), refB(8);
+            CPUGemv::gemvOut8(mA.view, Span<const int8_t>(xA.data(), 32u), Span<int8_t>(refA.data(), 8u));
+            CPUGemv::gemvOut8(mB.view, Span<const int8_t>(xB.data(), 32u), Span<int8_t>(refB.data(), 8u));
+
+            // Write args for A and enqueue ASYNC
+            sb.writeArg(kF3Linear, 0u, static_cast<uint64_t>(wA));
+            sb.writeArg(kF3Linear, 1u, (32ull << 32) | 8ull);
+            sb.writeArg(kF3Linear, 2u, (16ull << 48) | (0x9200ull << 32) | (32ull << 16) | 0x9000ull);
+            sb.cmd(kF3Linear, kLinRun | kAsyncBit, packLinearMode(EPI_OUT8, false, 0, 1), 0u, kStatusOk);
+
+            // IMMEDIATELY overwrite arg0..2 for B while A is queued/running!
+            sb.writeArg(kF3Linear, 0u, static_cast<uint64_t>(wB));
+            sb.writeArg(kF3Linear, 1u, (32ull << 32) | 8ull);
+            sb.writeArg(kF3Linear, 2u, (16ull << 48) | (0x9300ull << 32) | (32ull << 16) | 0x9100ull);
+            // Sync command B waits for A to finish, then runs with B's args!
+            sb.cmd(kF3Linear, kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0u, kStatusOk);
+
+            const uint32_t ddrRefA = sb.alloc(16u);
+            const uint32_t ddrRefB = sb.alloc(16u);
+            sb.dmaStore(ddrRefA, 0x9200u, 16u, kStatusOk);
+            sb.checkDdr(ddrRefA, reinterpret_cast<const uint8_t*>(refA.data()), 8u);
+            sb.dmaStore(ddrRefB, 0x9300u, 16u, kStatusOk);
+            sb.checkDdr(ddrRefB, reinterpret_cast<const uint8_t*>(refB.data()), 8u);
+
+            // Sticky error reporting: async invalid VEC op=6 (BadConfig=1) followed by async OK -> SYS_WAIT still reports BadConfig & clears!
+            sb.cmd(kF3Vec, (64u + 6u) | kAsyncBit, 0u, 0u, kStatusOk);
+            sb.cmd(kF3Sys, kSysLoad | kAsyncBit, srcAddrs[0], (sz << 16) | 0x8000u, kStatusOk);
+            sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusBad);
+            sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusOk); // cleared!
+
+            // Async AXI RERR sticky error -> SYS_WAIT reports AxiError & clears!
+            sb.injectRerr(srcAddrs[0]);
+            sb.cmd(kF3Sys, kSysLoad | kAsyncBit, srcAddrs[0], (sz << 16) | 0x8000u, kStatusOk);
+            sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusErr);
+            sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusOk);
+        }
+    }
+
+    void buildVecTests(SimBuilder& sb, Rng& rng)
+    {
+        auto packRq64 = [](Requant rq) -> uint64_t
+        {
+            return static_cast<uint64_t>(static_cast<uint32_t>(rq.m)) |
+                   (static_cast<uint64_t>(static_cast<uint32_t>(rq.s)) << 32u);
+        };
+
+        auto runRmsNorm = [&](const std::string& name, const std::vector<int32_t>& xIn, bool isInt32,
+                              const std::vector<Requant>& rqVec, int32_t eps)
+        {
+            sb.label(name);
+            const uint32_t sz = static_cast<uint32_t>(xIn.size());
+            const uint32_t xAct = 0x0000u;
+            const uint32_t outAct = 0x8000u;
+            const uint32_t xRawBytes = isInt32 ? (sz * 4u) : (sz * 2u);
+            const uint32_t xAlBytes = ceil16(xRawBytes);
+            const uint32_t outAlBytes = ceil16(sz);
+
+            std::vector<uint8_t> xBytes(xAlBytes, 0u);
+            std::vector<int8_t> refOut(sz, 0);
+            NormWeights nw = {Span<const Requant>(rqVec.data(), rqVec.size())};
+            if (isInt32)
+            {
+                memcpy(xBytes.data(), xIn.data(), xRawBytes);
+                CPUVectorOps::rmsNorm32(Span<const int32_t>(xIn.data(), sz), nw, eps,
+                                        Span<int8_t>(refOut.data(), sz));
+            }
+            else
+            {
+                std::vector<int16_t> x16(sz);
+                for (uint32_t i = 0; i < sz; ++i) x16[i] = static_cast<int16_t>(xIn[i]);
+                memcpy(xBytes.data(), x16.data(), xRawBytes);
+                CPUVectorOps::rmsNorm(Span<const int16_t>(x16.data(), sz), nw, eps,
+                                      Span<int8_t>(refOut.data(), sz));
+            }
+
+            // Fill outAct with sentinel so tail-byte preservation is strictly verified!
+            std::vector<uint8_t> outInit(outAlBytes, static_cast<uint8_t>(kSentinelAct));
+            std::vector<uint8_t> outExp = outInit;
+            memcpy(outExp.data(), refOut.data(), sz);
+
+            const uint32_t rqBytes = ceil16(sz * 8u);
+            const uint32_t rqDdr = sb.alloc(rqBytes);
+            std::vector<uint8_t> rqRaw(rqBytes, 0u);
+            memcpy(rqRaw.data(), rqVec.data(), sz * 8u);
+            sb.writeDdr(rqDdr, rqRaw.data(), rqBytes);
+
+            sb.loadBytesToAct(xAct, xBytes.data(), xAlBytes);
+            sb.loadBytesToAct(outAct, outInit.data(), outAlBytes);
+
+            const uint64_t arg0 = static_cast<uint64_t>(xAct) | (static_cast<uint64_t>(outAct) << 16u) |
+                                  (static_cast<uint64_t>(sz) << 32u) | (isInt32 ? (1ull << 48u) : 0ull);
+            const uint64_t arg1 =
+                static_cast<uint64_t>(rqDdr) | (static_cast<uint64_t>(static_cast<uint32_t>(eps)) << 32u);
+            sb.writeArg(kF3Vec, 0u, arg0);
+            sb.writeArg(kF3Vec, 1u, arg1);
+            sb.cmd(kF3Vec, kVecRmsNorm, 0u, 0u, kStatusOk, sz >= 576u);
+            sb.verifyActBytes(outAct, outExp.data(), outAlBytes);
+        };
+
+        // --- 1. VEC_RMSNORM: int16 & int32 HDR, massive activations, INT32_MIN, eps=0 & >0, size=64/576/768 ---
+        {
+            auto mkRq = [&](uint32_t sz)
+            {
+                std::vector<Requant> rq(sz);
+                for (uint32_t i = 0; i < sz; ++i)
+                {
+                    rq[i].m = rng.range(-80000, 80000);
+                    rq[i].s = rng.range(12, 24);
+                }
+                return rq;
+            };
+            std::vector<int32_t> x64_16(64);
+            for (uint32_t i = 0; i < 64; ++i)
+            {
+                x64_16[i] = (i == 0) ? 25982 : ((i == 1) ? -32768 : rng.range(-26000, 26000));
+            }
+            runRmsNorm("vec_nrm16_sz64_eps0", x64_16, false, mkRq(64), 0);
+            runRmsNorm("vec_nrm16_sz64_eps", x64_16, false, mkRq(64), 4096);
+
+            // size=172 tail masking & all-zero rms==0 -> rms=1 corner
+            std::vector<int32_t> x172_z(172, 0);
+            runRmsNorm("vec_nrm16_sz172_zero", x172_z, false, mkRq(172), 0);
+
+            std::vector<int32_t> x64_32(64);
+            for (uint32_t i = 0; i < 64; ++i)
+            {
+                if (i == 0)
+                    x64_32[i] = INT32_MIN;
+                else if (i == 1)
+                    x64_32[i] = 1000000;
+                else if (i == 2)
+                    x64_32[i] = -1000000;
+                else
+                    x64_32[i] = rng.range(-5000000, 5000000);
+            }
+            runRmsNorm("vec_nrm32_sz64_int32min", x64_32, true, mkRq(64), 0);
+            runRmsNorm("vec_nrm32_sz64_eps", x64_32, true, mkRq(64), 100000);
+
+            std::vector<int32_t> x576(576);
+            for (uint32_t i = 0; i < 576; ++i) x576[i] = rng.range(-1200000, 1200000);
+            runRmsNorm("vec_nrm32_sz576_smol", x576, true, mkRq(576), 131072);
+
+            std::vector<int32_t> x768(768);
+            for (uint32_t i = 0; i < 768; ++i) x768[i] = rng.range(-25982, 25982);
+            runRmsNorm("vec_nrm16_sz768_110m", x768, false, mkRq(768), 65536);
+        }
+
+        // --- 2. VEC_ROPE: headSize=16 dim=64, headSize=64 dim=576 ---
+        auto runRope = [&](const std::string& name, uint32_t dim, uint32_t headSize)
+        {
+            sb.label(name);
+            std::vector<int16_t> in(dim);
+            for (uint32_t i = 0; i < dim; ++i) in[i] = static_cast<int16_t>(rng.range(-32000, 32000));
+            const uint32_t csAlBytes = ceil16(headSize * 2u);
+            std::vector<int16_t> cs(csAlBytes / 2u, 0);
+            for (uint32_t i = 0; i < headSize; ++i) cs[i] = static_cast<int16_t>(rng.range(-16384, 16384));
+            const Requant rq = {rng.range(200, 4000), rng.range(16, 22)};
+            std::vector<int8_t> refOut(dim, 0);
+            CPUVectorOps::ropeRotate(Span<const int16_t>(in.data(), dim),
+                                     Span<const int16_t>(cs.data(), headSize), static_cast<int>(headSize), rq,
+                                     Span<int8_t>(refOut.data(), dim));
+
+            const uint32_t csDdr = sb.alloc(csAlBytes);
+            sb.writeDdr(csDdr, cs.data(), csAlBytes);
+            sb.loadBytesToAct(0x0000u, reinterpret_cast<const uint8_t*>(in.data()), ceil16(dim * 2u));
+
+            const uint64_t arg0 = 0x0000ull | (0x4000ull << 16u) | (static_cast<uint64_t>(dim) << 32u) |
+                                  (static_cast<uint64_t>(headSize) << 48u);
+            sb.writeArg(kF3Vec, 0u, arg0);
+            sb.writeArg(kF3Vec, 1u, static_cast<uint64_t>(csDdr));
+            sb.writeArg(kF3Vec, 2u, packRq64(rq));
+            sb.cmd(kF3Vec, kVecRope, 0u, 0u, kStatusOk, dim >= 576u);
+            sb.verifyActBytes(0x4000u, reinterpret_cast<const uint8_t*>(refOut.data()), dim);
+        };
+        runRope("vec_rope_d64_h16", 64u, 16u);
+        runRope("vec_rope_d576_h64", 576u, 64u);
+
+        // --- 3. VEC_SWIGLU8: size=172 (non-mult-16!), 256, LUT cache hit + miss ---
+        {
+            std::vector<int16_t> lutA(256), lutB(256);
+            for (int i = 0; i < 256; ++i)
+            {
+                lutA[static_cast<size_t>(i)] = static_cast<int16_t>(rng.range(-30000, 30000));
+                lutB[static_cast<size_t>(i)] = static_cast<int16_t>(rng.range(-30000, 30000));
+            }
+            const uint32_t lutADdr = sb.alloc(512u);
+            const uint32_t lutBDdr = sb.alloc(512u);
+            sb.writeDdr(lutADdr, lutA.data(), 512u);
+            sb.writeDdr(lutBDdr, lutB.data(), 512u);
+
+            auto runSw8 = [&](const std::string& name, uint32_t sz, uint32_t lutDdr,
+                              const std::vector<int16_t>& lut)
+            {
+                sb.label(name);
+                std::vector<int8_t> h1(sz), h3(sz), refOut(sz);
+                for (uint32_t i = 0; i < sz; ++i)
+                {
+                    h1[i] = rng.nextI8();
+                    h3[i] = rng.nextI8();
+                }
+                const Requant rq = {rng.range(500, 5000), rng.range(12, 20)};
+                CPUVectorOps::swiglu(Span<const int8_t>(h1.data(), sz), Span<const int8_t>(h3.data(), sz),
+                                     Span<const int16_t>(lut.data(), 256u), rq, Span<int8_t>(refOut.data(), sz));
+
+                const uint32_t vAl = ceil16(sz);
+                std::vector<uint8_t> h1Pad(vAl, 0u), h3Pad(vAl, 0u), outInit(vAl, static_cast<uint8_t>(kSentinelAct));
+                memcpy(h1Pad.data(), h1.data(), sz);
+                memcpy(h3Pad.data(), h3.data(), sz);
+                std::vector<uint8_t> outExp = outInit;
+                memcpy(outExp.data(), refOut.data(), sz);
+
+                sb.loadBytesToAct(0x0000u, h1Pad.data(), vAl);
+                sb.loadBytesToAct(0x2000u, h3Pad.data(), vAl);
+                sb.loadBytesToAct(0x4000u, outInit.data(), vAl);
+
+                const uint64_t arg0 = 0x0000ull | (0x2000ull << 16u) | (0x4000ull << 32u) |
+                                      (static_cast<uint64_t>(sz) << 48u);
+                sb.writeArg(kF3Vec, 0u, arg0);
+                sb.writeArg(kF3Vec, 1u, static_cast<uint64_t>(lutDdr));
+                sb.writeArg(kF3Vec, 2u, packRq64(rq));
+                sb.cmd(kF3Vec, kVecSwiglu8, 0u, 0u, kStatusOk);
+                sb.verifyActBytes(0x4000u, outExp.data(), vAl);
+            };
+            runSw8("vec_sw8_sz172_miss", 172u, lutADdr, lutA);
+            runSw8("vec_sw8_sz256_hit", 256u, lutADdr, lutA);   // cache HIT!
+            runSw8("vec_sw8_sz172_missB", 172u, lutBDdr, lutB); // cache MISS (different addr)!
+        }
+
+        // --- 4. VEC_SWIGLU16_DYN: size=172, 512, shiftOut=0, 12, 20 (+12, 0, -8) ---
+        {
+            std::vector<int16_t> lut257(264u, 0);
+            for (int i = 0; i < 257; ++i)
+            {
+                lut257[static_cast<size_t>(i)] = static_cast<int16_t>((i - 128) * 180);
+            }
+            const uint32_t lutDdr = sb.alloc(528u);
+            sb.writeDdr(lutDdr, lut257.data(), 528u);
+
+            auto runSw16 = [&](const std::string& name, uint32_t sz, int32_t rqM, int32_t rqS, int h3Amp)
+            {
+                sb.label(name);
+                std::vector<int16_t> h1(sz), h3(sz);
+                std::vector<int32_t> tmp(sz);
+                std::vector<int8_t> refOut(sz);
+                for (uint32_t i = 0; i < sz; ++i)
+                {
+                    h1[i] = static_cast<int16_t>(rng.range(-32768, 32767));
+                    h3[i] = static_cast<int16_t>(rng.range(-h3Amp, h3Amp));
+                }
+                const Requant rq = {rqM, rqS};
+                const int hpShiftK = CPUVectorOps::swiglu16Dyn(
+                    Span<const int16_t>(h1.data(), sz), Span<const int16_t>(h3.data(), sz),
+                    Span<const int16_t>(lut257.data(), 257u), rq, Span<int32_t>(tmp.data(), sz),
+                    Span<int8_t>(refOut.data(), sz));
+
+                const uint32_t inAl = ceil16(sz * 2u);
+                const uint32_t outAl = ceil16(sz);
+                std::vector<uint8_t> h1Pad(inAl, 0u), h3Pad(inAl, 0u), outInit(outAl, static_cast<uint8_t>(kSentinelAct));
+                memcpy(h1Pad.data(), h1.data(), sz * 2u);
+                memcpy(h3Pad.data(), h3.data(), sz * 2u);
+                std::vector<uint8_t> outExp = outInit;
+                memcpy(outExp.data(), refOut.data(), sz);
+
+                sb.loadBytesToAct(0x0000u, h1Pad.data(), inAl);
+                sb.loadBytesToAct(0x2000u, h3Pad.data(), inAl);
+                sb.loadBytesToAct(0x4000u, outInit.data(), outAl);
+
+                const uint64_t arg0 = 0x0000ull | (0x2000ull << 16u) | (0x4000ull << 32u) |
+                                      (static_cast<uint64_t>(sz) << 48u);
+                const uint64_t arg1 = static_cast<uint64_t>(lutDdr) | (0x6000ull << 32u);
+                sb.writeArg(kF3Vec, 0u, arg0);
+                sb.writeArg(kF3Vec, 1u, arg1);
+                sb.writeArg(kF3Vec, 2u, packRq64(rq));
+                const uint32_t expRet = static_cast<uint32_t>(hpShiftK) & 0x3FFFFFFFu;
+                sb.cmd(kF3Vec, kVecSwiglu16Dyn, 0u, 0u, expRet, sz >= 512u);
+                sb.verifyActBytes(0x4000u, outExp.data(), outAl);
+            };
+            runSw16("vec_sw16_sz172_sh0", 172u, 1, 22, 100);       // small values -> shiftOut=0 -> hpShiftK=+12
+            runSw16("vec_sw16_sz512_sh12", 512u, 16, 16, 1200);    // mid values   -> shiftOut~12
+            runSw16("vec_sw16_sz172_sh20", 172u, 1024, 12, 30000); // large values -> shiftOut>=20 -> negative hpShiftK
+        }
+
+        // --- 5. VEC_RES_ADD32: delta_from_ddr=0 & 1, shiftK=-4, 0, +5, sat32 corners ---
+        auto runResAdd = [&](const std::string& name, uint32_t sz, bool fromDdr, int32_t shiftK)
+        {
+            sb.label(name);
+            std::vector<int32_t> x(sz), d(sz), ref(sz);
+            for (uint32_t i = 0; i < sz; ++i)
+            {
+                if (i == 0)
+                {
+                    x[i] = INT32_MAX - 10;
+                    d[i] = 100000;
+                }
+                else if (i == 1)
+                {
+                    x[i] = INT32_MIN + 10;
+                    d[i] = -100000;
+                }
+                else
+                {
+                    x[i] = rng.range(-10000000, 10000000);
+                    d[i] = rng.range(-5000000, 5000000);
+                }
+                int64_t sh = d[i];
+                if (shiftK > 0)
+                    sh = (static_cast<int64_t>(d[i]) + (int64_t{1} << (shiftK - 1))) >> shiftK;
+                else if (shiftK < 0)
+                    sh = static_cast<int64_t>(d[i]) * (int64_t{1} << (-shiftK));
+                ref[i] = sat32(static_cast<int64_t>(x[i]) + sh);
+            }
+            const uint32_t bytes = ceil16(sz * 4u);
+            std::vector<uint8_t> xPad(bytes, static_cast<uint8_t>(kSentinelAct)), dPad(bytes, 0u);
+            memcpy(xPad.data(), x.data(), sz * 4u);
+            memcpy(dPad.data(), d.data(), sz * 4u);
+            std::vector<uint8_t> xExp = xPad;
+            memcpy(xExp.data(), ref.data(), sz * 4u);
+            sb.loadBytesToAct(0x0000u, xPad.data(), bytes);
+            uint32_t dDdr = 0u;
+            if (fromDdr)
+            {
+                dDdr = sb.alloc(bytes);
+                sb.writeDdr(dDdr, dPad.data(), bytes);
+            }
+            else
+            {
+                sb.loadBytesToAct(0x2000u, dPad.data(), bytes);
+            }
+            const uint64_t arg0 = 0x0000ull | (0x2000ull << 16u) | (static_cast<uint64_t>(sz) << 32u) |
+                                  (fromDdr ? (1ull << 48u) : 0ull);
+            const uint64_t arg1 =
+                static_cast<uint64_t>(dDdr) | (static_cast<uint64_t>(static_cast<uint32_t>(shiftK)) << 32u);
+            sb.writeArg(kF3Vec, 0u, arg0);
+            sb.writeArg(kF3Vec, 1u, arg1);
+            sb.cmd(kF3Vec, kVecResAdd32, 0u, 0u, kStatusOk);
+            sb.verifyActBytes(0x0000u, xExp.data(), bytes);
+        };
+        runResAdd("vec_res_sram_sh_m4", 65u, false, -4);
+        runResAdd("vec_res_sram_sh_0", 64u, false, 0);
+        runResAdd("vec_res_ddr_sh_p5", 172u, true, 5);
+
+        // --- 6. VEC_REQUANT: size=64, 172, sat8 corners ---
+        auto runRq = [&](const std::string& name, uint32_t sz)
+        {
+            sb.label(name);
+            std::vector<int32_t> in(sz);
+            std::vector<int8_t> ref(sz);
+            for (uint32_t i = 0; i < sz; ++i)
+            {
+                if (i == 0)
+                    in[i] = 20000000;
+                else if (i == 1)
+                    in[i] = -20000000;
+                else
+                    in[i] = rng.range(-500000, 500000);
+            }
+            const Requant rq = {1024, 15};
+            CPUVectorOps::requantizeAll(Span<const int32_t>(in.data(), sz), rq, Span<int8_t>(ref.data(), sz));
+            const uint32_t outAl = ceil16(sz);
+            std::vector<uint8_t> outInit(outAl, static_cast<uint8_t>(kSentinelAct));
+            std::vector<uint8_t> outExp = outInit;
+            memcpy(outExp.data(), ref.data(), sz);
+            sb.loadBytesToAct(0x0000u, reinterpret_cast<const uint8_t*>(in.data()), ceil16(sz * 4u));
+            sb.loadBytesToAct(0x4000u, outInit.data(), outAl);
+            const uint64_t arg0 = 0x0000ull | (0x4000ull << 16u) | (static_cast<uint64_t>(sz) << 32u);
+            sb.writeArg(kF3Vec, 0u, arg0);
+            sb.writeArg(kF3Vec, 2u, packRq64(rq));
+            sb.cmd(kF3Vec, kVecRequant, 0u, 0u, kStatusOk);
+            sb.verifyActBytes(0x4000u, outExp.data(), outAl);
+        };
+        runRq("vec_rq_sz64", 64u);
+        runRq("vec_rq_sz172", 172u);
+
+        // --- 7. Async chaining: VEC_REQUANT -> LINEAR -> SYS_WAIT ---
+        sb.label("vec_async_chain_with_linear");
+        {
+            const uint32_t sz = 32u;
+            std::vector<int32_t> in32(sz);
+            std::vector<int8_t> mid8(sz);
+            for (uint32_t i = 0; i < sz; ++i) in32[i] = rng.range(-10000, 10000);
+            const Requant rq = {1024, 15};
+            CPUVectorOps::requantizeAll(Span<const int32_t>(in32.data(), sz), rq, Span<int8_t>(mid8.data(), sz));
+            auto m = buildQuantMatrix(8, 32, false, 0, rng);
+            std::vector<int8_t> refOut(8);
+            CPUGemv::gemvOut8(m.view, Span<const int8_t>(mid8.data(), sz), Span<int8_t>(refOut.data(), 8));
+            const uint32_t wDdr = sb.alloc(static_cast<uint32_t>(m.raw.size()));
+            sb.writeDdr(wDdr, m.raw.data(), static_cast<uint32_t>(m.raw.size()));
+            sb.loadBytesToAct(0x0000u, reinterpret_cast<const uint8_t*>(in32.data()), sz * 4u);
+
+            // Async VEC_REQUANT: 0x0000 -> 0x1000
+            sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (static_cast<uint64_t>(sz) << 32u));
+            sb.writeArg(kF3Vec, 2u, packRq64(rq));
+            sb.cmd(kF3Vec, kVecRequant | kAsyncBit, 0u, 0u, kStatusOk);
+            // Async LINEAR: 0x1000 -> 0x2000
+            sb.writeArg(kF3Linear, 0u, static_cast<uint64_t>(wDdr));
+            sb.writeArg(kF3Linear, 1u, (32ull << 32) | 8ull);
+            sb.writeArg(kF3Linear, 2u, (16ull << 48) | (0x2000ull << 32) | (32ull << 16) | 0x1000ull);
+            sb.cmd(kF3Linear, kLinRun | kAsyncBit, packLinearMode(EPI_OUT8, false, 0, 1), 0u, kStatusOk);
+            sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusOk);
+            const uint32_t ddrOut = sb.alloc(16u);
+            sb.dmaStore(ddrOut, 0x2000u, 16u, kStatusOk);
+            sb.checkDdr(ddrOut, reinterpret_cast<const uint8_t*>(refOut.data()), 8u);
+        }
+
+        // --- 8. VEC BadConfig & AXI SLVERR recovery ---
+        sb.label("vec_bad_config");
+        sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (0ull << 32u)); // size=0
+        sb.writeArg(kF3Vec, 1u, 0x4000ull);
+        sb.cmd(kF3Vec, kVecRmsNorm, 0u, 0u, kStatusBad);
+        sb.writeArg(kF3Vec, 0u, 0x0004ull | (0x1000ull << 16u) | (32ull << 32u)); // unaligned x_act
+        sb.cmd(kF3Vec, kVecRmsNorm, 0u, 0u, kStatusBad);
+        sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (30ull << 32u) | (16ull << 48u)); // dim % headSize != 0
+        sb.writeArg(kF3Vec, 1u, 0x4000ull);
+        sb.cmd(kF3Vec, kVecRope, 0u, 0u, kStatusBad);
+        sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (16ull << 32u) | (1ull << 48u)); // shiftK=30 out of range
+        sb.writeArg(kF3Vec, 1u, 0x4000ull | (30ull << 32u));
+        sb.cmd(kF3Vec, kVecResAdd32, 0u, 0u, kStatusBad);
+
+        sb.label("vec_rerr_and_recovery");
+        {
+            const uint32_t errAddr = sb.alloc(512u);
+            sb.fillDdr(errAddr, 512u, 0u);
+            sb.injectRerr(errAddr);
+            sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (0x2000ull << 32u) | (16ull << 48u));
+            sb.writeArg(kF3Vec, 1u, static_cast<uint64_t>(errAddr));
+            sb.writeArg(kF3Vec, 2u, packRq64({1024, 14}));
+            sb.cmd(kF3Vec, kVecSwiglu8, 0u, 0u, kStatusErr);
+            // Clean recovery with valid DDR address
+            runRq("vec_after_rerr_recovery", 32u);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1322,6 +2266,9 @@ int main(int argc, char** argv)
     buildSysTests(sb, rng);
     buildLinearTests(sb, rng);
     buildAttnTests(sb, rng);
+    buildAttnFlashTests(sb, rng);
+    buildV6Tests(sb, rng);
+    buildVecTests(sb, rng);
 
     return sb.save(outDir) ? 0 : 1;
 }

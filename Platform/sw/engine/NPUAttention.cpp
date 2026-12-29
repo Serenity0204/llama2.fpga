@@ -45,6 +45,73 @@ namespace
         bool ok;
     };
 
+    struct NPUFlashCtx
+    {
+        uint16_t qAct;
+        uint16_t outAct;
+        int numPositions;
+        const AttentionParams* params;
+        int kvMul;
+        int blockIdx;
+        bool ok;
+    };
+
+    void flashBlockVisitor(const KVBlock& block, void* userData)
+    {
+        NPUFlashCtx* ctx = static_cast<NPUFlashCtx*>(userData);
+        if (!ctx->ok)
+        {
+            return;
+        }
+
+        const int blockLen = static_cast<int>(block.keys.rows());
+        const int kvDim = ctx->params->numKvHeads * ctx->params->headSize;
+        const size_t kvStrideBytes = static_cast<size_t>(kvDim);
+
+        int offset = 0;
+        while (offset < blockLen)
+        {
+            const int remaining = blockLen - offset;
+            const int len = remaining < MAX_SCORE_BLOCK_LEN ? remaining : MAX_SCORE_BLOCK_LEN;
+            const int8_t* keysPtr = block.keys[static_cast<size_t>(offset)].data();
+            const int8_t* valuesPtr = block.values[static_cast<size_t>(offset)].data();
+
+            if (!isAligned16(keysPtr) || !isAligned16(valuesPtr) || (block.keys.stride() != kvStrideBytes) ||
+                (block.values.stride() != kvStrideBytes))
+            {
+                ctx->ok = false;
+                return;
+            }
+
+            const bool firstBlock = (ctx->blockIdx == 0);
+            const bool lastBlock = (block.startPos + offset + len == ctx->numPositions);
+
+            NPUDriver::AttnFlashCmd cmd = {};
+            cmd.qAct = ctx->qAct;
+            cmd.outAct = ctx->outAct;
+            cmd.keysDdr = keysPtr;
+            cmd.valuesDdr = valuesPtr;
+            cmd.expLutDdr = ctx->params->softmaxTable.exp.data();
+            cmd.blockLen = len;
+            cmd.numHeads = ctx->params->numHeads;
+            cmd.kvMul = ctx->kvMul;
+            cmd.headSize = ctx->params->headSize;
+            cmd.firstBlock = firstBlock;
+            cmd.lastBlock = lastBlock;
+            cmd.scoreRq = ctx->params->scoreRq;
+            cmd.attendRq = ctx->params->attendRq;
+
+            if (!NPUDriver::attnFlash(cmd).ok())
+            {
+                ctx->ok = false;
+                return;
+            }
+
+            ++ctx->blockIdx;
+            offset += len;
+        }
+    }
+
 } // namespace
 
 NPUAttention::NPUAttention() : maxHeads(0), maxSeqLen(0), maxDim(0), maxScoreRowInts(0) {}
@@ -230,18 +297,70 @@ void NPUAttention::decode(Span<const int8_t> q, const KVCacheInterface& kvCache,
 
     const int kvMul = params.numHeads / params.numKvHeads;
     const size_t dim = static_cast<size_t>(params.numHeads * params.headSize);
+
+    // v6 fast path: fused online-softmax FlashAttention (zero scoresBuf DDR traffic, zero CPU softmax/requant)
+    if (NPUDriver::isV6() && params.softmaxTable.exp.size() == 1024u &&
+        isAligned16(params.softmaxTable.exp.data()) && params.scoreRq.s >= 1 && params.scoreRq.s <= 62 &&
+        params.attendRq.s >= 1 && params.attendRq.s <= 62)
+    {
+        const void* qPtr = q.data();
+        if (!isAligned16(qPtr))
+        {
+            memcpy(this->qBuf.data(), q.data(), dim);
+            qPtr = this->qBuf.data();
+        }
+        int8_t* outDst = out.data();
+        int8_t* dmaDst = isAligned16(outDst) ? outDst : this->qBuf.data();
+
+        bool flashOk = true;
+        {
+            ScopedProfile profile(ProfileOp::AttnScores);
+            CacheOps::cleanRange(qPtr, dim);
+            CacheOps::cleanRange(params.softmaxTable.exp.data(), 1024u * sizeof(int32_t));
+            if (!NPUDriver::dmaLoad(0u, qPtr, static_cast<uint16_t>(dim)).ok())
+            {
+                flashOk = false;
+            }
+            else
+            {
+                NPUFlashCtx fCtx = {0u, static_cast<uint16_t>(dim), numPositions, &params, kvMul, 0, true};
+                kvCache.visitBlocks(seqId, layer, numPositions, &flashBlockVisitor, &fCtx);
+                flashOk = fCtx.ok;
+            }
+            if (flashOk)
+            {
+                CacheOps::cleanRange(dmaDst, dim);
+                flashOk = NPUDriver::dmaStore(dmaDst, static_cast<uint16_t>(dim), static_cast<uint16_t>(dim)).ok();
+                if (flashOk)
+                {
+                    CacheOps::invalidateRange(dmaDst, dim);
+                    if (dmaDst != outDst)
+                    {
+                        memcpy(outDst, dmaDst, dim);
+                    }
+                }
+            }
+        }
+        if (flashOk)
+        {
+            return;
+        }
+        this->fallback.decode(q, kvCache, seqId, layer, pos, params, out);
+        return;
+    }
+
     const int scoreRowInts = static_cast<int>(alignUp(static_cast<size_t>(params.numHeads), 4u));
     const size_t scoreRowBytes = static_cast<size_t>(scoreRowInts) * sizeof(int32_t);
     const size_t accBytes = dim * sizeof(int32_t);
 
-    if (scoreRowInts > this->maxScoreRowInts || accBytes >= static_cast<size_t>(NPUDriver::NPU_MAX_ACT_BYTES))
+    const size_t actLimit = static_cast<size_t>(NPUDriver::actBytes());
+    if (scoreRowInts > this->maxScoreRowInts || accBytes >= actLimit)
     {
         this->fallback.decode(q, kvCache, seqId, layer, pos, params, out);
         return;
     }
 
-    const int maxChunkRaw =
-        static_cast<int>((static_cast<size_t>(NPUDriver::NPU_MAX_ACT_BYTES) - accBytes) / scoreRowBytes);
+    const int maxChunkRaw = static_cast<int>((actLimit - accBytes) / scoreRowBytes);
     const int maxChunk = maxChunkRaw < MAX_VALUE_BLOCK_LEN ? maxChunkRaw : MAX_VALUE_BLOCK_LEN;
     if (maxChunk < 1)
     {
@@ -346,4 +465,9 @@ void NPUAttention::prefill(MatrixView<const int8_t> qBatch, const KVCacheInterfa
         const int pos = startPos + static_cast<int>(t);
         this->decode(qBatch[t], kvCache, seqId, layer, pos, params, outBatch[t]);
     }
+}
+
+bool NPUAttention::isNPUFlashCapable() const
+{
+    return this->maxHeads > 0 && this->maxSeqLen > 0 && this->maxDim > 0 && NPUDriver::isV6();
 }

@@ -167,6 +167,24 @@ void ContiguousKVCache::appendBatch(int seqId, int layer, int startPos, MatrixVi
     }
 }
 
+bool ContiguousKVCache::directAppendPtrs(int seqId, int layer, int pos, int8_t** kOut, int8_t** vOut)
+{
+    if (!this->isActive(seqId) || layer < 0 || layer >= this->numLayers || pos < 0 || pos >= this->allocatedLen ||
+        kOut == nullptr || vOut == nullptr)
+    {
+        return false;
+    }
+
+    *kOut = this->layerKeys(layer)[static_cast<size_t>(pos)].data();
+    *vOut = this->layerValues(layer)[static_cast<size_t>(pos)].data();
+
+    if (pos + 1 > this->seqLen)
+    {
+        this->seqLen = pos + 1;
+    }
+    return true;
+}
+
 void ContiguousKVCache::visitBlocks(int seqId, int layer, int posCount, KVBlockVisitor visitor, void* userData) const
 {
     if (!this->isActive(seqId) || layer < 0 || layer >= this->numLayers || visitor == nullptr || posCount <= 0)

@@ -8,8 +8,8 @@
 // ============================================================================
 // NPUBackend
 // ============================================================================
-// NPU v5 accelerated compute backend. Inherits scalar vector/elementwise ops
-// from CPUBackend and accelerates linear GEMV/GEMM ops via NPUDriver.
+// NPU v5/v6 accelerated compute backend. Accelerates linear GEMV/GEMM ops on
+// v5/v6 and rmsNorm/rope/swiglu elementwise ops via vec_unit on v6.
 // Falls back cleanly to CPUBackend for any shape unsupported by hardware.
 class NPUBackend : public CPUBackend
 {
@@ -17,6 +17,15 @@ public:
     NPUBackend();
 
     const char* name() const override;
+
+    void rmsNorm(Span<const int16_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out) override;
+    void rmsNorm32(Span<const int32_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out) override;
+    void ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRow, int headSize, Requant rq,
+                    Span<int8_t> out) override;
+    void swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const int16_t> siluLut, Requant rq,
+                Span<int8_t> out) override;
+    int swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span<const int16_t> siluLut257, Requant rq,
+                    Span<int32_t> tmp32, Span<int8_t> out) override;
 
     void gemvOut8(const QuantMatrix& w, Span<const int8_t> x, Span<int8_t> out) override;
     void gemvOut16(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> out) override;
@@ -37,6 +46,9 @@ private:
 
     bool runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> x, size_t t0, int n, Epilogue epi,
                          size_t elemSize, uint8_t* outBase, size_t outRowStrideBytes);
+
+    bool stageToAct(uint16_t actOffset, const void* src, size_t rawBytes, size_t alignedBytes);
+    bool storeFromAct(void* dst, uint16_t actOffset, size_t rawBytes, size_t alignedBytes);
 
     AlignedBuffer<uint8_t> inScratch;
     AlignedBuffer<uint8_t> outScratch;

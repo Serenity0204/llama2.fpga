@@ -25,6 +25,8 @@ public:
     void decode(Span<const int8_t> q, const KVCacheInterface& kvCache, int seqId, int layer, int pos,
                 const AttentionParams& params, Span<int8_t> out) override;
 
+    bool isNPUFlashCapable() const override;
+
 private:
     bool canAccelerate(const AttentionParams& params, int numPositions) const;
 

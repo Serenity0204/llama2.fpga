@@ -18,13 +18,14 @@ namespace
 
     constexpr uint32_t UNIT_SCALAR = 0u;
     constexpr uint32_t UNIT_LINEAR = 4u;
+    constexpr uint32_t UNIT_VEC = 5u;
     constexpr uint32_t UNIT_ATTN = 6u;
     constexpr uint32_t UNIT_SYS = 7u;
 
-    constexpr uint32_t NVEC = 4u;
-    constexpr uint32_t ACT_KB = 32u;
+    constexpr uint32_t NVEC = 8u;
+    constexpr uint32_t ACT_KB = 64u;
     constexpr uint32_t ACT_BYTES = ACT_KB * 1024u;
-    constexpr uint32_t INFO_WORD = (0x4E05u << 16u) | (NVEC << 8u) | ACT_KB;
+    constexpr uint32_t INFO_WORD = (0x4E06u << 16u) | (NVEC << 8u) | ACT_KB;
 
     // 64-entry rotating handle table mapping host pointers to 32-bit handles while
     // preserving the low 4 alignment bits so BadConfig alignment checks match RTL.
@@ -38,6 +39,23 @@ namespace
     uint8_t gActSram[ACT_BYTES] = {};
     uint64_t gArgs[16] = {};
     uint32_t gCounters[4] = {};
+    uint32_t gStickyErr = 0u;
+    uint32_t gLastAsyncVal = 0u;
+
+    // Persistent ATTN_FLASH state (matches RTL attn_flash_dp.v)
+    bool gFlashExpValid = false;
+    uint32_t gFlashExpAddr = 0u;
+    uint16_t gFlashExpLut[1024] = {};
+    bool gFlashMValid[16] = {};
+    int32_t gFlashM[16] = {};
+    uint32_t gFlashL[16] = {};
+    int64_t gFlashAcc[1024] = {};
+
+    int64_t signExtend40(int64_t v)
+    {
+        const uint64_t u = static_cast<uint64_t>(v) & 0xFFFFFFFFFFull;
+        return (u & (1ull << 39u)) != 0ull ? static_cast<int64_t>(u | 0xFFFFFF0000000000ull) : static_cast<int64_t>(u);
+    }
 
     int8_t readActI8(size_t offset)
     {
@@ -118,6 +136,12 @@ namespace
             gCounters[0] += beats;
             return STATUS_OK;
         }
+        case 5u: // WAIT
+        {
+            const uint32_t ret = (gStickyErr << 30u) | (gLastAsyncVal & 0x3FFFFFFFu);
+            gStickyErr = 0u;
+            return ret;
+        }
         default:
             return STATUS_BAD;
         }
@@ -189,7 +213,8 @@ namespace
         }
         else if (epi == 4u)
         {
-            if ((outAct & 0xFu) != 0u || (outAct + 16u > ACT_BYTES))
+            const uint32_t amBytes = (nvec > 4u) ? 32u : 16u;
+            if ((outAct & 0xFu) != 0u || (outAct + amBytes > ACT_BYTES))
             {
                 return STATUS_BAD;
             }
@@ -297,6 +322,261 @@ namespace
         return STATUS_OK;
     }
 
+    uint32_t handleVec(uint32_t op)
+    {
+        const uint32_t a0 = static_cast<uint32_t>(gArgs[0] & 0xFFFFu);
+        const uint32_t a1 = static_cast<uint32_t>((gArgs[0] >> 16u) & 0xFFFFu);
+        const uint32_t a2 = static_cast<uint32_t>((gArgs[0] >> 32u) & 0xFFFFu);
+        const uint32_t a3 = static_cast<uint32_t>((gArgs[0] >> 48u) & 0xFFFFu);
+        const bool flag = ((gArgs[0] >> 48u) & 0x1u) != 0u;
+        const uint32_t ddrHandle = static_cast<uint32_t>(gArgs[1] & 0xFFFFFFFFu);
+        const uint32_t tmpAct = static_cast<uint32_t>((gArgs[1] >> 32u) & 0xFFFFu);
+        const int32_t arg1Hi = static_cast<int32_t>(static_cast<uint32_t>(gArgs[1] >> 32u));
+        const Requant rq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] & 0xFFFFFFFFu)),
+                            static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] >> 32u))};
+
+        switch (op)
+        {
+        case 0u: // VEC_RMSNORM
+        {
+            const uint32_t size = a2;
+            const bool isInt32 = flag;
+            const uint32_t xBytes = isInt32 ? (size * 4u) : (size * 2u);
+            if (size < 1u || size > 4096u || (a0 & 0xFu) != 0u || (a1 & 0xFu) != 0u || (ddrHandle & 0xFu) != 0u ||
+                (a0 + xBytes > ACT_BYTES) || (a1 + size > ACT_BYTES))
+            {
+                return STATUS_BAD;
+            }
+            const Requant* normRq = static_cast<const Requant*>(NPUDriver::decodeHostPtr(ddrHandle));
+            if (normRq == nullptr)
+            {
+                return STATUS_BAD;
+            }
+            const int32_t eps = arg1Hi;
+            if (!isInt32)
+            {
+                int64_t ss = 0;
+                for (uint32_t i = 0u; i < size; ++i)
+                {
+                    const int32_t xi = static_cast<int32_t>(readActI16(a0 + i * 2u));
+                    ss += static_cast<int64_t>(xi) * static_cast<int64_t>(xi);
+                }
+                const uint64_t mean = (static_cast<uint64_t>(ss) << 16u) / size + static_cast<uint64_t>(static_cast<uint32_t>(eps));
+                uint32_t rms = isqrt64(mean);
+                if (rms == 0u) rms = 1u;
+                const int64_t inv = static_cast<int64_t>((uint64_t{1} << 46u) / rms);
+                for (uint32_t i = 0u; i < size; ++i)
+                {
+                    const int32_t xi = static_cast<int32_t>(readActI16(a0 + i * 2u));
+                    const int32_t t = static_cast<int32_t>((static_cast<int64_t>(xi) * inv + (1 << 21)) >> 22);
+                    writeActI8(a1 + i, sat8(requantize(t, normRq[i])));
+                }
+            }
+            else
+            {
+                uint32_t maxAbs = 0u;
+                for (uint32_t i = 0u; i < size; ++i)
+                {
+                    const int32_t x = readActI32(a0 + i * 4u);
+                    const uint32_t u = static_cast<uint32_t>(x);
+                    const uint32_t mask = static_cast<uint32_t>(x >> 31);
+                    const uint32_t mag = (u ^ mask) - mask;
+                    if (mag > maxAbs) maxAbs = mag;
+                }
+                const int shift = (maxAbs > 32767u) ? (17 - __builtin_clz(maxAbs)) : 0;
+                int64_t ss = 0;
+                for (uint32_t i = 0u; i < size; ++i)
+                {
+                    const int32_t x = readActI32(a0 + i * 4u);
+                    const int32_t xi = (shift > 0) ? (x >> shift) : x;
+                    ss += static_cast<int64_t>(xi) * static_cast<int64_t>(xi);
+                }
+                const uint64_t epsTerm = (shift * 2 < 32) ? (static_cast<uint64_t>(static_cast<uint32_t>(eps)) >> (shift * 2)) : 0ULL;
+                const uint64_t mean = (static_cast<uint64_t>(ss) << 16u) / size + epsTerm;
+                uint32_t rms = isqrt64(mean);
+                if (rms == 0u) rms = 1u;
+                const int64_t inv = static_cast<int64_t>((uint64_t{1} << 46u) / rms);
+                for (uint32_t i = 0u; i < size; ++i)
+                {
+                    const int32_t x = readActI32(a0 + i * 4u);
+                    const int32_t xi = (shift > 0) ? (x >> shift) : x;
+                    const int32_t t = static_cast<int32_t>((static_cast<int64_t>(xi) * inv + (1 << 21)) >> 22);
+                    writeActI8(a1 + i, sat8(requantize(t, normRq[i])));
+                }
+            }
+            gCounters[1] += (size + 1u) >> 1u;
+            return STATUS_OK;
+        }
+        case 1u: // VEC_ROPE
+        {
+            const uint32_t dim = a2;
+            const uint32_t headSize = a3;
+            if (dim < 2u || dim > 4096u || (dim & 1u) != 0u || headSize < 2u || headSize > 128u ||
+                (headSize & 1u) != 0u || dim < headSize || (dim % headSize) != 0u || (a0 & 0xFu) != 0u ||
+                (a1 & 0xFu) != 0u || (ddrHandle & 0xFu) != 0u || (a0 + dim * 2u > ACT_BYTES) || (a1 + dim > ACT_BYTES))
+            {
+                return STATUS_BAD;
+            }
+            const int16_t* cosSin = static_cast<const int16_t*>(NPUDriver::decodeHostPtr(ddrHandle));
+            if (cosSin == nullptr)
+            {
+                return STATUS_BAD;
+            }
+            const uint32_t halfHead = headSize >> 1u;
+            for (uint32_t base = 0u; base < dim; base += headSize)
+            {
+                for (uint32_t f = 0u; f < halfHead; ++f)
+                {
+                    const uint32_t i = base + 2u * f;
+                    const int32_t a = readActI16(a0 + i * 2u);
+                    const int32_t b = readActI16(a0 + (i + 1u) * 2u);
+                    const int32_t c = cosSin[f];
+                    const int32_t s = cosSin[halfHead + f];
+                    writeActI8(a1 + i, sat8(requantize(a * c - b * s, rq)));
+                    writeActI8(a1 + i + 1u, sat8(requantize(a * s + b * c, rq)));
+                }
+            }
+            gCounters[1] += (headSize + 7u) >> 3u;
+            return STATUS_OK;
+        }
+        case 2u: // VEC_SWIGLU8
+        {
+            const uint32_t size = a3;
+            if (size < 1u || size > 4096u || (a0 & 0xFu) != 0u || (a1 & 0xFu) != 0u || (a2 & 0xFu) != 0u ||
+                (ddrHandle & 0xFu) != 0u || (a0 + size > ACT_BYTES) || (a1 + size > ACT_BYTES) || (a2 + size > ACT_BYTES))
+            {
+                return STATUS_BAD;
+            }
+            const int16_t* lut = static_cast<const int16_t*>(NPUDriver::decodeHostPtr(ddrHandle));
+            if (lut == nullptr)
+            {
+                return STATUS_BAD;
+            }
+            uint8_t outTmp[4096];
+            for (uint32_t i = 0u; i < size; ++i)
+            {
+                const size_t lutIdx = static_cast<size_t>(static_cast<int32_t>(readActI8(a0 + i)) + 128);
+                const int32_t h3 = static_cast<int32_t>(readActI8(a1 + i));
+                outTmp[i] = static_cast<uint8_t>(sat8(requantize(static_cast<int32_t>(lut[lutIdx]) * h3, rq)));
+            }
+            memcpy(gActSram + a2, outTmp, size);
+            return STATUS_OK;
+        }
+        case 3u: // VEC_SWIGLU16_DYN
+        {
+            const uint32_t size = a3;
+            const uint32_t tmpAligned = (size * 4u + 15u) & ~15u;
+            if (size < 1u || size > 4096u || (a0 & 0xFu) != 0u || (a1 & 0xFu) != 0u || (a2 & 0xFu) != 0u ||
+                (tmpAct & 0xFu) != 0u || (ddrHandle & 0xFu) != 0u || (a0 + size * 2u > ACT_BYTES) ||
+                (a1 + size * 2u > ACT_BYTES) || (a2 + size > ACT_BYTES) || (tmpAct + tmpAligned > ACT_BYTES))
+            {
+                return STATUS_BAD;
+            }
+            const int16_t* lut = static_cast<const int16_t*>(NPUDriver::decodeHostPtr(ddrHandle));
+            if (lut == nullptr)
+            {
+                return STATUS_BAD;
+            }
+            uint32_t maxAbs = 0u;
+            for (uint32_t i = 0u; i < size; ++i)
+            {
+                const uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(readActI16(a0 + i * 2u)) + 32768);
+                const size_t idx = static_cast<size_t>(u >> 8u);
+                const int32_t frac = static_cast<int32_t>(u & 255u);
+                const int32_t y0 = static_cast<int32_t>(lut[idx]);
+                const int32_t y1 = static_cast<int32_t>(lut[idx + 1u]);
+                const int32_t siluVal = y0 + (((y1 - y0) * frac + 128) >> 8);
+                const int32_t prod = siluVal * static_cast<int32_t>(readActI16(a1 + i * 2u));
+                const int32_t v = requantize(prod, rq);
+                writeActI32(tmpAct + i * 4u, v);
+                const uint32_t uv = static_cast<uint32_t>(v);
+                const uint32_t mask = static_cast<uint32_t>(v >> 31);
+                const uint32_t mag = (uv ^ mask) - mask;
+                if (mag > maxAbs) maxAbs = mag;
+            }
+            int shiftOut = (maxAbs > 127u) ? (25 - __builtin_clz(maxAbs)) : 0;
+            if (shiftOut > 24) shiftOut = 24;
+            if (shiftOut == 0)
+            {
+                for (uint32_t i = 0u; i < size; ++i)
+                {
+                    writeActI8(a2 + i, sat8(readActI32(tmpAct + i * 4u)));
+                }
+            }
+            else
+            {
+                const int32_t half = int32_t{1} << (shiftOut - 1);
+                for (uint32_t i = 0u; i < size; ++i)
+                {
+                    const int32_t rounded = (readActI32(tmpAct + i * 4u) + half) >> shiftOut;
+                    writeActI8(a2 + i, sat8(rounded));
+                }
+            }
+            const int32_t hpShiftK = 12 - shiftOut;
+            return static_cast<uint32_t>(hpShiftK) & 0x3FFFFFFFu;
+        }
+        case 4u: // VEC_RES_ADD32
+        {
+            const uint32_t size = a2;
+            const bool fromDdr = flag;
+            const int32_t shiftK = arg1Hi;
+            if (size < 1u || size > 4096u || shiftK < -16 || shiftK > 24 || (a0 & 0xFu) != 0u ||
+                (a0 + size * 4u > ACT_BYTES))
+            {
+                return STATUS_BAD;
+            }
+            const int32_t* deltaDdr = nullptr;
+            if (fromDdr)
+            {
+                if ((ddrHandle & 0xFu) != 0u) return STATUS_BAD;
+                deltaDdr = static_cast<const int32_t*>(NPUDriver::decodeHostPtr(ddrHandle));
+                if (deltaDdr == nullptr) return STATUS_BAD;
+            }
+            else
+            {
+                if ((a1 & 0xFu) != 0u || (a1 + size * 4u > ACT_BYTES)) return STATUS_BAD;
+            }
+            for (uint32_t i = 0u; i < size; ++i)
+            {
+                const int64_t x = static_cast<int64_t>(readActI32(a0 + i * 4u));
+                const int64_t d = static_cast<int64_t>(fromDdr ? deltaDdr[i] : readActI32(a1 + i * 4u));
+                int64_t shifted = d;
+                if (shiftK > 0)
+                {
+                    const int64_t half = int64_t{1} << (shiftK - 1);
+                    shifted = (d + half) >> shiftK;
+                }
+                else if (shiftK < 0)
+                {
+                    shifted = d * (int64_t{1} << (-shiftK));
+                }
+                writeActI32(a0 + i * 4u, sat32(x + shifted));
+            }
+            if (fromDdr)
+            {
+                gCounters[1] += (size + 3u) >> 2u;
+            }
+            return STATUS_OK;
+        }
+        case 5u: // VEC_REQUANT
+        {
+            const uint32_t size = a2;
+            if (size < 1u || size > 4096u || (a0 & 0xFu) != 0u || (a1 & 0xFu) != 0u ||
+                (a0 + size * 4u > ACT_BYTES) || (a1 + size > ACT_BYTES))
+            {
+                return STATUS_BAD;
+            }
+            for (uint32_t i = 0u; i < size; ++i)
+            {
+                writeActI8(a1 + i, sat8(requantize(readActI32(a0 + i * 4u), rq)));
+            }
+            return STATUS_OK;
+        }
+        default:
+            return STATUS_BAD;
+        }
+    }
+
     uint32_t handleAttn(uint32_t op, uint32_t rs1, uint32_t rs2)
     {
         const uint32_t actBase = static_cast<uint32_t>(gArgs[0] & 0xFFFFu);
@@ -398,6 +678,176 @@ namespace
             gCounters[1] += (blockLen * kvDim) >> 4u;
             return STATUS_OK;
         }
+        else if (op == 2u) // ATTN_FLASH
+        {
+            const bool firstBlock = ((gArgs[1] >> 16u) & 0x1u) != 0u;
+            const bool lastBlock = ((gArgs[1] >> 17u) & 0x1u) != 0u;
+            const uint32_t scoreRqS = static_cast<uint32_t>((gArgs[1] >> 18u) & 0x3Fu);
+            const uint32_t attendRqS = static_cast<uint32_t>((gArgs[1] >> 24u) & 0x3Fu);
+            const uint32_t expDdrHandle = static_cast<uint32_t>((gArgs[1] >> 32u) & 0xFFFFFFFFu);
+            const Requant scoreRq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] & 0xFFFFFFFFu)),
+                                     static_cast<int32_t>(scoreRqS)};
+            const Requant attendRq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] >> 32u)),
+                                      static_cast<int32_t>(attendRqS)};
+
+            if ((rs1 & 0xFu) != 0u || (rs2 & 0xFu) != 0u || (expDdrHandle & 0xFu) != 0u || (actBase & 0xFu) != 0u ||
+                (actBase + dim > ACT_BYTES) || blockLen < 1u || blockLen > 4096u || scoreRqS < 1u || scoreRqS > 62u ||
+                attendRqS < 1u || attendRqS > 62u || (lastBlock && ((accAct & 0xFu) != 0u || (accAct + dim > ACT_BYTES))))
+            {
+                return STATUS_BAD;
+            }
+            const int8_t* keys = static_cast<const int8_t*>(NPUDriver::decodeHostPtr(rs1));
+            const int8_t* values = static_cast<const int8_t*>(NPUDriver::decodeHostPtr(rs2));
+            const int32_t* expSrc = static_cast<const int32_t*>(NPUDriver::decodeHostPtr(expDdrHandle));
+            if (keys == nullptr || values == nullptr || expSrc == nullptr)
+            {
+                return STATUS_BAD;
+            }
+
+            // Load Q
+            int8_t qLocal[1024] = {};
+            for (uint32_t i = 0u; i < dim; ++i)
+            {
+                qLocal[i] = readActI8(actBase + i);
+            }
+
+            // Cached exp_lut (1024 x int32 -> low 16 bits unsigned Q15)
+            if (!gFlashExpValid || gFlashExpAddr != expDdrHandle)
+            {
+                for (uint32_t i = 0u; i < 1024u; ++i)
+                {
+                    gFlashExpLut[i] = static_cast<uint16_t>(static_cast<uint32_t>(expSrc[i]) & 0xFFFFu);
+                }
+                gFlashExpValid = true;
+                gFlashExpAddr = expDdrHandle;
+                gCounters[1] += 256u;
+            }
+
+            if (firstBlock)
+            {
+                memset(gFlashAcc, 0, dim * sizeof(int64_t));
+                for (uint32_t h = 0u; h < 16u; ++h)
+                {
+                    gFlashMValid[h] = false;
+                    gFlashM[h] = 0;
+                    gFlashL[h] = 0u;
+                }
+            }
+
+            constexpr uint32_t TILE_LEN = 64u;
+            int32_t scoreTile[TILE_LEN * 16u];
+            uint16_t pTile[TILE_LEN * 16u];
+
+            for (uint32_t tileStart = 0u; tileStart < blockLen; tileStart += TILE_LEN)
+            {
+                const uint32_t tlen = (blockLen - tileStart > TILE_LEN) ? TILE_LEN : (blockLen - tileStart);
+                int32_t tileMax[16] = {};
+
+                // Step A: K-Pass
+                for (uint32_t t = 0u; t < tlen; ++t)
+                {
+                    const uint32_t pos = tileStart + t;
+                    for (uint32_t h = 0u; h < numHeads; ++h)
+                    {
+                        const uint32_t kh = h / kvMul;
+                        int32_t sum = 0;
+                        for (uint32_t d = 0u; d < headSize; ++d)
+                        {
+                            sum += static_cast<int32_t>(qLocal[h * headSize + d]) *
+                                   static_cast<int32_t>(keys[pos * kvDim + kh * headSize + d]);
+                        }
+                        scoreTile[t * 16u + h] = sum;
+                        if (t == 0u || sum > tileMax[h])
+                        {
+                            tileMax[h] = sum;
+                        }
+                    }
+                }
+                gCounters[1] += (tlen * kvDim) >> 4u;
+
+                // Step B1: Online max & rescale
+                for (uint32_t h = 0u; h < numHeads; ++h)
+                {
+                    if (!gFlashMValid[h])
+                    {
+                        gFlashM[h] = tileMax[h];
+                        gFlashMValid[h] = true;
+                    }
+                    else if (tileMax[h] > gFlashM[h])
+                    {
+                        const int32_t diff = tileMax[h] - gFlashM[h];
+                        int32_t idx = requantize(diff, scoreRq);
+                        if (idx < 0)
+                        {
+                            idx = 0;
+                        }
+                        const uint16_t alpha = (idx < 1024) ? gFlashExpLut[idx] : 0u;
+                        gFlashL[h] = static_cast<uint32_t>(
+                            (static_cast<uint64_t>(gFlashL[h]) * static_cast<uint64_t>(alpha) + 16384ull) >> 15u);
+                        for (uint32_t d = 0u; d < headSize; ++d)
+                        {
+                            const size_t ai = h * headSize + d;
+                            const int64_t prod = gFlashAcc[ai] * static_cast<int64_t>(alpha) + 16384ll;
+                            gFlashAcc[ai] = signExtend40(prod >> 15);
+                        }
+                        gFlashM[h] = tileMax[h];
+                    }
+                }
+
+                // Step B2: P-Compute
+                for (uint32_t t = 0u; t < tlen; ++t)
+                {
+                    for (uint32_t h = 0u; h < numHeads; ++h)
+                    {
+                        const int32_t diff = gFlashM[h] - scoreTile[t * 16u + h];
+                        int32_t idx = requantize(diff, scoreRq);
+                        if (idx < 0)
+                        {
+                            idx = 0;
+                        }
+                        const uint16_t p = (idx < 1024) ? gFlashExpLut[idx] : 0u;
+                        pTile[t * 16u + h] = p;
+                        gFlashL[h] += static_cast<uint32_t>(p);
+                    }
+                }
+
+                // Step C: V-Pass
+                for (uint32_t t = 0u; t < tlen; ++t)
+                {
+                    const uint32_t pos = tileStart + t;
+                    for (uint32_t h = 0u; h < numHeads; ++h)
+                    {
+                        const int64_t p = static_cast<int64_t>(pTile[t * 16u + h]);
+                        const uint32_t kh = h / kvMul;
+                        for (uint32_t d = 0u; d < headSize; ++d)
+                        {
+                            const size_t ai = h * headSize + d;
+                            const int64_t vb = static_cast<int64_t>(values[pos * kvDim + kh * headSize + d]);
+                            gFlashAcc[ai] = signExtend40(gFlashAcc[ai] + p * vb);
+                        }
+                    }
+                }
+                gCounters[1] += (tlen * kvDim) >> 4u;
+            }
+
+            // Step D: Finalize
+            if (lastBlock)
+            {
+                for (uint32_t h = 0u; h < numHeads; ++h)
+                {
+                    const uint64_t invL =
+                        (gFlashL[h] > 0u) ? ((uint64_t{1} << 47u) / static_cast<uint64_t>(gFlashL[h])) : 0ull;
+                    for (uint32_t d = 0u; d < headSize; ++d)
+                    {
+                        const uint64_t prodU = static_cast<uint64_t>(gFlashAcc[h * headSize + d]) * invL;
+                        const int64_t prodS = static_cast<int64_t>(prodU);
+                        const int32_t norm32 = static_cast<int32_t>((prodS + (int64_t{1} << 31)) >> 32);
+                        writeActI8(accAct + h * headSize + d, sat8(requantize(norm32, attendRq)));
+                    }
+                }
+            }
+            return STATUS_OK;
+        }
 
         return STATUS_BAD;
     }
@@ -449,16 +899,44 @@ uint32_t softwareCustomInsn(uint32_t funct3, uint32_t funct7, uint32_t rs1, uint
         return STATUS_BAD;
     }
 
-    const uint32_t op = funct7 & 0x3Fu;
+    const bool isAsync = (funct7 & 0x20u) != 0u;
+    const uint32_t op = funct7 & 0x1Fu;
+    uint32_t res = STATUS_BAD;
     switch (f3)
     {
     case UNIT_SYS:
-        return handleSys(op, rs1, rs2);
+        if (isAsync && op == 5u)
+        {
+            res = STATUS_OK;
+        }
+        else
+        {
+            res = handleSys(op, rs1, rs2);
+        }
+        break;
     case UNIT_LINEAR:
-        return handleLinear(op, rs1);
+        res = handleLinear(op, rs1);
+        break;
+    case UNIT_VEC:
+        res = handleVec(op);
+        break;
     case UNIT_ATTN:
-        return handleAttn(op, rs1, rs2);
+        res = handleAttn(op, rs1, rs2);
+        break;
     default:
-        return STATUS_BAD;
+        res = STATUS_BAD;
+        break;
     }
+
+    if (isAsync)
+    {
+        const uint32_t err = (res >> 30u) & 0x3u;
+        if (gStickyErr == 0u && err != 0u)
+        {
+            gStickyErr = err;
+        }
+        gLastAsyncVal = res & 0x3FFFFFFFu;
+        return STATUS_OK;
+    }
+    return res;
 }

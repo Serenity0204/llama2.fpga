@@ -48,6 +48,8 @@ public:
 
     void reset();
 
+    bool isEnabled() const;
+
     void setPhase(ProfilePhase phase);
     ProfilePhase getPhase() const;
 

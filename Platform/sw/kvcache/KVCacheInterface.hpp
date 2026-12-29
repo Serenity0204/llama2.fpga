@@ -36,6 +36,16 @@ public:
     virtual void appendBatch(int seqId, int layer, int startPos, MatrixView<const int8_t> kBatch,
                              MatrixView<const int8_t> vBatch) = 0;
 
+    virtual bool directAppendPtrs(int seqId, int layer, int pos, int8_t** kOut, int8_t** vOut)
+    {
+        (void)seqId;
+        (void)layer;
+        (void)pos;
+        (void)kOut;
+        (void)vOut;
+        return false;
+    }
+
     virtual void visitBlocks(int seqId, int layer, int posCount, KVBlockVisitor visitor, void* userData) const = 0;
     virtual void rollback(int seqId, int newLen) = 0;
 

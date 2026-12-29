@@ -2,7 +2,10 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "hal/CacheOps.hpp"
+#include "hal/NPUDriver.hpp"
 #include "model/ModelLoader.hpp"
 #include "profiling/Profiler.hpp"
 #include "profiling/ScopedProfile.hpp"
@@ -10,39 +13,185 @@
 namespace
 {
 
-void failAlloc(const char* name)
-{
-    printf("Llama2: failed to allocate %s\n", name);
-    exit(1);
-}
+    void failAlloc(const char* name)
+    {
+        printf("Llama2: failed to allocate %s\n", name);
+        exit(1);
+    }
 
-void addShiftedResidual(Span<int32_t> x, Span<const int32_t> delta, int shiftK)
-{
-    const size_t size = x.size();
-    if (shiftK > 0)
+    constexpr int RES_MAX_ROWS = 65535;
+    constexpr int RES_MAX_SCORE_BLOCK_LEN = 4096;
+
+    bool isAligned16(const void* ptr)
     {
-        const int64_t half = int64_t{1} << (shiftK - 1);
-        for (size_t i = 0; i < size; ++i)
+        return (reinterpret_cast<uintptr_t>(ptr) & (DMA_ALIGNMENT - 1u)) == 0u;
+    }
+
+    bool canNpuLinear(const QuantMatrix& w, bool requireSingleTile)
+    {
+        if (w.cols < 32 || w.cols > 2048 || (w.cols % 32) != 0)
         {
-            x[i] = sat32(static_cast<int64_t>(x[i]) + ((static_cast<int64_t>(delta[i]) + half) >> shiftK));
+            return false;
+        }
+        if (w.rows < 1 || (requireSingleTile && w.rows > RES_MAX_ROWS))
+        {
+            return false;
+        }
+        if (w.wbits != 8 && !(w.wbits == 4 && w.gshift >= 5 && w.gshift <= 7))
+        {
+            return false;
+        }
+        if (w.data.empty() || !isAligned16(w.data.data()))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    struct ResidentActLayout
+    {
+        uint16_t x;
+        uint16_t xb;
+        uint16_t q16;
+        uint16_t q;
+        uint16_t k16;
+        uint16_t k;
+        uint16_t v;
+        uint16_t attn;
+        uint16_t h1;
+        uint16_t h3;
+        uint16_t hp;
+        uint16_t tmp32;
+        size_t totalBytes;
+    };
+
+    ResidentActLayout computeResidentLayout(const ModelConfig& cfg)
+    {
+        const size_t dim = static_cast<size_t>(cfg.dim);
+        const size_t kvDim = static_cast<size_t>(cfg.kvDim());
+        const size_t paddedHidden = static_cast<size_t>(cfg.paddedHiddenDim());
+        const bool hdr = cfg.highDynamicRange;
+
+        size_t cur = 0u;
+        auto alloc = [&](size_t bytes) -> uint16_t
+        {
+            const uint16_t off = static_cast<uint16_t>(cur);
+            cur += alignUp(bytes, DMA_ALIGNMENT);
+            return off;
+        };
+
+        ResidentActLayout lay = {};
+        lay.x = alloc(dim * (hdr ? sizeof(int32_t) : sizeof(int16_t)));
+        lay.xb = alloc(dim);
+        lay.q16 = alloc(dim * sizeof(int16_t));
+        lay.q = alloc(dim);
+        lay.k16 = alloc(kvDim * sizeof(int16_t));
+        lay.k = alloc(kvDim);
+        lay.v = alloc(kvDim);
+        lay.attn = alloc(dim);
+        lay.h1 = alloc(paddedHidden * (hdr ? sizeof(int16_t) : sizeof(int8_t)));
+        lay.h3 = alloc(paddedHidden * (hdr ? sizeof(int16_t) : sizeof(int8_t)));
+        lay.hp = alloc(paddedHidden);
+        lay.tmp32 = hdr ? alloc(paddedHidden * sizeof(int32_t)) : 0u;
+        lay.totalBytes = cur;
+        return lay;
+    }
+
+    struct ResidentFlashCtx
+    {
+        uint16_t qAct;
+        uint16_t outAct;
+        int numPositions;
+        int numHeads;
+        int kvMul;
+        int headSize;
+        int kvDim;
+        const int32_t* expLutDdr;
+        Requant scoreRq;
+        Requant attendRq;
+        int blockIdx;
+        bool ok;
+    };
+
+    void residentFlashVisitor(const KVBlock& block, void* userData)
+    {
+        ResidentFlashCtx* ctx = static_cast<ResidentFlashCtx*>(userData);
+        if (!ctx->ok)
+        {
+            return;
+        }
+
+        const int blockLen = static_cast<int>(block.keys.rows());
+        const size_t kvStrideBytes = static_cast<size_t>(ctx->kvDim);
+
+        int offset = 0;
+        while (offset < blockLen)
+        {
+            const int remaining = blockLen - offset;
+            const int len = remaining < RES_MAX_SCORE_BLOCK_LEN ? remaining : RES_MAX_SCORE_BLOCK_LEN;
+            const int8_t* keysPtr = block.keys[static_cast<size_t>(offset)].data();
+            const int8_t* valuesPtr = block.values[static_cast<size_t>(offset)].data();
+
+            if (!isAligned16(keysPtr) || !isAligned16(valuesPtr) || (block.keys.stride() != kvStrideBytes) ||
+                (block.values.stride() != kvStrideBytes))
+            {
+                ctx->ok = false;
+                return;
+            }
+
+            NPUDriver::AttnFlashCmd cmd = {};
+            cmd.qAct = ctx->qAct;
+            cmd.outAct = ctx->outAct;
+            cmd.keysDdr = keysPtr;
+            cmd.valuesDdr = valuesPtr;
+            cmd.expLutDdr = ctx->expLutDdr;
+            cmd.blockLen = len;
+            cmd.numHeads = ctx->numHeads;
+            cmd.kvMul = ctx->kvMul;
+            cmd.headSize = ctx->headSize;
+            cmd.firstBlock = (ctx->blockIdx == 0);
+            cmd.lastBlock = (block.startPos + offset + len == ctx->numPositions);
+            cmd.scoreRq = ctx->scoreRq;
+            cmd.attendRq = ctx->attendRq;
+
+            if (!NPUDriver::attnFlashAsync(cmd).ok())
+            {
+                ctx->ok = false;
+                return;
+            }
+
+            ++ctx->blockIdx;
+            offset += len;
         }
     }
-    else if (shiftK == 0)
+
+    void addShiftedResidual(Span<int32_t> x, Span<const int32_t> delta, int shiftK)
     {
-        for (size_t i = 0; i < size; ++i)
+        const size_t size = x.size();
+        if (shiftK > 0)
         {
-            x[i] = sat32(static_cast<int64_t>(x[i]) + static_cast<int64_t>(delta[i]));
+            const int64_t half = int64_t{1} << (shiftK - 1);
+            for (size_t i = 0; i < size; ++i)
+            {
+                x[i] = sat32(static_cast<int64_t>(x[i]) + ((static_cast<int64_t>(delta[i]) + half) >> shiftK));
+            }
+        }
+        else if (shiftK == 0)
+        {
+            for (size_t i = 0; i < size; ++i)
+            {
+                x[i] = sat32(static_cast<int64_t>(x[i]) + static_cast<int64_t>(delta[i]));
+            }
+        }
+        else
+        {
+            const int64_t scale = int64_t{1} << (-shiftK);
+            for (size_t i = 0; i < size; ++i)
+            {
+                x[i] = sat32(static_cast<int64_t>(x[i]) + static_cast<int64_t>(delta[i]) * scale);
+            }
         }
     }
-    else
-    {
-        const int64_t scale = int64_t{1} << (-shiftK);
-        for (size_t i = 0; i < size; ++i)
-        {
-            x[i] = sat32(static_cast<int64_t>(x[i]) + static_cast<int64_t>(delta[i]) * scale);
-        }
-    }
-}
 
 } // namespace
 
@@ -596,12 +745,453 @@ void Transformer::runSingleTokenLayers(int token, int pos, int seqId)
     }
 }
 
+bool Transformer::canUseResidentDecode() const
+{
+    if (!this->loaded || this->backend == nullptr || this->attention == nullptr || this->kvCache == nullptr)
+    {
+        return false;
+    }
+    if (!NPUDriver::isV6() || strcmp(this->backend->name(), "npu") != 0 || !this->attention->isNPUFlashCapable())
+    {
+        return false;
+    }
+
+    const int dim = this->config.dim;
+    const int kvDim = this->config.kvDim();
+    const int hidden = this->config.hiddenDim;
+    const int paddedHidden = this->config.paddedHiddenDim();
+    const int numHeads = this->config.numHeads;
+    const int numKvHeads = this->config.numKvHeads;
+    const int headSize = this->config.headSize();
+    const bool hdr = this->config.highDynamicRange;
+
+    if (dim < 32 || dim > 1024 || (dim % 32) != 0 || kvDim < 16 || kvDim > 1024 || (kvDim % 16) != 0)
+    {
+        return false;
+    }
+    if (numHeads < 1 || numHeads > 16 || numKvHeads < 1 || (numHeads % numKvHeads) != 0)
+    {
+        return false;
+    }
+    if (headSize < 8 || headSize > 128 || (headSize % 8) != 0)
+    {
+        return false;
+    }
+    if (hidden < 1 || hidden > 4096 || paddedHidden < 32 || paddedHidden > 2048 || (paddedHidden % 32) != 0)
+    {
+        return false;
+    }
+    if (this->weights.softmax.exp.size() != 1024u || !isAligned16(this->weights.softmax.exp.data()))
+    {
+        return false;
+    }
+    if (this->weights.rmsFinal.rq.size() < static_cast<size_t>(dim) || !isAligned16(this->weights.rmsFinal.rq.data()))
+    {
+        return false;
+    }
+    if (this->weights.rope.rows() < static_cast<size_t>(this->config.seqLen) ||
+        !isAligned16(this->weights.rope[0].data()) ||
+        ((this->weights.rope.stride() * sizeof(int16_t)) % DMA_ALIGNMENT) != 0u)
+    {
+        return false;
+    }
+    if (!canNpuLinear(this->weights.wcls, false))
+    {
+        return false;
+    }
+
+    const size_t minSilu = hdr ? 257u : 256u;
+    for (int l = 0; l < this->config.numLayers; ++l)
+    {
+        const LayerWeights& layer = this->weights.layers[static_cast<size_t>(l)];
+        if (layer.rmsAtt.rq.size() < static_cast<size_t>(dim) || !isAligned16(layer.rmsAtt.rq.data()) ||
+            layer.rmsFfn.rq.size() < static_cast<size_t>(dim) || !isAligned16(layer.rmsFfn.rq.data()))
+        {
+            return false;
+        }
+        if (layer.silu.size() < minSilu || !isAligned16(layer.silu.data()))
+        {
+            return false;
+        }
+        if (layer.scoreRq.s < 1 || layer.scoreRq.s > 62 || layer.attendRq.s < 1 || layer.attendRq.s > 62)
+        {
+            return false;
+        }
+        if (!canNpuLinear(layer.wq, true) || !canNpuLinear(layer.wk, true) || !canNpuLinear(layer.wv, true) ||
+            !canNpuLinear(layer.wo, true) || !canNpuLinear(layer.w1, true) || !canNpuLinear(layer.w3, true) ||
+            !canNpuLinear(layer.w2, true))
+        {
+            return false;
+        }
+        if (layer.wq.rows != dim || layer.wk.rows != kvDim || layer.wv.rows != kvDim || layer.wo.rows != dim ||
+            layer.w1.rows != hidden || layer.w3.rows != hidden || layer.w2.rows != dim ||
+            layer.w2.cols != paddedHidden)
+        {
+            return false;
+        }
+    }
+
+    const ResidentActLayout lay = computeResidentLayout(this->config);
+    return lay.totalBytes <= static_cast<size_t>(NPUDriver::actBytes());
+}
+
+bool Transformer::runResidentDecodeLayers(int token, int pos, int seqId, uint16_t& xbActOut, uint16_t& argmaxScratchOut)
+{
+    if (pos < 0 || pos >= this->config.seqLen)
+    {
+        return false;
+    }
+
+    const int dim = this->config.dim;
+    const int kvDim = this->config.kvDim();
+    const int hidden = this->config.hiddenDim;
+    const int paddedHidden = this->config.paddedHiddenDim();
+    const int headSize = this->config.headSize();
+    const int numHeads = this->config.numHeads;
+    const int kvMul = this->config.kvGroupSize();
+    const bool hdr = this->config.highDynamicRange;
+    const bool prof = Profiler::instance().isEnabled();
+    const uint16_t dimU16 = static_cast<uint16_t>(dim);
+    const uint16_t kvDimU16 = static_cast<uint16_t>(kvDim);
+    const uint16_t padHiddenU16 = static_cast<uint16_t>(paddedHidden);
+    const uint16_t hiddenU16 = static_cast<uint16_t>(hidden);
+    const uint16_t hidden16Stride = static_cast<uint16_t>(hidden * sizeof(int16_t));
+    const Span<const int16_t> cosSin = this->weights.rope[static_cast<size_t>(pos)];
+    const size_t cosSinBytes = alignUp(static_cast<size_t>(headSize) * sizeof(int16_t), DMA_ALIGNMENT);
+    const size_t rqBytes = alignUp(static_cast<size_t>(dim) * sizeof(Requant), DMA_ALIGNMENT);
+    const size_t siluBytes = hdr ? 528u : 512u;
+    const ResidentActLayout lay = computeResidentLayout(this->config);
+
+    auto syncIfProf = [prof]()
+    {
+        if (prof)
+        {
+            (void)NPUDriver::wait();
+        }
+    };
+
+    bool ok = true;
+
+    // 1. Embedding -> ACT_X
+    {
+        ScopedProfile profile(ProfileOp::Embedding);
+        const size_t tok = static_cast<size_t>(token);
+        if (hdr)
+        {
+            this->backend->embed32(this->weights.tokenTable[tok], this->weights.tokenRq[tok], this->x32.asSpan());
+            const size_t xBytes = static_cast<size_t>(dim) * sizeof(int32_t);
+            CacheOps::cleanRange(this->x32.data(), xBytes);
+            ok = ok && NPUDriver::dmaLoadAsync(lay.x, this->x32.data(), static_cast<uint16_t>(xBytes)).ok();
+        }
+        else
+        {
+            this->backend->embed(this->weights.tokenTable[tok], this->weights.tokenRq[tok], this->x.asSpan());
+            const size_t xBytes = static_cast<size_t>(dim) * sizeof(int16_t);
+            CacheOps::cleanRange(this->x.data(), xBytes);
+            ok = ok && NPUDriver::dmaLoadAsync(lay.x, this->x.data(), static_cast<uint16_t>(xBytes)).ok();
+        }
+        syncIfProf();
+    }
+
+    // Zero tail of ACT_HP once when hidden < paddedHidden so w2 sees exact zeros.
+    if (ok && hidden < paddedHidden)
+    {
+        memset(this->hp.data() + hidden, 0, static_cast<size_t>(paddedHidden - hidden));
+        CacheOps::cleanRange(this->hp.data(), static_cast<size_t>(paddedHidden));
+        ok = NPUDriver::dmaLoadAsync(lay.hp, this->hp.data(), padHiddenU16).ok();
+    }
+
+    // Ensure no stale dirty CPU cache line can ever evict over NPU Out32 residual deltas.
+    if (hdr)
+    {
+        CacheOps::invalidateRange(this->resDelta32.data(), static_cast<size_t>(dim) * sizeof(int32_t));
+    }
+    CacheOps::cleanRange(this->weights.softmax.exp.data(), 1024u * sizeof(int32_t));
+    CacheOps::cleanRange(cosSin.data(), cosSinBytes);
+
+    // 2. Transformer layers resident inside act_sram.
+    for (int l = 0; ok && l < this->config.numLayers; ++l)
+    {
+        const LayerWeights& layer = this->weights.layers[static_cast<size_t>(l)];
+
+        {
+            ScopedProfile profile(ProfileOp::RmsNorm);
+            CacheOps::cleanRange(layer.rmsAtt.rq.data(), rqBytes);
+            const NPUDriver::VecRmsNormCmd normCmd = {lay.x, lay.xb, dim, hdr, layer.rmsAtt.rq.data(),
+                                                      this->config.normEps};
+            ok = ok && NPUDriver::vecRmsNormAsync(normCmd).ok();
+            syncIfProf();
+        }
+
+        // Queue Q/K/V projections + RoPE with zero CPU stalls.
+        {
+            ScopedProfile profile(ProfileOp::QkvProj);
+            NPUDriver::LinearCmd wqCmd = {&layer.wq, lay.xb, dimU16, 1, Epilogue::Out16, lay.q16,
+                                          static_cast<uint16_t>(dim * sizeof(int16_t)), nullptr};
+            NPUDriver::LinearCmd wkCmd = {&layer.wk, lay.xb, dimU16, 1, Epilogue::Out16, lay.k16,
+                                          static_cast<uint16_t>(kvDim * sizeof(int16_t)), nullptr};
+            NPUDriver::LinearCmd wvCmd = {&layer.wv, lay.xb, dimU16, 1, Epilogue::Out8, lay.v, kvDimU16, nullptr};
+            ok = ok && NPUDriver::linearAsync(wqCmd).ok();
+            if (prof)
+            {
+                syncIfProf();
+            }
+            else
+            {
+                const NPUDriver::VecRopeCmd ropeQCmd = {lay.q16, lay.q, dim, headSize, cosSin.data(), layer.ropeQ};
+                ok = ok && NPUDriver::vecRopeAsync(ropeQCmd).ok();
+                ok = ok && NPUDriver::linearAsync(wkCmd).ok();
+                const NPUDriver::VecRopeCmd ropeKCmd = {lay.k16, lay.k, kvDim, headSize, cosSin.data(), layer.ropeK};
+                ok = ok && NPUDriver::vecRopeAsync(ropeKCmd).ok();
+                ok = ok && NPUDriver::linearAsync(wvCmd).ok();
+            }
+        }
+
+        if (prof)
+        {
+            {
+                ScopedProfile profile(ProfileOp::Rope);
+                const NPUDriver::VecRopeCmd ropeQCmd = {lay.q16, lay.q, dim, headSize, cosSin.data(), layer.ropeQ};
+                ok = ok && NPUDriver::vecRopeAsync(ropeQCmd).ok();
+                syncIfProf();
+            }
+            {
+                ScopedProfile profile(ProfileOp::QkvProj);
+                NPUDriver::LinearCmd wkCmd = {&layer.wk, lay.xb, dimU16, 1, Epilogue::Out16, lay.k16,
+                                              static_cast<uint16_t>(kvDim * sizeof(int16_t)), nullptr};
+                ok = ok && NPUDriver::linearAsync(wkCmd).ok();
+                syncIfProf();
+            }
+            {
+                ScopedProfile profile(ProfileOp::Rope);
+                const NPUDriver::VecRopeCmd ropeKCmd = {lay.k16, lay.k, kvDim, headSize, cosSin.data(), layer.ropeK};
+                ok = ok && NPUDriver::vecRopeAsync(ropeKCmd).ok();
+                syncIfProf();
+            }
+            {
+                ScopedProfile profile(ProfileOp::QkvProj);
+                NPUDriver::LinearCmd wvCmd = {&layer.wv, lay.xb, dimU16, 1, Epilogue::Out8, lay.v, kvDimU16, nullptr};
+                ok = ok && NPUDriver::linearAsync(wvCmd).ok();
+                syncIfProf();
+            }
+        }
+
+        // Direct-DMA KV store into 32B-aligned KV cache slots when available.
+        {
+            ScopedProfile profile(ProfileOp::KvStore);
+            int8_t* kPtr = nullptr;
+            int8_t* vPtr = nullptr;
+            const bool canDirect =
+                this->kvCache->directAppendPtrs(seqId, l, pos, &kPtr, &vPtr) &&
+                ((reinterpret_cast<uintptr_t>(kPtr) % CACHE_LINE_BYTES) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(vPtr) % CACHE_LINE_BYTES) == 0u) &&
+                ((static_cast<size_t>(kvDim) % CACHE_LINE_BYTES) == 0u);
+            if (canDirect)
+            {
+                CacheOps::invalidateRange(kPtr, static_cast<size_t>(kvDim));
+                CacheOps::invalidateRange(vPtr, static_cast<size_t>(kvDim));
+                ok = ok && NPUDriver::dmaStoreAsync(kPtr, lay.k, kvDimU16).ok();
+                ok = ok && NPUDriver::dmaStoreAsync(vPtr, lay.v, kvDimU16).ok();
+            }
+            else
+            {
+                CacheOps::cleanRange(this->k.data(), static_cast<size_t>(kvDim));
+                CacheOps::cleanRange(this->v.data(), static_cast<size_t>(kvDim));
+                ok = ok && NPUDriver::dmaStore(this->k.data(), lay.k, kvDimU16).ok();
+                ok = ok && NPUDriver::dmaStore(this->v.data(), lay.v, kvDimU16).ok();
+                if (ok)
+                {
+                    CacheOps::invalidateRange(this->k.data(), static_cast<size_t>(kvDim));
+                    CacheOps::invalidateRange(this->v.data(), static_cast<size_t>(kvDim));
+                    this->kvCache->append(seqId, l, pos, this->k.asSpan(), this->v.asSpan());
+                }
+            }
+            syncIfProf();
+        }
+
+        // Fused FlashAttention directly from ACT_Q -> ACT_ATTN.
+        {
+            ScopedProfile profile(ProfileOp::AttnScores);
+            ResidentFlashCtx fCtx = {
+                lay.q,
+                lay.attn,
+                pos + 1,
+                numHeads,
+                kvMul,
+                headSize,
+                kvDim,
+                this->weights.softmax.exp.data(),
+                layer.scoreRq,
+                layer.attendRq,
+                0,
+                ok,
+            };
+            this->kvCache->visitBlocks(seqId, l, pos + 1, &residentFlashVisitor, &fCtx);
+            ok = fCtx.ok;
+            syncIfProf();
+        }
+
+        // Attention output projection + residual add.
+        {
+            ScopedProfile profile(ProfileOp::OutProj);
+            if (hdr)
+            {
+                NPUDriver::LinearCmd woCmd = {&layer.wo, lay.attn, dimU16, 1, Epilogue::Out32, 0u, 0u,
+                                              this->resDelta32.data()};
+                const NPUDriver::VecResAdd32Cmd addCmd = {lay.x, 0u, dim, true, this->resDelta32.data(), 0};
+                ok = ok && NPUDriver::linearAsync(woCmd).ok();
+                ok = ok && NPUDriver::vecResAdd32Async(addCmd).ok();
+            }
+            else
+            {
+                NPUDriver::LinearCmd woCmd = {&layer.wo, lay.attn, dimU16, 1, Epilogue::Residual, lay.x,
+                                              static_cast<uint16_t>(dim * sizeof(int16_t)), nullptr};
+                ok = ok && NPUDriver::linearAsync(woCmd).ok();
+            }
+            syncIfProf();
+        }
+
+        // FFN RMSNorm.
+        {
+            ScopedProfile profile(ProfileOp::RmsNorm);
+            CacheOps::cleanRange(layer.rmsFfn.rq.data(), rqBytes);
+            const NPUDriver::VecRmsNormCmd normCmd = {lay.x, lay.xb, dim, hdr, layer.rmsFfn.rq.data(),
+                                                      this->config.normEps};
+            ok = ok && NPUDriver::vecRmsNormAsync(normCmd).ok();
+            syncIfProf();
+        }
+
+        // FFN gate & up projections.
+        {
+            ScopedProfile profile(ProfileOp::FfnGateUp);
+            if (hdr)
+            {
+                NPUDriver::LinearCmd w1Cmd = {&layer.w1, lay.xb, dimU16, 1, Epilogue::Out16, lay.h1, hidden16Stride,
+                                              nullptr};
+                NPUDriver::LinearCmd w3Cmd = {&layer.w3, lay.xb, dimU16, 1, Epilogue::Out16, lay.h3, hidden16Stride,
+                                              nullptr};
+                ok = ok && NPUDriver::linearAsync(w1Cmd).ok();
+                ok = ok && NPUDriver::linearAsync(w3Cmd).ok();
+            }
+            else
+            {
+                NPUDriver::LinearCmd w1Cmd = {&layer.w1, lay.xb, dimU16, 1, Epilogue::Out8, lay.h1, hiddenU16, nullptr};
+                NPUDriver::LinearCmd w3Cmd = {&layer.w3, lay.xb, dimU16, 1, Epilogue::Out8, lay.h3, hiddenU16, nullptr};
+                ok = ok && NPUDriver::linearAsync(w1Cmd).ok();
+                ok = ok && NPUDriver::linearAsync(w3Cmd).ok();
+            }
+            syncIfProf();
+        }
+
+        // SwiGLU (sync in HDR mode to retrieve hpShiftK).
+        int hpShiftK = 0;
+        {
+            ScopedProfile profile(ProfileOp::FfnSwiGlu);
+            CacheOps::cleanRange(layer.silu.data(), siluBytes);
+            if (hdr)
+            {
+                const NPUDriver::VecSwiglu16DynCmd swCmd = {lay.h1, lay.h3, lay.hp, lay.tmp32, hidden,
+                                                            layer.silu.data(), layer.swigluRq};
+                const NPUResult res = NPUDriver::vecSwiglu16Dyn(swCmd);
+                ok = ok && res.ok();
+                hpShiftK = static_cast<int>(NPUDriver::decodeSigned30(res.value));
+            }
+            else
+            {
+                const NPUDriver::VecSwiglu8Cmd swCmd = {lay.h1, lay.h3, lay.hp, hidden, layer.silu.data(),
+                                                        layer.swigluRq};
+                ok = ok && NPUDriver::vecSwiglu8Async(swCmd).ok();
+                syncIfProf();
+            }
+        }
+
+        // FFN down projection + residual add.
+        {
+            ScopedProfile profile(ProfileOp::FfnDown);
+            if (hdr)
+            {
+                NPUDriver::LinearCmd w2Cmd = {&layer.w2, lay.hp, padHiddenU16, 1, Epilogue::Out32, 0u, 0u,
+                                              this->resDelta32.data()};
+                const NPUDriver::VecResAdd32Cmd addCmd = {lay.x, 0u, dim, true, this->resDelta32.data(), hpShiftK};
+                ok = ok && NPUDriver::linearAsync(w2Cmd).ok();
+                ok = ok && NPUDriver::vecResAdd32Async(addCmd).ok();
+            }
+            else
+            {
+                NPUDriver::LinearCmd w2Cmd = {&layer.w2, lay.hp, padHiddenU16, 1, Epilogue::Residual, lay.x,
+                                              static_cast<uint16_t>(dim * sizeof(int16_t)), nullptr};
+                ok = ok && NPUDriver::linearAsync(w2Cmd).ok();
+            }
+            syncIfProf();
+        }
+    }
+
+    // 3. Final RMSNorm -> ACT_XB.
+    {
+        ScopedProfile profile(ProfileOp::RmsNorm);
+        CacheOps::cleanRange(this->weights.rmsFinal.rq.data(), rqBytes);
+        const NPUDriver::VecRmsNormCmd normCmd = {lay.x, lay.xb, dim, hdr, this->weights.rmsFinal.rq.data(),
+                                                  this->config.normEps};
+        ok = ok && NPUDriver::vecRmsNormAsync(normCmd).ok();
+        syncIfProf();
+    }
+
+    // Check sticky error status from all queued async ops before classifier.
+    const NPUResult waitRes = NPUDriver::wait();
+    xbActOut = lay.xb;
+    argmaxScratchOut = lay.q16;
+    return ok && waitRes.ok();
+}
+
 void Transformer::decode(int token, SequenceState& seq, Span<int32_t> logitsOut)
 {
     if (!this->loaded) return;
 
     Profiler::instance().setPhase(ProfilePhase::Decode);
     Profiler::instance().recordTokens(ProfilePhase::Decode, 1u);
+
+    if (this->canUseResidentDecode())
+    {
+        uint16_t xbAct = 0u;
+        uint16_t argmaxScratch = 0u;
+        const bool layersOk = this->runResidentDecodeLayers(token, seq.currentPos, seq.seqId, xbAct, argmaxScratch);
+        if (layersOk)
+        {
+            ScopedProfile profile(ProfileOp::Classifier);
+            const size_t dim = static_cast<size_t>(this->config.dim);
+            if (this->weights.wcls.rows <= RES_MAX_ROWS)
+            {
+                const size_t outBytes = static_cast<size_t>(this->weights.wcls.rows) * sizeof(int32_t);
+                const bool useScratch = !isAligned16(logitsOut.data());
+                int32_t* dstPtr = useScratch ? this->logits.data() : logitsOut.data();
+                CacheOps::cleanRange(dstPtr, outBytes);
+                NPUDriver::LinearCmd clsCmd = {&this->weights.wcls, xbAct, static_cast<uint16_t>(dim), 1,
+                                               Epilogue::Out32, 0u, 0u, dstPtr};
+                if (NPUDriver::linear(clsCmd).ok())
+                {
+                    CacheOps::invalidateRange(dstPtr, outBytes);
+                    if (useScratch)
+                    {
+                        memcpy(logitsOut.data(), dstPtr, outBytes);
+                    }
+                    seq.advance(1);
+                    return;
+                }
+            }
+
+            // Row-tiled or fallback classifier path: store ACT_XB to DDR.
+            CacheOps::cleanRange(this->xb.data(), dim);
+            if (NPUDriver::dmaStore(this->xb.data(), xbAct, static_cast<uint16_t>(dim)).ok())
+            {
+                CacheOps::invalidateRange(this->xb.data(), dim);
+                this->backend->gemvOut32(this->weights.wcls, this->xb.asSpan(), logitsOut);
+                seq.advance(1);
+                return;
+            }
+        }
+        printf("Llama2: resident decode failed at pos %d\n", seq.currentPos);
+        exit(1);
+    }
 
     this->runSingleTokenLayers(token, seq.currentPos, seq.seqId);
 
@@ -626,6 +1216,41 @@ int Transformer::decodeNextToken(int token, SequenceState& seq, SamplerInterface
 
     Profiler::instance().setPhase(ProfilePhase::Decode);
     Profiler::instance().recordTokens(ProfilePhase::Decode, 1u);
+
+    if (this->canUseResidentDecode())
+    {
+        uint16_t xbAct = 0u;
+        uint16_t argmaxScratch = 0u;
+        const bool layersOk = this->runResidentDecodeLayers(token, seq.currentPos, seq.seqId, xbAct, argmaxScratch);
+        if (layersOk)
+        {
+            ScopedProfile profile(ProfileOp::Classifier);
+            const size_t dim = static_cast<size_t>(this->config.dim);
+            if (this->weights.wcls.rows <= RES_MAX_ROWS)
+            {
+                NPUDriver::LinearCmd clsCmd = {&this->weights.wcls, xbAct, static_cast<uint16_t>(dim), 1,
+                                               Epilogue::Argmax, argmaxScratch, 0u, nullptr};
+                const NPUResult res = NPUDriver::linear(clsCmd);
+                if (res.ok())
+                {
+                    seq.advance(1);
+                    return static_cast<int>(res.value);
+                }
+            }
+
+            // Row-tiled or fallback classifier path: store ACT_XB to DDR.
+            CacheOps::cleanRange(this->xb.data(), dim);
+            if (NPUDriver::dmaStore(this->xb.data(), xbAct, static_cast<uint16_t>(dim)).ok())
+            {
+                CacheOps::invalidateRange(this->xb.data(), dim);
+                const int nextToken = this->backend->gemvArgmax(this->weights.wcls, this->xb.asSpan());
+                seq.advance(1);
+                return nextToken;
+            }
+        }
+        printf("Llama2: resident decode failed at pos %d\n", seq.currentPos);
+        exit(1);
+    }
 
     this->runSingleTokenLayers(token, seq.currentPos, seq.seqId);
 

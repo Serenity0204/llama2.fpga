@@ -1,12 +1,12 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Thin structural wrapper for the Unified Linear Engine (funct3 = 4, op = 0).
-// Connects linear_ctrl + linear_datapath + linear_epilogue.
+// Connects linear_ctrl + linear_datapath + linear_epilogue (NPU v6: NVEC=8).
 //////////////////////////////////////////////////////////////////////////////////
 
 module linear_unit #(
-    parameter integer NVEC   = 4,
-    parameter integer ACT_AW = 11
+    parameter integer NVEC   = 8,
+    parameter integer ACT_AW = 12
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -56,18 +56,20 @@ module linear_unit #(
     input  wire [127:0]      sram_rd_data_i
 );
 
+    localparam integer VEC_W = (NVEC > 1) ? $clog2(NVEC) : 1;
+
     // Config wires
-    wire        cfg_is_int4;
-    wire [2:0]  cfg_epi;
-    wire [1:0]  cfg_nvec_m1;
-    wire [15:0] cfg_rows;
-    wire [15:0] cfg_out_act;
-    wire [15:0] cfg_out_stride;
-    wire        cfg_start_pulse;
+    wire             cfg_is_int4;
+    wire [2:0]       cfg_epi;
+    wire [VEC_W-1:0] cfg_nvec_m1;
+    wire [15:0]      cfg_rows;
+    wire [15:0]      cfg_out_act;
+    wire [15:0]      cfg_out_stride;
+    wire             cfg_start_pulse;
 
     // Ctrl -> Datapath
     wire               x_wr_en;
-    wire [1:0]         x_wr_vec;
+    wire [VEC_W-1:0]   x_wr_vec;
     wire [6:0]         x_wr_beat;
     wire [127:0]       x_wr_data;
     wire               scale_wr_en;
@@ -109,7 +111,8 @@ module linear_unit #(
 
     linear_ctrl #(
         .NVEC  (NVEC),
-        .ACT_AW(ACT_AW)
+        .ACT_AW(ACT_AW),
+        .VEC_W (VEC_W)
     ) u_ctrl (
         .clk                (clk),
         .rst_n              (rst_n),
@@ -173,11 +176,13 @@ module linear_unit #(
     );
 
     linear_datapath #(
-        .NVEC(NVEC)
+        .NVEC (NVEC),
+        .VEC_W(VEC_W)
     ) u_dp (
         .clk             (clk),
         .rst_n           (rst_n),
         .cfg_is_int4_i   (cfg_is_int4),
+        .cfg_nvec_m1_i   (cfg_nvec_m1),
         .x_wr_en_i       (x_wr_en),
         .x_wr_vec_i      (x_wr_vec),
         .x_wr_beat_i     (x_wr_beat),
@@ -206,7 +211,8 @@ module linear_unit #(
 
     linear_epilogue #(
         .NVEC  (NVEC),
-        .ACT_AW(ACT_AW)
+        .ACT_AW(ACT_AW),
+        .VEC_W (VEC_W)
     ) u_epi (
         .clk              (clk),
         .rst_n            (rst_n),

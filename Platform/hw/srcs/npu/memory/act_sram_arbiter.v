@@ -1,11 +1,11 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Muxes act_sram read/write ports across active NPU unit (sys, linear, attn).
+// Muxes act_sram read/write ports across active NPU unit (sys, linear, vec, attn).
 // Only one unit is active at a time.
 //////////////////////////////////////////////////////////////////////////////////
 
 module act_sram_arbiter #(
-    parameter integer AW = 11
+    parameter integer AW = 12
 ) (
     input  wire [2:0]      active_unit,
 
@@ -25,6 +25,14 @@ module act_sram_arbiter #(
     input  wire            lin_rd_en,
     input  wire [AW-1:0]   lin_rd_addr,
 
+    // vec_unit (funct3 == 5)
+    input  wire            vec_wr_en,
+    input  wire [AW-1:0]   vec_wr_addr,
+    input  wire [127:0]    vec_wr_data,
+    input  wire [15:0]     vec_wr_strb,
+    input  wire            vec_rd_en,
+    input  wire [AW-1:0]   vec_rd_addr,
+
     // attn_unit (funct3 == 6)
     input  wire            attn_wr_en,
     input  wire [AW-1:0]   attn_wr_addr,
@@ -43,6 +51,7 @@ module act_sram_arbiter #(
 );
 
     localparam [2:0] UNIT_LINEAR = 3'd4;
+    localparam [2:0] UNIT_VEC    = 3'd5;
     localparam [2:0] UNIT_ATTN   = 3'd6;
     localparam [2:0] UNIT_SYS    = 3'd7;
 
@@ -70,6 +79,14 @@ module act_sram_arbiter #(
                 sram_wr_strb = lin_wr_strb;
                 sram_rd_en   = lin_rd_en;
                 sram_rd_addr = lin_rd_addr;
+            end
+            UNIT_VEC: begin
+                sram_wr_en   = vec_wr_en;
+                sram_wr_addr = vec_wr_addr;
+                sram_wr_data = vec_wr_data;
+                sram_wr_strb = vec_wr_strb;
+                sram_rd_en   = vec_rd_en;
+                sram_rd_addr = vec_rd_addr;
             end
             UNIT_ATTN: begin
                 sram_wr_en   = attn_wr_en;
