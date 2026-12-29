@@ -30,8 +30,8 @@ The platform uses the official RISC-V `CUSTOM-0` R-type opcode to dispatch comma
 
 ![R-type](images/R-type.png)
 
-- `funct3` selects the accelerator unit (`4` = linear, `5` = vector, `6` = attention, `7` = system/status/counters).
-- `funct7`, `rs1`, and `rs2` encode the operation, argument registers, and operands.
+- `funct3` selects the accelerator unit (`4` = linear, `5` = elementwise/LUT vector, `6` = attention/FlashAttention, `7` = system/DMA/counters/wait).
+- `funct7`, `rs1`, and `rs2` encode the operation, argument registers, synchronous vs. asynchronous enqueue (`funct7[5]`), and operands.
 - The CPU asserts `NPU_start` to issue an instruction and resumes once the NPU places the 32-bit result on `NPU_out` and asserts `NPU_done`.
 
 ```text
@@ -166,6 +166,7 @@ make -C Platform run LLAMA2=15M                               # stories15M (int8
 make -C Platform run LLAMA2=15M WBITS=4                       # stories15M (int4 layers & classifier)
 make -C Platform run LLAMA2=42M                               # stories42M (int8)
 make -C Platform run LLAMA2=110M                              # stories110M (int8)
+make -C Platform run LLAMA2=110M WBITS=4 CLS_BITS=8           # stories110M (int4 layers + int8 classifier)
 make -C Platform run LLAMA2=supra50M                          # Supra-50M-Instruct (int8, Alpaca)
 make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=8   # SmolLM2-135M-Instruct (int4 layers + int8 classifier, ChatML)
 make -C Platform run LLAMA2=smollm2-135M                      # SmolLM2-135M-Instruct (int8, ChatML)
