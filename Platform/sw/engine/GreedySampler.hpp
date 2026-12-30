@@ -1,15 +1,11 @@
 #pragma once
 
-#include "engine/SamplerInterface.hpp"
+#include <stdint.h>
 
-// ============================================================================
-// GreedySampler
-// ============================================================================
-// Selects the first token index with the largest logit value.
-class GreedySampler : public SamplerInterface
+#include "common/Span.hpp"
+
+class GreedySampler
 {
 public:
-    int sample(Span<const int32_t> logits) override;
-
-    bool isGreedy() const override { return true; }
+    int sample(Span<const int32_t> logits) const;
 };

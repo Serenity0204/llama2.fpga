@@ -5,13 +5,6 @@
 #include "common/Types.hpp"
 #include "model/ModelWeights.hpp"
 
-// ============================================================================
-// NPUDriver
-// ============================================================================
-// Low-level driver for the modular NPU v5/v6/v7/v8 accelerator
-// (magic 0x4E05/0x4E06/0x4E07/0x4E08).
-// All commands go through CustomInsn::exec so firmware runs against the RTL
-// CUSTOM-0 interface while host builds can link FakeNPU via softwareCustomInsn.
 enum class NPUStatus : uint32_t
 {
     Ok = 0,
@@ -37,13 +30,12 @@ struct NPUResult
     bool ok() const { return this->status == NPUStatus::Ok; }
 };
 
+// Low-level driver for the NPU v8 accelerator (magic 0x4E, version >= 8).
 class NPUDriver
 {
 public:
-    static constexpr uint32_t NPU_MAGIC_V5 = 0x4E05u;
-    static constexpr uint32_t NPU_MAGIC_V6 = 0x4E06u;
-    static constexpr uint32_t NPU_MAGIC_V7 = 0x4E07u;
-    static constexpr uint32_t NPU_MAGIC_V8 = 0x4E08u;
+    static constexpr uint32_t NPU_MAGIC_ID = 0x4Eu;
+    static constexpr uint32_t NPU_MIN_VERSION = 8u;
     static constexpr int NPU_MAX_ACT_BYTES = 131072;
     static constexpr int NPU_MAX_NVEC = 8;
 
@@ -57,8 +49,8 @@ public:
         uint32_t outAct;
         uint16_t outStride;
         void* ddrOut;
-        uint32_t res32Shifts;    // EPI_RES32 per-vec shift magnitudes |k[j]| (4b each, j=0..7)
-        uint8_t res32ShiftDirs;  // EPI_RES32 per-vec shift dir (0=left, 1=right rounded)
+        uint32_t res32Shifts;   // EPI_RES32 per-vec shift magnitudes |k[j]| (4b each, j=0..7)
+        uint8_t res32ShiftDirs; // EPI_RES32 per-vec shift dir (0=left, 1=right rounded)
     };
 
     struct AttnScoresCmd
@@ -105,21 +97,21 @@ public:
     {
         uint32_t qAct;
         uint32_t outAct;
-        const int8_t* keysDdr;     // pagedMode == false
-        const int8_t* valuesDdr;   // pagedMode == false
-        uint32_t kPtabAct;         // pagedMode == true (17-bit act_sram byte offset)
-        uint32_t vPtabAct;         // pagedMode == true (17-bit act_sram byte offset)
+        const int8_t* keysDdr;   // pagedMode == false
+        const int8_t* valuesDdr; // pagedMode == false
+        uint32_t kPtabAct;       // pagedMode == true (17-bit act_sram byte offset)
+        uint32_t vPtabAct;       // pagedMode == true (17-bit act_sram byte offset)
         const int32_t* expLutDdr;
         int blockLen;
         int numHeads;
         int kvMul;
         int headSize;
-        int numQueries;            // 1..8
+        int numQueries; // 1..8
         bool causalTail;
         bool pagedMode;
-        uint8_t pageLenCode;       // 0=16, 1=32, 2=64
+        uint8_t pageLenCode; // 0=16, 1=32, 2=64
         bool useTreeMask;
-        uint32_t treeMask28;       // strict-lower-triangle bit q*(q-1)/2 + k_local
+        uint32_t treeMask28; // strict-lower-triangle bit q*(q-1)/2 + k_local
         bool firstBlock;
         bool lastBlock;
         Requant scoreRq;
@@ -221,9 +213,6 @@ public:
     static uint32_t setTreeMaskBit(uint32_t mask, int q, int kLocal, bool allow);
 
     static bool isPresent();
-    static bool isV6();
-    static bool isV7();
-    static bool isV8();
     static int maxVectors();
     static int actBytes();
 

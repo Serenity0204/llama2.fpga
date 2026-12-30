@@ -1,10 +1,8 @@
-#include "backend/npu/NPUBackend.hpp"
+#include "backend/Backend.hpp"
 
 #include <string.h>
 
-#include "backend/cpu/CPUGemv.hpp"
-#include "common/FixedPoint.hpp"
-#include "common/Types.hpp"
+#include "backend/CPUKernels.hpp"
 #include "hal/CacheOps.hpp"
 #include "hal/NPUDriver.hpp"
 #include "profiling/ScopedProfile.hpp"
@@ -30,37 +28,60 @@ namespace
         return sub;
     }
 
+    void addShiftedResidualMatrix(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut,
+                                  const int* shifts)
+    {
+        const size_t n = x.rows();
+        AlignedBuffer<int32_t> tmp(n * static_cast<size_t>(w.rows));
+        MatrixView<int32_t> tmpView = tmp.asMatrix(n, static_cast<size_t>(w.rows));
+        cpuGemmOut32(w, x, tmpView);
+        for (size_t j = 0; j < n; ++j)
+        {
+            const int k = shifts[j];
+            Span<int32_t> dst = accOut[j];
+            Span<const int32_t> src = tmpView[j];
+            for (int r = 0; r < w.rows; ++r)
+            {
+                int64_t d = static_cast<int64_t>(src[static_cast<size_t>(r)]);
+                if (k > 0)
+                {
+                    d = (d + (int64_t{1} << (k - 1))) >> k;
+                }
+                else if (k < 0)
+                {
+                    d = d * (int64_t{1} << (-k));
+                }
+                dst[static_cast<size_t>(r)] = sat32(static_cast<int64_t>(dst[static_cast<size_t>(r)]) + d);
+            }
+        }
+    }
+
 } // namespace
 
-NPUBackend::NPUBackend() = default;
-
-const char* NPUBackend::name() const
+void Backend::embed(Span<const int8_t> weightRow, Requant rq, Span<int16_t> out)
 {
-    return "npu";
+    cpuEmbed(weightRow, rq, out);
 }
 
-bool NPUBackend::canAccelerateLinear(const QuantMatrix& w) const
+void Backend::embed32(Span<const int8_t> weightRow, Requant rq, Span<int32_t> out)
 {
-    if (w.cols < 32 || w.cols > 2048 || (w.cols % 32) != 0)
-    {
-        return false;
-    }
-    if (w.rows < 1)
-    {
-        return false;
-    }
-    if (w.wbits != 8 && !(w.wbits == 6 && NPUDriver::isV7()) && !(w.wbits == 4 && w.gshift >= 5 && w.gshift <= 7))
-    {
-        return false;
-    }
-    if (w.data.empty() || !isAligned16(w.data.data()))
-    {
-        return false;
-    }
-    return true;
+    cpuEmbed32(weightRow, rq, out);
 }
 
-int NPUBackend::chooseChunkSize(const QuantMatrix& w, Epilogue epi, int maxTokens) const
+bool Backend::canAccelerateLinear(const QuantMatrix& w) const
+{
+    if (w.cols < 32 || w.cols > 2048 || (w.cols % 32) != 0 || w.rows < 1)
+    {
+        return false;
+    }
+    if (w.wbits != 8 && w.wbits != 6 && !(w.wbits == 4 && w.gshift >= 5 && w.gshift <= 7))
+    {
+        return false;
+    }
+    return !w.data.empty() && isAligned16(w.data.data());
+}
+
+int Backend::chooseChunkSize(const QuantMatrix& w, Epilogue epi, int maxTokens) const
 {
     const size_t actLimit = static_cast<size_t>(NPUDriver::actBytes());
     const size_t xStride = alignUp(static_cast<size_t>(w.cols), DMA_ALIGNMENT);
@@ -99,28 +120,20 @@ int NPUBackend::chooseChunkSize(const QuantMatrix& w, Epilogue epi, int maxToken
     return 0;
 }
 
-bool NPUBackend::ensureByteScratch(AlignedBuffer<uint8_t>& buf, size_t bytes)
+bool Backend::ensureByteScratch(AlignedBuffer<uint8_t>& buf, size_t bytes)
 {
-    if (buf.size() >= bytes)
-    {
-        return true;
-    }
-    return buf.resize(bytes);
+    return buf.size() >= bytes || buf.resize(bytes);
 }
 
-bool NPUBackend::ensureInt32Scratch(AlignedBuffer<int32_t>& buf, size_t count)
+bool Backend::ensureInt32Scratch(AlignedBuffer<int32_t>& buf, size_t count)
 {
-    if (buf.size() >= count)
-    {
-        return true;
-    }
-    return buf.resize(count);
+    return buf.size() >= count || buf.resize(count);
 }
 
-bool NPUBackend::stageToAct(uint32_t actOffset, const void* src, size_t rawBytes, size_t alignedBytes)
+bool Backend::stageToAct(uint32_t actOffset, const void* src, size_t rawBytes, size_t alignedBytes)
 {
     const void* ptr = src;
-    if (!isAligned16(src) || (rawBytes != alignedBytes))
+    if (!isAligned16(src) || rawBytes != alignedBytes)
     {
         if (!this->ensureByteScratch(this->inScratch, alignedBytes))
         {
@@ -137,9 +150,9 @@ bool NPUBackend::stageToAct(uint32_t actOffset, const void* src, size_t rawBytes
     return NPUDriver::dmaLoad(actOffset, ptr, static_cast<uint16_t>(alignedBytes)).ok();
 }
 
-bool NPUBackend::storeFromAct(void* dst, uint32_t actOffset, size_t rawBytes, size_t alignedBytes)
+bool Backend::storeFromAct(void* dst, uint32_t actOffset, size_t rawBytes, size_t alignedBytes)
 {
-    if (isAligned16(dst) && (rawBytes == alignedBytes))
+    if (isAligned16(dst) && rawBytes == alignedBytes)
     {
         CacheOps::cleanRange(dst, alignedBytes);
         if (!NPUDriver::dmaStore(dst, actOffset, static_cast<uint16_t>(alignedBytes)).ok())
@@ -163,13 +176,13 @@ bool NPUBackend::storeFromAct(void* dst, uint32_t actOffset, size_t rawBytes, si
     return true;
 }
 
-void NPUBackend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out)
+void Backend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out)
 {
     const size_t size = x.size();
-    if (!NPUDriver::isV6() || size < 1u || size > 4096u || weights.rq.size() < size || out.size() < size ||
+    if (!this->useNpu || size < 1u || size > 4096u || weights.rq.size() < size || out.size() < size ||
         !isAligned16(weights.rq.data()))
     {
-        CPUBackend::rmsNorm(x, weights, eps, out);
+        cpuRmsNorm(x, weights, eps, out);
         return;
     }
 
@@ -178,7 +191,7 @@ void NPUBackend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int3
     const size_t outAl = alignUp(size, DMA_ALIGNMENT);
     if (xAl + outAl > static_cast<size_t>(NPUDriver::actBytes()))
     {
-        CPUBackend::rmsNorm(x, weights, eps, out);
+        cpuRmsNorm(x, weights, eps, out);
         return;
     }
 
@@ -186,7 +199,7 @@ void NPUBackend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int3
     const uint32_t outAct = static_cast<uint32_t>(xAl);
     if (!this->stageToAct(xAct, x.data(), xRaw, xAl))
     {
-        CPUBackend::rmsNorm(x, weights, eps, out);
+        cpuRmsNorm(x, weights, eps, out);
         return;
     }
 
@@ -200,17 +213,17 @@ void NPUBackend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int3
     cmd.eps = eps;
     if (!NPUDriver::vecRmsNorm(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
     {
-        CPUBackend::rmsNorm(x, weights, eps, out);
+        cpuRmsNorm(x, weights, eps, out);
     }
 }
 
-void NPUBackend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out)
+void Backend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, int32_t eps, Span<int8_t> out)
 {
     const size_t size = x.size();
-    if (!NPUDriver::isV6() || size < 1u || size > 4096u || weights.rq.size() < size || out.size() < size ||
+    if (!this->useNpu || size < 1u || size > 4096u || weights.rq.size() < size || out.size() < size ||
         !isAligned16(weights.rq.data()))
     {
-        CPUBackend::rmsNorm32(x, weights, eps, out);
+        cpuRmsNorm32(x, weights, eps, out);
         return;
     }
 
@@ -219,7 +232,7 @@ void NPUBackend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, in
     const size_t outAl = alignUp(size, DMA_ALIGNMENT);
     if (xAl + outAl > static_cast<size_t>(NPUDriver::actBytes()))
     {
-        CPUBackend::rmsNorm32(x, weights, eps, out);
+        cpuRmsNorm32(x, weights, eps, out);
         return;
     }
 
@@ -227,7 +240,7 @@ void NPUBackend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, in
     const uint32_t outAct = static_cast<uint32_t>(xAl);
     if (!this->stageToAct(xAct, x.data(), xRaw, xAl))
     {
-        CPUBackend::rmsNorm32(x, weights, eps, out);
+        cpuRmsNorm32(x, weights, eps, out);
         return;
     }
 
@@ -241,19 +254,19 @@ void NPUBackend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, in
     cmd.eps = eps;
     if (!NPUDriver::vecRmsNorm(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
     {
-        CPUBackend::rmsNorm32(x, weights, eps, out);
+        cpuRmsNorm32(x, weights, eps, out);
     }
 }
 
-void NPUBackend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRow, int headSize, Requant rq,
-                            Span<int8_t> out)
+void Backend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRow, int headSize, Requant rq,
+                         Span<int8_t> out)
 {
     const size_t dim = in.size();
-    if (!NPUDriver::isV6() || dim < 2u || dim > 4096u || (dim & 1u) != 0u || headSize < 2 || headSize > 128 ||
+    if (!this->useNpu || dim < 2u || dim > 4096u || (dim & 1u) != 0u || headSize < 2 || headSize > 128 ||
         (headSize & 1) != 0 || dim < static_cast<size_t>(headSize) || (dim % static_cast<size_t>(headSize)) != 0u ||
         out.size() < dim || !isAligned16(cosSinRow.data()))
     {
-        CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
+        cpuRopeRotate(in, cosSinRow, headSize, rq, out);
         return;
     }
 
@@ -262,7 +275,7 @@ void NPUBackend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRo
     const size_t outAl = alignUp(dim, DMA_ALIGNMENT);
     if (inAl + outAl > static_cast<size_t>(NPUDriver::actBytes()))
     {
-        CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
+        cpuRopeRotate(in, cosSinRow, headSize, rq, out);
         return;
     }
 
@@ -270,7 +283,7 @@ void NPUBackend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRo
     const uint32_t outAct = static_cast<uint32_t>(inAl);
     if (!this->stageToAct(inAct, in.data(), inRaw, inAl))
     {
-        CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
+        cpuRopeRotate(in, cosSinRow, headSize, rq, out);
         return;
     }
 
@@ -284,25 +297,25 @@ void NPUBackend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRo
     cmd.rq = rq;
     if (!NPUDriver::vecRope(cmd).ok() || !this->storeFromAct(out.data(), outAct, dim, outAl))
     {
-        CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
+        cpuRopeRotate(in, cosSinRow, headSize, rq, out);
     }
 }
 
-void NPUBackend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const int16_t> siluLut, Requant rq,
-                        Span<int8_t> out)
+void Backend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const int16_t> siluLut, Requant rq,
+                     Span<int8_t> out)
 {
     const size_t size = h1.size();
-    if (!NPUDriver::isV6() || size < 1u || size > 4096u || h3.size() < size || out.size() < size ||
-        siluLut.size() < 256u || !isAligned16(siluLut.data()))
+    if (!this->useNpu || size < 1u || size > 4096u || h3.size() < size || out.size() < size || siluLut.size() < 256u ||
+        !isAligned16(siluLut.data()))
     {
-        CPUBackend::swiglu(h1, h3, siluLut, rq, out);
+        cpuSwiglu(h1, h3, siluLut, rq, out);
         return;
     }
 
     const size_t vAl = alignUp(size, DMA_ALIGNMENT);
     if (vAl * 3u > static_cast<size_t>(NPUDriver::actBytes()))
     {
-        CPUBackend::swiglu(h1, h3, siluLut, rq, out);
+        cpuSwiglu(h1, h3, siluLut, rq, out);
         return;
     }
 
@@ -311,7 +324,7 @@ void NPUBackend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const
     const uint32_t outAct = static_cast<uint32_t>(vAl * 2u);
     if (!this->stageToAct(h1Act, h1.data(), size, vAl) || !this->stageToAct(h3Act, h3.data(), size, vAl))
     {
-        CPUBackend::swiglu(h1, h3, siluLut, rq, out);
+        cpuSwiglu(h1, h3, siluLut, rq, out);
         return;
     }
 
@@ -325,18 +338,18 @@ void NPUBackend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const
     cmd.rq = rq;
     if (!NPUDriver::vecSwiglu8(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, vAl))
     {
-        CPUBackend::swiglu(h1, h3, siluLut, rq, out);
+        cpuSwiglu(h1, h3, siluLut, rq, out);
     }
 }
 
-int NPUBackend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span<const int16_t> siluLut257, Requant rq,
-                            Span<int32_t> tmp32, Span<int8_t> out)
+int Backend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span<const int16_t> siluLut257, Requant rq,
+                         Span<int32_t> tmp32, Span<int8_t> out)
 {
     const size_t size = h1.size();
-    if (!NPUDriver::isV6() || size < 1u || size > 4096u || h3.size() < size || out.size() < size ||
+    if (!this->useNpu || size < 1u || size > 4096u || h3.size() < size || out.size() < size ||
         siluLut257.size() < 257u || !isAligned16(siluLut257.data()))
     {
-        return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
+        return cpuSwiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
     }
 
     const size_t inRaw = size * sizeof(int16_t);
@@ -345,7 +358,7 @@ int NPUBackend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span
     const size_t tmpAl = alignUp(size * sizeof(int32_t), DMA_ALIGNMENT);
     if (inAl * 2u + outAl + tmpAl > static_cast<size_t>(NPUDriver::actBytes()))
     {
-        return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
+        return cpuSwiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
     }
 
     const uint32_t h1Act = 0u;
@@ -354,7 +367,7 @@ int NPUBackend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span
     const uint32_t tmpAct = static_cast<uint32_t>(inAl * 2u + outAl);
     if (!this->stageToAct(h1Act, h1.data(), inRaw, inAl) || !this->stageToAct(h3Act, h3.data(), inRaw, inAl))
     {
-        return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
+        return cpuSwiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
     }
 
     CacheOps::cleanRange(siluLut257.data(), 528u);
@@ -369,14 +382,14 @@ int NPUBackend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span
     const NPUResult res = NPUDriver::vecSwiglu16Dyn(cmd);
     if (!res.ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
     {
-        return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
+        return cpuSwiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
     }
     return static_cast<int>(NPUDriver::decodeSigned30(res.value));
 }
 
-bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> x, size_t t0, int n, Epilogue epi,
-                                 size_t elemSize, uint8_t* outBase, size_t outRowStrideBytes, uint32_t res32Shifts,
-                                 uint8_t res32ShiftDirs)
+bool Backend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> x, size_t t0, int n, Epilogue epi,
+                              size_t elemSize, uint8_t* outBase, size_t outRowStrideBytes, uint32_t res32Shifts,
+                              uint8_t res32ShiftDirs)
 {
     const size_t xBytes = static_cast<size_t>(w.cols);
     const size_t xStride = alignUp(xBytes, DMA_ALIGNMENT);
@@ -384,7 +397,6 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
     const size_t outStride = alignUp(outBytes, DMA_ALIGNMENT);
     const uint32_t outAct = static_cast<uint32_t>(static_cast<size_t>(n) * xStride);
 
-    // Load n input vectors into act_sram[j * xStride].
     for (int j = 0; j < n; ++j)
     {
         const Span<const int8_t> xRow = x[t0 + static_cast<size_t>(j)];
@@ -414,7 +426,6 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
         }
     }
 
-    // For Residual / Residual32, load the n existing accumulator vectors into outAct[j * outStride].
     if (epi == Epilogue::Residual || epi == Epilogue::Residual32)
     {
         for (int j = 0; j < n; ++j)
@@ -465,13 +476,12 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
         return false;
     }
 
-    // Store n output vectors back to DDR.
     bool needWait = true;
     for (int j = 0; j < n; ++j)
     {
         uint8_t* dstRow = outBase + (t0 + static_cast<size_t>(j)) * outRowStrideBytes;
         const uint32_t srcAct = outAct + static_cast<uint32_t>(static_cast<size_t>(j) * outStride);
-        const bool directStore = isAligned16(dstRow) && ((outBytes == outStride) || (outRowStrideBytes >= outStride));
+        const bool directStore = isAligned16(dstRow) && (outBytes == outStride || outRowStrideBytes >= outStride);
         if (directStore)
         {
             CacheOps::cleanRange(dstRow, outStride);
@@ -508,7 +518,7 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
     for (int j = 0; j < n; ++j)
     {
         uint8_t* dstRow = outBase + (t0 + static_cast<size_t>(j)) * outRowStrideBytes;
-        const bool directStore = isAligned16(dstRow) && ((outBytes == outStride) || (outRowStrideBytes >= outStride));
+        const bool directStore = isAligned16(dstRow) && (outBytes == outStride || outRowStrideBytes >= outStride);
         if (directStore)
         {
             CacheOps::invalidateRange(dstRow, outStride);
@@ -518,107 +528,91 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
     return true;
 }
 
-void NPUBackend::gemvOut8(const QuantMatrix& w, Span<const int8_t> x, Span<int8_t> out)
+void Backend::gemvOut8(const QuantMatrix& w, Span<const int8_t> x, Span<int8_t> out)
 {
-    if (!this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || this->chooseChunkSize(w, Epilogue::Out8, 1) < 1)
+    ScopedProfile profile(ProfileOp::Gemv);
+    if (!this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS ||
+        this->chooseChunkSize(w, Epilogue::Out8, 1) < 1)
     {
-        CPUBackend::gemvOut8(w, x, out);
+        cpuGemvOut8(w, x, out);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemv);
     MatrixView<const int8_t> xView(x.data(), 1u, static_cast<size_t>(w.cols));
     const size_t outBytes = static_cast<size_t>(w.rows);
-    const size_t outStride = alignUp(outBytes, DMA_ALIGNMENT);
-    const bool directStore = isAligned16(out.data()) && (outStride == alignUp(outBytes, DMA_ALIGNMENT));
-
-    // For single-vector outputs, only store directly if caller buffer is aligned
-    // and is backed by at least outStride bytes (which AlignedBuffer guarantees).
-    // When w.rows is not a multiple of 16 and out.data() may be a subspan, route
-    // through outScratch to avoid overwriting adjacent bytes.
-    if (directStore && ((outBytes % DMA_ALIGNMENT) == 0u))
+    const size_t outStride = ((outBytes % DMA_ALIGNMENT) == 0u && isAligned16(out.data()))
+                                 ? alignUp(outBytes, DMA_ALIGNMENT)
+                                 : outBytes;
+    if (!this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Out8, sizeof(int8_t), reinterpret_cast<uint8_t*>(out.data()),
+                               outStride))
     {
-        if (this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Out8, sizeof(int8_t),
-                                  reinterpret_cast<uint8_t*>(out.data()), outStride))
-        {
-            return;
-        }
+        cpuGemvOut8(w, x, out);
     }
-    else if (this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Out8, sizeof(int8_t),
-                                   reinterpret_cast<uint8_t*>(out.data()), outBytes))
-    {
-        return;
-    }
-
-    CPUBackend::gemvOut8(w, x, out);
 }
 
-void NPUBackend::gemvOut16(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> out)
+void Backend::gemvOut16(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> out)
 {
-    if (!this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || this->chooseChunkSize(w, Epilogue::Out16, 1) < 1)
+    ScopedProfile profile(ProfileOp::Gemv);
+    if (!this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS ||
+        this->chooseChunkSize(w, Epilogue::Out16, 1) < 1)
     {
-        CPUBackend::gemvOut16(w, x, out);
+        cpuGemvOut16(w, x, out);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemv);
     MatrixView<const int8_t> xView(x.data(), 1u, static_cast<size_t>(w.cols));
     const size_t outBytes = static_cast<size_t>(w.rows) * sizeof(int16_t);
-    if (this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Out16, sizeof(int16_t), reinterpret_cast<uint8_t*>(out.data()),
-                              outBytes))
+    if (!this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Out16, sizeof(int16_t),
+                               reinterpret_cast<uint8_t*>(out.data()), outBytes))
     {
-        return;
+        cpuGemvOut16(w, x, out);
     }
-
-    CPUBackend::gemvOut16(w, x, out);
 }
 
-void NPUBackend::gemvResidual(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> accOut)
+void Backend::gemvResidual(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> accOut)
 {
-    if (!this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || this->chooseChunkSize(w, Epilogue::Residual, 1) < 1)
+    ScopedProfile profile(ProfileOp::Gemv);
+    if (!this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS ||
+        this->chooseChunkSize(w, Epilogue::Residual, 1) < 1)
     {
-        CPUBackend::gemvResidual(w, x, accOut);
+        cpuGemvResidual(w, x, accOut);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemv);
     MatrixView<const int8_t> xView(x.data(), 1u, static_cast<size_t>(w.cols));
     const size_t outBytes = static_cast<size_t>(w.rows) * sizeof(int16_t);
-    if (this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Residual, sizeof(int16_t),
-                              reinterpret_cast<uint8_t*>(accOut.data()), outBytes))
+    if (!this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Residual, sizeof(int16_t),
+                               reinterpret_cast<uint8_t*>(accOut.data()), outBytes))
     {
-        return;
+        cpuGemvResidual(w, x, accOut);
     }
-
-    CPUBackend::gemvResidual(w, x, accOut);
 }
 
-void NPUBackend::gemvResidual32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> accOut)
+void Backend::gemvResidual32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> accOut)
 {
-    if (!NPUDriver::isV7() || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS ||
+    ScopedProfile profile(ProfileOp::Gemv);
+    if (!this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS ||
         this->chooseChunkSize(w, Epilogue::Residual32, 1) < 1)
     {
-        CPUBackend::gemvResidual32(w, x, accOut);
+        cpuGemvResidual32(w, x, accOut);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemv);
     MatrixView<const int8_t> xView(x.data(), 1u, static_cast<size_t>(w.cols));
     const size_t outBytes = static_cast<size_t>(w.rows) * sizeof(int32_t);
-    if (this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Residual32, sizeof(int32_t),
-                              reinterpret_cast<uint8_t*>(accOut.data()), outBytes))
+    if (!this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Residual32, sizeof(int32_t),
+                               reinterpret_cast<uint8_t*>(accOut.data()), outBytes))
     {
-        return;
+        cpuGemvResidual32(w, x, accOut);
     }
-
-    CPUBackend::gemvResidual32(w, x, accOut);
 }
 
-void NPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> out)
+void Backend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> out)
 {
-    if (!this->canAccelerateLinear(w) || this->chooseChunkSize(w, Epilogue::Out32, 1) < 1)
+    ScopedProfile profile(ProfileOp::Gemv);
+    if (!this->useNpu || !this->canAccelerateLinear(w) || this->chooseChunkSize(w, Epilogue::Out32, 1) < 1)
     {
-        CPUBackend::gemvOut32(w, x, out);
+        cpuGemvOut32(w, x, out);
         return;
     }
 
@@ -627,20 +621,19 @@ void NPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int3
         for (int r0 = 0; r0 < w.rows; r0 += NPU_ROW_TILE)
         {
             const int sliceCount = (w.rows - r0) < NPU_ROW_TILE ? (w.rows - r0) : NPU_ROW_TILE;
-            const QuantMatrix sub = sliceRows(w, r0, sliceCount);
-            this->gemvOut32(sub, x, out.subspan(static_cast<size_t>(r0), static_cast<size_t>(sliceCount)));
+            this->gemvOut32(sliceRows(w, r0, sliceCount), x,
+                            out.subspan(static_cast<size_t>(r0), static_cast<size_t>(sliceCount)));
         }
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemv);
     const size_t xStride = alignUp(static_cast<size_t>(w.cols), DMA_ALIGNMENT);
     const void* srcPtr = x.data();
     if (!isAligned16(srcPtr))
     {
         if (!this->ensureByteScratch(this->inScratch, xStride))
         {
-            CPUBackend::gemvOut32(w, x, out);
+            cpuGemvOut32(w, x, out);
             return;
         }
         memcpy(this->inScratch.data(), x.data(), static_cast<size_t>(w.cols));
@@ -650,7 +643,7 @@ void NPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int3
     CacheOps::cleanRange(srcPtr, xStride);
     if (!NPUDriver::dmaLoad(0u, srcPtr, static_cast<uint16_t>(xStride)).ok())
     {
-        CPUBackend::gemvOut32(w, x, out);
+        cpuGemvOut32(w, x, out);
         return;
     }
 
@@ -661,7 +654,7 @@ void NPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int3
     {
         if (!this->ensureInt32Scratch(this->out32Scratch, static_cast<size_t>(w.rows)))
         {
-            CPUBackend::gemvOut32(w, x, out);
+            cpuGemvOut32(w, x, out);
             return;
         }
         dstPtr = this->out32Scratch.data();
@@ -681,7 +674,7 @@ void NPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int3
 
     if (!NPUDriver::linear(cmd).ok())
     {
-        CPUBackend::gemvOut32(w, x, out);
+        cpuGemvOut32(w, x, out);
         return;
     }
 
@@ -692,11 +685,12 @@ void NPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int3
     }
 }
 
-int NPUBackend::gemvArgmax(const QuantMatrix& w, Span<const int8_t> x)
+int Backend::gemvArgmax(const QuantMatrix& w, Span<const int8_t> x)
 {
-    if (!this->canAccelerateLinear(w) || this->chooseChunkSize(w, Epilogue::Argmax, 1) < 1)
+    ScopedProfile profile(ProfileOp::Gemv);
+    if (!this->useNpu || !this->canAccelerateLinear(w) || this->chooseChunkSize(w, Epilogue::Argmax, 1) < 1)
     {
-        return CPUBackend::gemvArgmax(w, x);
+        return cpuGemvArgmax(w, x);
     }
 
     if (w.rows > NPU_MAX_ROWS)
@@ -706,11 +700,10 @@ int NPUBackend::gemvArgmax(const QuantMatrix& w, Span<const int8_t> x)
         for (int r0 = 0; r0 < w.rows; r0 += NPU_MAX_ROWS)
         {
             const int sliceCount = (w.rows - r0) < NPU_MAX_ROWS ? (w.rows - r0) : NPU_MAX_ROWS;
-            const QuantMatrix sub = sliceRows(w, r0, sliceCount);
-            const int bestLocal = this->gemvArgmax(sub, x);
+            const int bestLocal = this->gemvArgmax(sliceRows(w, r0, sliceCount), x);
             const QuantMatrix singleRow = sliceRows(w, r0 + bestLocal, 1);
             int32_t val = 0;
-            CPUGemv::gemvOut32(singleRow, x, Span<int32_t>(&val, 1u));
+            cpuGemvOut32(singleRow, x, Span<int32_t>(&val, 1u));
             if (r0 == 0 || val > bestVal)
             {
                 bestVal = val;
@@ -720,14 +713,13 @@ int NPUBackend::gemvArgmax(const QuantMatrix& w, Span<const int8_t> x)
         return bestRow;
     }
 
-    ScopedProfile profile(ProfileOp::Gemv);
     const size_t xStride = alignUp(static_cast<size_t>(w.cols), DMA_ALIGNMENT);
     const void* srcPtr = x.data();
     if (!isAligned16(srcPtr))
     {
         if (!this->ensureByteScratch(this->inScratch, xStride))
         {
-            return CPUBackend::gemvArgmax(w, x);
+            return cpuGemvArgmax(w, x);
         }
         memcpy(this->inScratch.data(), x.data(), static_cast<size_t>(w.cols));
         srcPtr = this->inScratch.data();
@@ -736,7 +728,7 @@ int NPUBackend::gemvArgmax(const QuantMatrix& w, Span<const int8_t> x)
     CacheOps::cleanRange(srcPtr, xStride);
     if (!NPUDriver::dmaLoad(0u, srcPtr, static_cast<uint16_t>(xStride)).ok())
     {
-        return CPUBackend::gemvArgmax(w, x);
+        return cpuGemvArgmax(w, x);
     }
 
     NPUDriver::LinearCmd cmd = {};
@@ -750,145 +742,136 @@ int NPUBackend::gemvArgmax(const QuantMatrix& w, Span<const int8_t> x)
     cmd.ddrOut = nullptr;
 
     const NPUResult res = NPUDriver::linear(cmd);
-    if (!res.ok())
-    {
-        return CPUBackend::gemvArgmax(w, x);
-    }
-    return static_cast<int>(res.value);
+    return res.ok() ? static_cast<int>(res.value) : cpuGemvArgmax(w, x);
 }
 
-void NPUBackend::gemmOut8(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int8_t> out)
+void Backend::gemmOut8(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int8_t> out)
 {
+    ScopedProfile profile(ProfileOp::Gemm);
     const int numTokens = static_cast<int>(x.rows());
-    const int chunkMax = this->chooseChunkSize(w, Epilogue::Out8, numTokens);
-    if (numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
+    const int chunkMax = this->useNpu ? this->chooseChunkSize(w, Epilogue::Out8, numTokens) : 0;
+    if (numTokens <= 0 || !this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
     {
-        CPUBackend::gemmOut8(w, x, out);
+        cpuGemmOut8(w, x, out);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemm);
     const size_t rowStrideBytes = out.stride() * sizeof(int8_t);
     uint8_t* outBase = reinterpret_cast<uint8_t*>(out.data());
-    int t = 0;
-    while (t < numTokens)
+    for (int t = 0; t < numTokens;)
     {
         const int remaining = numTokens - t;
         const int n = remaining < chunkMax ? remaining : chunkMax;
         if (!this->runGemmChunkOut(w, x, static_cast<size_t>(t), n, Epilogue::Out8, sizeof(int8_t), outBase,
                                    rowStrideBytes))
         {
-            CPUBackend::gemmOut8(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
-                                 out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
+            cpuGemmOut8(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                        out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
             return;
         }
         t += n;
     }
 }
 
-void NPUBackend::gemmOut16(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int16_t> out)
+void Backend::gemmOut16(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int16_t> out)
 {
+    ScopedProfile profile(ProfileOp::Gemm);
     const int numTokens = static_cast<int>(x.rows());
-    const int chunkMax = this->chooseChunkSize(w, Epilogue::Out16, numTokens);
-    if (numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
+    const int chunkMax = this->useNpu ? this->chooseChunkSize(w, Epilogue::Out16, numTokens) : 0;
+    if (numTokens <= 0 || !this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
     {
-        CPUBackend::gemmOut16(w, x, out);
+        cpuGemmOut16(w, x, out);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemm);
     const size_t rowStrideBytes = out.stride() * sizeof(int16_t);
     uint8_t* outBase = reinterpret_cast<uint8_t*>(out.data());
-    int t = 0;
-    while (t < numTokens)
+    for (int t = 0; t < numTokens;)
     {
         const int remaining = numTokens - t;
         const int n = remaining < chunkMax ? remaining : chunkMax;
         if (!this->runGemmChunkOut(w, x, static_cast<size_t>(t), n, Epilogue::Out16, sizeof(int16_t), outBase,
                                    rowStrideBytes))
         {
-            CPUBackend::gemmOut16(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
-                                  out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
+            cpuGemmOut16(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                         out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
             return;
         }
         t += n;
     }
 }
 
-void NPUBackend::gemmResidual(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int16_t> accOut)
+void Backend::gemmResidual(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int16_t> accOut)
 {
+    ScopedProfile profile(ProfileOp::Gemm);
     const int numTokens = static_cast<int>(x.rows());
-    const int chunkMax = this->chooseChunkSize(w, Epilogue::Residual, numTokens);
-    if (numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
+    const int chunkMax = this->useNpu ? this->chooseChunkSize(w, Epilogue::Residual, numTokens) : 0;
+    if (numTokens <= 0 || !this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
     {
-        CPUBackend::gemmResidual(w, x, accOut);
+        cpuGemmResidual(w, x, accOut);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemm);
     const size_t rowStrideBytes = accOut.stride() * sizeof(int16_t);
     uint8_t* outBase = reinterpret_cast<uint8_t*>(accOut.data());
-    int t = 0;
-    while (t < numTokens)
+    for (int t = 0; t < numTokens;)
     {
         const int remaining = numTokens - t;
         const int n = remaining < chunkMax ? remaining : chunkMax;
         if (!this->runGemmChunkOut(w, x, static_cast<size_t>(t), n, Epilogue::Residual, sizeof(int16_t), outBase,
                                    rowStrideBytes))
         {
-            CPUBackend::gemmResidual(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
-                                     accOut.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
+            cpuGemmResidual(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                            accOut.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
             return;
         }
         t += n;
     }
 }
 
-void NPUBackend::gemmResidual32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut)
+void Backend::gemmResidual32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut)
 {
+    ScopedProfile profile(ProfileOp::Gemm);
     const int numTokens = static_cast<int>(x.rows());
-    const int chunkMax = this->chooseChunkSize(w, Epilogue::Residual32, numTokens);
-    if (!NPUDriver::isV7() || numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
+    const int chunkMax = this->useNpu ? this->chooseChunkSize(w, Epilogue::Residual32, numTokens) : 0;
+    if (numTokens <= 0 || !this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
     {
-        CPUBackend::gemmResidual32(w, x, accOut);
+        cpuGemmResidual32(w, x, accOut);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemm);
     const size_t rowStrideBytes = accOut.stride() * sizeof(int32_t);
     uint8_t* outBase = reinterpret_cast<uint8_t*>(accOut.data());
-    int t = 0;
-    while (t < numTokens)
+    for (int t = 0; t < numTokens;)
     {
         const int remaining = numTokens - t;
         const int n = remaining < chunkMax ? remaining : chunkMax;
         if (!this->runGemmChunkOut(w, x, static_cast<size_t>(t), n, Epilogue::Residual32, sizeof(int32_t), outBase,
                                    rowStrideBytes))
         {
-            CPUBackend::gemmResidual32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
-                                       accOut.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
+            cpuGemmResidual32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                              accOut.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
             return;
         }
         t += n;
     }
 }
 
-void NPUBackend::gemmResidual32Shifted(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut,
-                                       const int* shifts)
+void Backend::gemmResidual32Shifted(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut,
+                                    const int* shifts)
 {
+    ScopedProfile profile(ProfileOp::Gemm);
     const int numTokens = static_cast<int>(x.rows());
-    const int chunkMax = this->chooseChunkSize(w, Epilogue::Residual32, numTokens);
-    if (!NPUDriver::isV8() || numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
+    const int chunkMax = this->useNpu ? this->chooseChunkSize(w, Epilogue::Residual32, numTokens) : 0;
+    if (numTokens <= 0 || !this->useNpu || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
     {
-        CPUBackend::gemmResidual32(w, x, accOut);
+        addShiftedResidualMatrix(w, x, accOut, shifts);
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemm);
     const size_t rowStrideBytes = accOut.stride() * sizeof(int32_t);
     uint8_t* outBase = reinterpret_cast<uint8_t*>(accOut.data());
-    int t = 0;
-    while (t < numTokens)
+    for (int t = 0; t < numTokens;)
     {
         const int remaining = numTokens - t;
         const int n = remaining < chunkMax ? remaining : chunkMax;
@@ -898,42 +881,23 @@ void NPUBackend::gemmResidual32Shifted(const QuantMatrix& w, MatrixView<const in
         if (!this->runGemmChunkOut(w, x, static_cast<size_t>(t), n, Epilogue::Residual32, sizeof(int32_t), outBase,
                                    rowStrideBytes, mags, dirs))
         {
-            // Fallback must respect per-token shifts cleanly!
-            AlignedBuffer<int32_t> tmp(static_cast<size_t>(remaining) * static_cast<size_t>(w.rows));
-            MatrixView<int32_t> tmpView = tmp.asMatrix(static_cast<size_t>(remaining), static_cast<size_t>(w.rows));
-            CPUBackend::gemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)), tmpView);
-            for (int j = 0; j < remaining; ++j)
-            {
-                const int k = shifts[t + j];
-                Span<int32_t> dst = accOut[static_cast<size_t>(t + j)];
-                Span<const int32_t> src = tmpView[static_cast<size_t>(j)];
-                for (int r = 0; r < w.rows; ++r)
-                {
-                    int64_t d = static_cast<int64_t>(src[static_cast<size_t>(r)]);
-                    if (k > 0)
-                    {
-                        d = (d + (int64_t{1} << (k - 1))) >> k;
-                    }
-                    else if (k < 0)
-                    {
-                        d = d * (int64_t{1} << (-k));
-                    }
-                    dst[static_cast<size_t>(r)] = sat32(static_cast<int64_t>(dst[static_cast<size_t>(r)]) + d);
-                }
-            }
+            addShiftedResidualMatrix(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                                     accOut.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                                     shifts + t);
             return;
         }
         t += n;
     }
 }
 
-void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> out)
+void Backend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> out)
 {
+    ScopedProfile profile(ProfileOp::Gemm);
     const int numTokens = static_cast<int>(x.rows());
-    const int chunkMax = this->chooseChunkSize(w, Epilogue::Out32, numTokens);
-    if (numTokens <= 0 || !this->canAccelerateLinear(w) || chunkMax < 1)
+    const int chunkMax = this->useNpu ? this->chooseChunkSize(w, Epilogue::Out32, numTokens) : 0;
+    if (numTokens <= 0 || !this->useNpu || !this->canAccelerateLinear(w) || chunkMax < 1)
     {
-        CPUBackend::gemmOut32(w, x, out);
+        cpuGemmOut32(w, x, out);
         return;
     }
 
@@ -942,23 +906,19 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
         for (int r0 = 0; r0 < w.rows; r0 += NPU_ROW_TILE)
         {
             const int sliceCount = (w.rows - r0) < NPU_ROW_TILE ? (w.rows - r0) : NPU_ROW_TILE;
-            const QuantMatrix sub = sliceRows(w, r0, sliceCount);
             MatrixView<int32_t> outSlice(out.data() + static_cast<size_t>(r0), out.rows(),
                                          static_cast<size_t>(sliceCount), out.stride());
-            this->gemmOut32(sub, x, outSlice);
+            this->gemmOut32(sliceRows(w, r0, sliceCount), x, outSlice);
         }
         return;
     }
 
-    ScopedProfile profile(ProfileOp::Gemm);
     const size_t xStride = alignUp(static_cast<size_t>(w.cols), DMA_ALIGNMENT);
-    int t = 0;
-    while (t < numTokens)
+    for (int t = 0; t < numTokens;)
     {
         const int remaining = numTokens - t;
         const int n = remaining < chunkMax ? remaining : chunkMax;
 
-        // Load n input vectors into act_sram.
         bool loadOk = true;
         for (int j = 0; j < n; ++j)
         {
@@ -994,8 +954,8 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
 
         if (!loadOk)
         {
-            CPUBackend::gemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
-                                  out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
+            cpuGemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                         out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
             return;
         }
 
@@ -1009,8 +969,8 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
             if (!this->ensureInt32Scratch(this->out32Scratch, totalElems))
             {
                 (void)NPUDriver::wait();
-                CPUBackend::gemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
-                                      out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
+                cpuGemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                             out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
                 return;
             }
             dstPtr = this->out32Scratch.data();
@@ -1031,8 +991,8 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
         if (!NPUDriver::linearAsync(cmd).ok() || !NPUDriver::wait().ok())
         {
             (void)NPUDriver::wait();
-            CPUBackend::gemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
-                                  out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
+            cpuGemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                         out.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
             return;
         }
 

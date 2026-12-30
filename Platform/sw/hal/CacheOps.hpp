@@ -5,10 +5,7 @@
 
 #include "common/PlatformConfig.hpp"
 
-// ============================================================================
-// CacheOps (Zicbom)
-// ============================================================================
-// Explicit D-cache maintenance for DMA coherency. No-op on non-RV32 hosts.
+// Explicit D-cache maintenance (Zicbom) for DMA coherency; no-op on host.
 namespace CacheOps
 {
 

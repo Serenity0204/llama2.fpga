@@ -2,25 +2,9 @@
 
 #include <stdint.h>
 
-#include "common/PlatformConfig.hpp"
-
-// ============================================================================
-// CycleCounter
-// ============================================================================
 // Hardware cycle counter (RV32 mcycle/mcycleh). Returns 0 on host builds.
 namespace CycleCounter
 {
-
-    inline uint32_t read32()
-    {
-#if defined(__riscv)
-        uint32_t cycles = 0;
-        __asm__ volatile("csrr %0, mcycle" : "=r"(cycles));
-        return cycles;
-#else
-        return 0;
-#endif
-    }
 
     inline uint64_t read64()
     {
@@ -41,11 +25,6 @@ namespace CycleCounter
 #else
         return 0;
 #endif
-    }
-
-    constexpr uint32_t cyclesToMs(uint64_t cycles, uint32_t clockHz = PLATFORM_CLOCK_HZ)
-    {
-        return static_cast<uint32_t>((cycles * 1000ULL) / clockHz);
     }
 
 } // namespace CycleCounter

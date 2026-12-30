@@ -2,9 +2,7 @@
 
 #include <stddef.h>
 
-// ============================================================================
-// Freestanding Type Traits (avoids libstdc++ dependency)
-// ============================================================================
+// Minimal freestanding type traits (avoids libstdc++ dependency).
 namespace Detail
 {
     template <bool Cond, typename T = void>
@@ -31,11 +29,7 @@ namespace Detail
     };
 } // namespace Detail
 
-// ============================================================================
-// Span<T>
-// ============================================================================
-// Lightweight non-owning contiguous view over an array of T.
-// Provides zero-overhead indexing and slicing without raw pointer arithmetic.
+// Non-owning contiguous view over an array of T.
 template <typename T>
 class Span
 {

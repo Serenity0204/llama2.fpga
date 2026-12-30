@@ -48,7 +48,7 @@ The platform uses the official RISC-V `CUSTOM-0` R-type opcode to dispatch comma
                            Shared DDR3
 ```
 
-To use the software fallback without issuing `CUSTOM-0` instructions, build with `USE_SOFTWARE_CFU=1`.
+To run strictly on the pure CPU integer baseline without NPU acceleration (using the same bitstream), build with `USE_NPU=0`.
 
 ## Toolchain & Platform Setup
 
@@ -112,11 +112,10 @@ The bare-metal firmware is organized as a modular C++17 codebase under `Platform
 | `runtime/` | `crt0.s`, `linker.ld`, `syscalls.c` | Startup assembly, DDR memory layout linker script, and minimal C runtime stubs. |
 | `profiling/` | `Profiler`, `ScopedProfile` | Per-phase (`prefill` / `decode`) and per-operator cycle accounting. |
 | `model/` | `ModelConfig`, `ModelWeights`, `ModelLoader` | `.lmdl` image header/checksum validation and typed views over quantized model tensors. |
-| `kvcache/` | `KVCacheInterface`, `ContiguousKVCache` | Abstract KV cache interface with a contiguous backing implementation. |
-| `backend/` | `ComputeBackendInterface`, `cpu/` (`CPUBackend`, `CPUGemm`, `CPUGemv`, `CPUVectorOps`), `npu/` (`NPUBackend`, `NPUSelfTest`) | Pluggable compute backends for CPU integer reference kernels and NPU execution, plus startup self-test. |
-| `engine/` | `SequenceState`, `AttentionInterface`, `StandardAttention`, `NPUAttention`, `SamplerInterface`, `GreedySampler`, `Transformer`, `InferenceEngine` | Transformer execution engine with explicit `prefill()` (GEMM) and `decode()` (GEMV) paths, pluggable attention and sampling, and sequence state management. |
+| `kvcache/` | `KVCache` | Flat contiguous KV cache with direct `keyRow(layer, pos)` / `valRow(layer, pos)` access. |
+| `backend/` | `CPUKernels`, `Backend`, `npu/NPUSelfTest` | Flat free-function CPU integer kernels (`CPUKernels`), concrete `Backend` switching between NPU v8 and CPU via `useNpu`, and startup NPU self-test. |
+| `engine/` | `Attention`, `GreedySampler`, `Transformer`, `InferenceEngine` | Non-virtual Transformer engine (`InferenceEngine::run(promptTokens, maxNewTokens)`) with explicit `prefill()` (GEMM) and `decode()` (GEMV) paths, concrete `Attention` (NPU v8 FlashAttention + CPU baseline), and `GreedySampler`. |
 | `console/` | `Menu`, `LLMConsole` | Serial interactive menu and `@LLM1` framed UART inference protocol. |
-| `tests/` | `PlatformTest` | On-board cycle counter and platform sanity tests. |
 | `host/` | `HostCheck.cpp`, `FakeNPU.cpp`, `NPUVectorGen.cpp` | Host-compiled verification harness, software NPU model, and RTL simulation vector generator. |
 
 For step-by-step guides on implementing custom KV caches, FlashAttention, hardware accelerators, samplers, or speculative decoding, see **[TUTORIAL.md](TUTORIAL.md)**.
@@ -134,7 +133,7 @@ make -C Platform prog
 ### Build & Run Firmware on FPGA
 
 ```bash
-make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|6|4] [CLS_BITS=8|6|4] [CHAT_TEMPLATE=none|alpaca|chatml] [USE_SOFTWARE_CFU=1] [PROFILE=1]
+make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|6|4] [CLS_BITS=8|6|4] [CHAT_TEMPLATE=none|alpaca|chatml] [USE_NPU=1|0] [PROFILE=1]
 ```
 
 #### Make Flags Reference
@@ -146,7 +145,7 @@ make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|6
 | `CLS_BITS` | `$(WBITS)` | Weight quantization bit-width (`8`, `6`, or `4`) for the final classifier (`lm_head`). For example, `WBITS=4 CLS_BITS=8` (`w4c8`), `WBITS=4 CLS_BITS=6` (`w4c6`), or `WBITS=6 CLS_BITS=6` (`w6c6`). |
 | `CHAT_TEMPLATE` | Auto per model | Prompt template applied by the host console (`none` for TinyStories, `alpaca` for `supra50M`, `chatml` for `smollm2-135M`). |
 | `PROFILE` | `0` | Set `PROFILE=1` (or pass `--profile` to `upload.py`) to display detailed per-op Prefill/Decode cycle tables and NPU counters after generation. Default (`0`) shows only the generated text and compact summary table. |
-| `USE_SOFTWARE_CFU` | `0` | Set `USE_SOFTWARE_CFU=1` to disable `CUSTOM-0` hardware instructions and run strictly on the CPU integer backend. |
+| `USE_NPU` | `1` | Enable NPU v8 acceleration (`1`, default) or run strictly on the pure CPU integer baseline (`0`) using the same bitstream for direct CPU vs. NPU comparison. |
 | `MAX_SEQ` | `1024` | Maximum context length exported when quantizing HuggingFace models via `make -C Platform model`. |
 
 #### Supported Model Presets
@@ -175,12 +174,12 @@ make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=6   # SmolLM2-135M-Ins
 make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=8   # SmolLM2-135M-Instruct (w4c8, ChatML)
 make -C Platform run LLAMA2=smollm2-135M WBITS=6              # SmolLM2-135M-Instruct (w6c6, ChatML)
 make -C Platform run LLAMA2=smollm2-135M                      # SmolLM2-135M-Instruct (int8, ChatML)
-make -C Platform run USE_SOFTWARE_CFU=1                       # CPU integer backend fallback
+make -C Platform run USE_NPU=0                                # Pure CPU integer baseline
 make -C Platform run LLAMA2=15M PROFILE=1                     # Print detailed per-op profiling tables
 ```
 
 - The board must be in the bootloader before each `make run`: run `make -C Platform prog` first, or press **CPU Reset** if the uploader prints `No bootloader yet`.
-- The firmware verifies the NPU at startup with a self-test and falls back to the CPU backend if the NPU is unavailable or built with `USE_SOFTWARE_CFU=1`.
+- The firmware verifies the NPU at startup with a self-test and falls back to the CPU backend if the NPU is unavailable or built with `USE_NPU=0`.
 
 ### Additional Build & Verification Targets
 
@@ -215,8 +214,6 @@ After `make run` opens the serial console, use the following menu options:
 |---|---|
 | `t` | Run fixed-prompt inference (`Once upon a time`) and return to the menu |
 | `i` | Enter interactive inference (`prompt>`, `/exit` to return to menu) |
-| `p` | Cycle counter test |
-| `a` | Platform test |
 | `s` | System info (platform constants, DDR3 range, clock, model region) |
 
 The host terminal supports both SentencePiece (`.model` for TinyStories `260K`/`15M`/`42M`/`110M`) and HuggingFace BPE (`tokenizer.json` for `Supra-50M-Instruct`, `SmolLM2-135M-Instruct`, and other HF models). Each request accepts up to 255 bytes of prompt text and generates up to 128 new tokens (`MAX_NEW_TOKENS`). All reported timings come from the on-chip 64-bit cycle counter (`mcycle`/`mcycleh`), excluding UART transfer time.

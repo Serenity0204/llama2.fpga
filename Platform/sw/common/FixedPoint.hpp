@@ -3,10 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// ============================================================================
-// Fixed-Point Requantization
-// ============================================================================
-// out = floor((x * m + 2^(s - 1)) / 2^s)
+// Fixed-point requantization: floor((x * m + 2^(s - 1)) / 2^s).
 struct Requant
 {
     int32_t m;
@@ -18,9 +15,7 @@ inline int32_t requantize(int32_t x, Requant rq)
     return static_cast<int32_t>((static_cast<int64_t>(x) * rq.m + (int64_t{1} << (rq.s - 1))) >> rq.s);
 }
 
-// ============================================================================
-// Symmetric Saturation Helpers
-// ============================================================================
+// Symmetric saturation helpers.
 inline int8_t sat8(int32_t x)
 {
     if (x > 127) return 127;
@@ -42,9 +37,7 @@ inline int32_t sat32(int64_t x)
     return static_cast<int32_t>(x);
 }
 
-// ============================================================================
-// Integer Square Root (exact floor(sqrt(x)))
-// ============================================================================
+// Exact floor(sqrt(x)).
 inline uint32_t isqrt64(uint64_t x)
 {
     if (x == 0u)
@@ -69,9 +62,7 @@ inline uint32_t isqrt64(uint64_t x)
     return static_cast<uint32_t>(root);
 }
 
-// ============================================================================
-// Fast Bit-Exact Division & Reciprocal Helpers (avoid RV32IM __udivdi3)
-// ============================================================================
+// Bit-exact division/reciprocal helpers (avoid RV32IM __udivdi3).
 inline uint64_t divSmallOddU64(uint64_t q, uint32_t d, uint32_t magic, uint32_t shift)
 {
     auto div32 = [magic, shift](uint32_t v) -> uint32_t {
@@ -186,9 +177,6 @@ inline uint64_t fastRecip47(uint32_t d)
     return detail::fastRecipPow2<47>(d);
 }
 
-// ============================================================================
-// Alignment Utility
-// ============================================================================
 constexpr size_t alignUp(size_t value, size_t alignment)
 {
     return (value + alignment - 1u) & ~(alignment - 1u);

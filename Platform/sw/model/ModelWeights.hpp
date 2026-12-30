@@ -9,9 +9,6 @@
 #include "common/MatrixView.hpp"
 #include "common/Span.hpp"
 
-// ============================================================================
-// QuantMatrix
-// ============================================================================
 // Weight matrix stored as NPU row records (tools/quantize_llama2.py).
 // Row r starts at offset r * recordBytes (multiple of 16 bytes) and holds:
 //   [int32 m, int32 s, 8 zero bytes]            row requantizer
@@ -65,9 +62,6 @@ struct QuantMatrix
     }
 };
 
-// ============================================================================
-// NormWeights & SoftmaxTable
-// ============================================================================
 struct NormWeights
 {
     Span<const Requant> rq;
@@ -78,9 +72,6 @@ struct SoftmaxTable
     Span<const int32_t> exp;
 };
 
-// ============================================================================
-// LayerWeights
-// ============================================================================
 struct LayerWeights
 {
     NormWeights rmsAtt;
@@ -100,9 +91,6 @@ struct LayerWeights
     QuantMatrix w2;
 };
 
-// ============================================================================
-// ModelWeights
-// ============================================================================
 struct ModelWeights
 {
     SoftmaxTable softmax;

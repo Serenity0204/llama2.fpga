@@ -2,11 +2,7 @@
 
 #include <stddef.h>
 
-// ============================================================================
-// UART Hardware Abstraction Layer
-// ============================================================================
-// Wraps the platform UART primitives (runtime/syscalls.c on RV32, stdio on
-// host builds).
+// Platform UART wrapper (runtime/syscalls.c on RV32, stdio on host).
 namespace UART
 {
 

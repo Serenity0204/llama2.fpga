@@ -1,12 +1,5 @@
-// ============================================================================
-// NPUVectorGen.cpp
-// ============================================================================
-// Generates bit-exact golden vectors and command script for Phase 4.2 NPU RTL
-// simulation (Platform/hw/sim/npu_tb.v).
-//
-// Links directly against the real CPU reference implementations:
-//   CPUGemv, CPUGemm, CPUVectorOps, FixedPoint, ModelWeights,
-//   ContiguousKVCache, StandardAttention.
+// Generates bit-exact golden vectors and command script for NPU RTL simulation.
+// Links against CPUKernels, FixedPoint, ModelWeights, KVCache, and Attention.
 //
 // Outputs (into <out_dir>):
 //   ddr_init.hex  : sparse 128-bit word memory image (@<word_idx> + 32 hex)
@@ -22,15 +15,13 @@
 #include <string>
 #include <vector>
 
-#include "backend/cpu/CPUGemm.hpp"
-#include "backend/cpu/CPUGemv.hpp"
-#include "backend/cpu/CPUVectorOps.hpp"
+#include "backend/CPUKernels.hpp"
 #include "common/AlignedBuffer.hpp"
 #include "common/FixedPoint.hpp"
 #include "common/MatrixView.hpp"
 #include "common/Span.hpp"
-#include "engine/StandardAttention.hpp"
-#include "kvcache/ContiguousKVCache.hpp"
+#include "engine/Attention.hpp"
+#include "kvcache/KVCache.hpp"
 #include "model/ModelWeights.hpp"
 
 namespace
@@ -594,13 +585,13 @@ namespace
             std::vector<int8_t> outRef(static_cast<size_t>(nvec) * static_cast<size_t>(rows), 0);
             if (nvec == 1)
             {
-                CPUGemv::gemvOut8(bm.view, xMat[0], Span<int8_t>(outRef.data(), outRef.size()));
+                cpuGemvOut8(bm.view, xMat[0], Span<int8_t>(outRef.data(), outRef.size()));
             }
             else
             {
                 MatrixView<int8_t> outMat(outRef.data(), static_cast<size_t>(nvec), static_cast<size_t>(rows),
                                           static_cast<size_t>(rows));
-                CPUGemm::gemmOut8(bm.view, xMat, outMat);
+                cpuGemmOut8(bm.view, xMat, outMat);
             }
             for (int t = 0; t < nvec; ++t)
             {
@@ -619,13 +610,13 @@ namespace
             std::vector<int16_t> outRef(static_cast<size_t>(nvec) * static_cast<size_t>(rows), 0);
             if (nvec == 1)
             {
-                CPUGemv::gemvOut16(bm.view, xMat[0], Span<int16_t>(outRef.data(), outRef.size()));
+                cpuGemvOut16(bm.view, xMat[0], Span<int16_t>(outRef.data(), outRef.size()));
             }
             else
             {
                 MatrixView<int16_t> outMat(outRef.data(), static_cast<size_t>(nvec), static_cast<size_t>(rows),
                                            static_cast<size_t>(rows));
-                CPUGemm::gemmOut16(bm.view, xMat, outMat);
+                cpuGemmOut16(bm.view, xMat, outMat);
             }
             for (int t = 0; t < nvec; ++t)
             {
@@ -661,13 +652,13 @@ namespace
 
             if (nvec == 1)
             {
-                CPUGemv::gemvResidual(bm.view, xMat[0], Span<int16_t>(accRef.data(), accRef.size()));
+                cpuGemvResidual(bm.view, xMat[0], Span<int16_t>(accRef.data(), accRef.size()));
             }
             else
             {
                 MatrixView<int16_t> accMat(accRef.data(), static_cast<size_t>(nvec), static_cast<size_t>(rows),
                                            static_cast<size_t>(rows));
-                CPUGemm::gemmResidual(bm.view, xMat, accMat);
+                cpuGemmResidual(bm.view, xMat, accMat);
             }
             for (int t = 0; t < nvec; ++t)
             {
@@ -686,14 +677,14 @@ namespace
             std::vector<int32_t> outRef(static_cast<size_t>(totElems), 0);
             if (nvec == 1)
             {
-                CPUGemv::gemvOut32(bm.view, xMat[0], Span<int32_t>(outRef.data(), outRef.size()));
+                cpuGemvOut32(bm.view, xMat[0], Span<int32_t>(outRef.data(), outRef.size()));
                 memcpy(ddrOutExp.data(), outRef.data(), totElems * 4u);
             }
             else
             {
                 MatrixView<int32_t> outMat(outRef.data(), static_cast<size_t>(nvec), static_cast<size_t>(rows),
                                            static_cast<size_t>(rows));
-                CPUGemm::gemmOut32(bm.view, xMat, outMat);
+                cpuGemmOut32(bm.view, xMat, outMat);
                 // NPU Out32 writes row-major [row * nvec + j]
                 for (int r = 0; r < rows; ++r)
                 {
@@ -718,14 +709,14 @@ namespace
                 int bestR = 0;
                 if (nvec == 1)
                 {
-                    bestR = CPUGemv::gemvArgmax(bm.view, xMat[0]);
+                    bestR = cpuGemvArgmax(bm.view, xMat[0]);
                 }
                 else
                 {
                     int32_t bestV = 0;
                     for (int r = 0; r < rows; ++r)
                     {
-                        const int32_t v = requantize(CPUGemv::rowDot(bm.view, r, xMat[static_cast<size_t>(t)]),
+                        const int32_t v = requantize(cpuRowDot(bm.view, r, xMat[static_cast<size_t>(t)]),
                                                      bm.view.rowRequant(r));
                         if (r == 0 || v > bestV)
                         {
@@ -788,15 +779,13 @@ namespace
             keys[static_cast<size_t>(i)] = extremeVals ? static_cast<int8_t>((i & 2) ? -128 : 127) : rng.nextI8();
         }
 
-        // Golden reference using exact StandardAttention dot-product semantics
-        // Also cross-check through ContiguousKVCache setup
-        ContiguousKVCache kvCache(1, blockLen, kvDim);
-        kvCache.allocate(0, blockLen);
+        KVCache kvCache;
+        kvCache.init(1, blockLen, kvDim);
         MatrixView<const int8_t> kMat(keys.data(), static_cast<size_t>(blockLen), static_cast<size_t>(kvDim),
                                       static_cast<size_t>(kvDim));
         MatrixView<const int8_t> vMat(values.data(), static_cast<size_t>(blockLen), static_cast<size_t>(kvDim),
                                       static_cast<size_t>(kvDim));
-        kvCache.appendBatch(0, 0, 0, kMat, vMat);
+        kvCache.appendBatch(0, 0, kMat, vMat);
 
         const uint32_t scoresBytes = static_cast<uint32_t>(blockLen * scoreRowInts * 4);
         std::vector<uint8_t> expScores(scoresBytes, 0u);
@@ -807,7 +796,7 @@ namespace
                 const int qOff = h * headSize;
                 const int kOff = (h / kvMul) * headSize;
                 const Span<const int8_t> qHead(q.data() + qOff, static_cast<size_t>(headSize));
-                const Span<const int8_t> kHead = kvCache.getRawKeys(0)[static_cast<size_t>(t)].subspan(
+                const Span<const int8_t> kHead = kvCache.keys(0)[static_cast<size_t>(t)].subspan(
                     static_cast<size_t>(kOff), static_cast<size_t>(headSize));
                 int32_t sum = 0;
                 for (int d = 0; d < headSize; ++d)
@@ -864,7 +853,7 @@ namespace
             }
         }
 
-        // Golden single-shot accumulation matching StandardAttention::valueBlockVisitor
+        // Golden single-shot accumulation matching Attention::decodeCpu
         std::vector<int32_t> accRef(static_cast<size_t>(dim), 0);
         for (int h = 0; h < numHeads; ++h)
         {
@@ -1821,7 +1810,7 @@ namespace
             std::vector<int8_t> outRef(8u * 16u, 0);
             MatrixView<const int8_t> xMat(xHi.data(), 8u, 64u, 64u);
             MatrixView<int8_t> oMat(outRef.data(), 8u, 16u, 16u);
-            CPUGemm::gemmOut8(mHi.view, xMat, oMat);
+            cpuGemmOut8(mHi.view, xMat, oMat);
             sb.writeArg(kF3Linear, 0u, static_cast<uint64_t>(wDdr));
             sb.writeArg(kF3Linear, 1u, (64ull << 32) | 16ull);
             sb.writeArg(kF3Linear, 2u, (16ull << 48) | (0xE000ull << 32) | (64ull << 16) | 0xC000ull);
@@ -1881,8 +1870,8 @@ namespace
             sb.loadBytesToAct(0x9100u, reinterpret_cast<const uint8_t*>(xB.data()), 32u);
 
             std::vector<int8_t> refA(8), refB(8);
-            CPUGemv::gemvOut8(mA.view, Span<const int8_t>(xA.data(), 32u), Span<int8_t>(refA.data(), 8u));
-            CPUGemv::gemvOut8(mB.view, Span<const int8_t>(xB.data(), 32u), Span<int8_t>(refB.data(), 8u));
+            cpuGemvOut8(mA.view, Span<const int8_t>(xA.data(), 32u), Span<int8_t>(refA.data(), 8u));
+            cpuGemvOut8(mB.view, Span<const int8_t>(xB.data(), 32u), Span<int8_t>(refB.data(), 8u));
 
             // Write args for A and enqueue ASYNC
             sb.writeArg(kF3Linear, 0u, static_cast<uint64_t>(wA));
@@ -1943,7 +1932,7 @@ namespace
             if (isInt32)
             {
                 memcpy(xBytes.data(), xIn.data(), xRawBytes);
-                CPUVectorOps::rmsNorm32(Span<const int32_t>(xIn.data(), sz), nw, eps,
+                cpuRmsNorm32(Span<const int32_t>(xIn.data(), sz), nw, eps,
                                         Span<int8_t>(refOut.data(), sz));
             }
             else
@@ -1951,7 +1940,7 @@ namespace
                 std::vector<int16_t> x16(sz);
                 for (uint32_t i = 0; i < sz; ++i) x16[i] = static_cast<int16_t>(xIn[i]);
                 memcpy(xBytes.data(), x16.data(), xRawBytes);
-                CPUVectorOps::rmsNorm(Span<const int16_t>(x16.data(), sz), nw, eps,
+                cpuRmsNorm(Span<const int16_t>(x16.data(), sz), nw, eps,
                                       Span<int8_t>(refOut.data(), sz));
             }
 
@@ -2038,7 +2027,7 @@ namespace
             for (uint32_t i = 0; i < headSize; ++i) cs[i] = static_cast<int16_t>(rng.range(-16384, 16384));
             const Requant rq = {rng.range(200, 4000), rng.range(16, 22)};
             std::vector<int8_t> refOut(dim, 0);
-            CPUVectorOps::ropeRotate(Span<const int16_t>(in.data(), dim),
+            cpuRopeRotate(Span<const int16_t>(in.data(), dim),
                                      Span<const int16_t>(cs.data(), headSize), static_cast<int>(headSize), rq,
                                      Span<int8_t>(refOut.data(), dim));
 
@@ -2081,7 +2070,7 @@ namespace
                     h3[i] = rng.nextI8();
                 }
                 const Requant rq = {rng.range(500, 5000), rng.range(12, 20)};
-                CPUVectorOps::swiglu(Span<const int8_t>(h1.data(), sz), Span<const int8_t>(h3.data(), sz),
+                cpuSwiglu(Span<const int8_t>(h1.data(), sz), Span<const int8_t>(h3.data(), sz),
                                      Span<const int16_t>(lut.data(), 256u), rq, Span<int8_t>(refOut.data(), sz));
 
                 const uint32_t vAl = ceil16(sz);
@@ -2130,7 +2119,7 @@ namespace
                     h3[i] = static_cast<int16_t>(rng.range(-h3Amp, h3Amp));
                 }
                 const Requant rq = {rqM, rqS};
-                const int hpShiftK = CPUVectorOps::swiglu16Dyn(
+                const int hpShiftK = cpuSwiglu16Dyn(
                     Span<const int16_t>(h1.data(), sz), Span<const int16_t>(h3.data(), sz),
                     Span<const int16_t>(lut257.data(), 257u), rq, Span<int32_t>(tmp.data(), sz),
                     Span<int8_t>(refOut.data(), sz));
@@ -2237,7 +2226,7 @@ namespace
                     in[i] = rng.range(-500000, 500000);
             }
             const Requant rq = {1024, 15};
-            CPUVectorOps::requantizeAll(Span<const int32_t>(in.data(), sz), rq, Span<int8_t>(ref.data(), sz));
+            cpuRequantizeAll(Span<const int32_t>(in.data(), sz), rq, Span<int8_t>(ref.data(), sz));
             const uint32_t outAl = ceil16(sz);
             std::vector<uint8_t> outInit(outAl, static_cast<uint8_t>(kSentinelAct));
             std::vector<uint8_t> outExp = outInit;
@@ -2261,10 +2250,10 @@ namespace
             std::vector<int8_t> mid8(sz);
             for (uint32_t i = 0; i < sz; ++i) in32[i] = rng.range(-10000, 10000);
             const Requant rq = {1024, 15};
-            CPUVectorOps::requantizeAll(Span<const int32_t>(in32.data(), sz), rq, Span<int8_t>(mid8.data(), sz));
+            cpuRequantizeAll(Span<const int32_t>(in32.data(), sz), rq, Span<int8_t>(mid8.data(), sz));
             auto m = buildQuantMatrix(8, 32, false, 0, rng);
             std::vector<int8_t> refOut(8);
-            CPUGemv::gemvOut8(m.view, Span<const int8_t>(mid8.data(), sz), Span<int8_t>(refOut.data(), 8));
+            cpuGemvOut8(m.view, Span<const int8_t>(mid8.data(), sz), Span<int8_t>(refOut.data(), 8));
             const uint32_t wDdr = sb.alloc(static_cast<uint32_t>(m.raw.size()));
             sb.writeDdr(wDdr, m.raw.data(), static_cast<uint32_t>(m.raw.size()));
             sb.loadBytesToAct(0x0000u, reinterpret_cast<const uint8_t*>(in32.data()), sz * 4u);
@@ -2345,13 +2334,13 @@ namespace
             std::vector<int32_t> deltaRef(static_cast<size_t>(nvec) * static_cast<size_t>(rows), 0);
             if (nvec == 1)
             {
-                CPUGemv::gemvOut32(bm.view, xMat[0], Span<int32_t>(deltaRef.data(), deltaRef.size()));
+                cpuGemvOut32(bm.view, xMat[0], Span<int32_t>(deltaRef.data(), deltaRef.size()));
             }
             else
             {
                 MatrixView<int32_t> dMat(deltaRef.data(), static_cast<size_t>(nvec), static_cast<size_t>(rows),
                                          static_cast<size_t>(rows));
-                CPUGemm::gemmOut32(bm.view, xMat, dMat);
+                cpuGemmOut32(bm.view, xMat, dMat);
             }
 
             for (int t = 0; t < nvec; ++t)
@@ -2551,7 +2540,7 @@ namespace
             sb.writeDdr(wDdr, m.raw.data(), static_cast<uint32_t>(m.raw.size()));
             sb.loadBytesToAct(0x10000u, reinterpret_cast<const uint8_t*>(x.data()), 128u);
             std::vector<int8_t> ref(16);
-            CPUGemm::gemmOut8(m.view, MatrixView<const int8_t>(x.data(), 2, 64, 64),
+            cpuGemmOut8(m.view, MatrixView<const int8_t>(x.data(), 2, 64, 64),
                               MatrixView<int8_t>(ref.data(), 2, 8, 8));
             std::vector<uint8_t> expOut(32, static_cast<uint8_t>(kSentinelAct));
             memcpy(expOut.data(), ref.data(), 8);
@@ -2676,7 +2665,7 @@ namespace
             std::vector<int32_t> deltaRef(static_cast<size_t>(nvec * rows));
             MatrixView<const int8_t> xMat(x.data(), static_cast<size_t>(nvec), cols, cols);
             MatrixView<int32_t> dMat(deltaRef.data(), static_cast<size_t>(nvec), rows, rows);
-            CPUGemm::gemmOut32(m.view, xMat, dMat);
+            cpuGemmOut32(m.view, xMat, dMat);
 
             std::vector<uint8_t> preBuf(static_cast<size_t>(nvec) * outStride, static_cast<uint8_t>(kSentinelAct));
             std::vector<uint8_t> expBuf = preBuf;
@@ -2746,14 +2735,14 @@ namespace
                     std::vector<int32_t> x(sz);
                     for (uint32_t i = 0; i < sz; ++i) x[i] = rng.range(-500000, 500000);
                     memcpy(&xBuf[static_cast<size_t>(t) * xStride], x.data(), sz * 4u);
-                    CPUVectorOps::rmsNorm32(Span<const int32_t>(x.data(), sz), nw, 1024, Span<int8_t>(ref.data(), sz));
+                    cpuRmsNorm32(Span<const int32_t>(x.data(), sz), nw, 1024, Span<int8_t>(ref.data(), sz));
                 }
                 else
                 {
                     std::vector<int16_t> x(sz);
                     for (uint32_t i = 0; i < sz; ++i) x[i] = static_cast<int16_t>(rng.range(-15000, 15000));
                     memcpy(&xBuf[static_cast<size_t>(t) * xStride], x.data(), sz * 2u);
-                    CPUVectorOps::rmsNorm(Span<const int16_t>(x.data(), sz), nw, 1024, Span<int8_t>(ref.data(), sz));
+                    cpuRmsNorm(Span<const int16_t>(x.data(), sz), nw, 1024, Span<int8_t>(ref.data(), sz));
                 }
                 memcpy(&oExp[static_cast<size_t>(t) * oStride], ref.data(), sz);
             }
@@ -2784,7 +2773,7 @@ namespace
                 std::vector<int8_t> ref(dim);
                 for (uint32_t i = 0; i < dim; ++i) in[i] = static_cast<int16_t>(rng.range(-12000, 12000));
                 for (uint32_t i = 0; i < hs; ++i) cs[i] = static_cast<int16_t>(rng.range(-16000, 16000));
-                CPUVectorOps::ropeRotate(Span<const int16_t>(in.data(), dim), Span<const int16_t>(cs.data(), hs), hs, rq,
+                cpuRopeRotate(Span<const int16_t>(in.data(), dim), Span<const int16_t>(cs.data(), hs), hs, rq,
                                          Span<int8_t>(ref.data(), dim));
                 memcpy(&inBuf[t * iStride], in.data(), dim * 2u);
                 memcpy(&csBuf[t * csStride], cs.data(), hs * 2u);
@@ -2824,7 +2813,7 @@ namespace
                     a[i] = rng.nextI8();
                     b[i] = rng.nextI8();
                 }
-                CPUVectorOps::swiglu(Span<const int8_t>(a.data(), sz), Span<const int8_t>(b.data(), sz),
+                cpuSwiglu(Span<const int8_t>(a.data(), sz), Span<const int8_t>(b.data(), sz),
                                      Span<const int16_t>(lut.data(), 256u), rq, Span<int8_t>(ref.data(), sz));
                 memcpy(&h1[t * vStride], a.data(), sz);
                 memcpy(&h3[t * vStride], b.data(), sz);
@@ -2866,7 +2855,7 @@ namespace
                     a[i] = static_cast<int16_t>(rng.range(-scale, scale));
                     b[i] = static_cast<int16_t>(rng.range(-scale, scale));
                 }
-                ks[t] = CPUVectorOps::swiglu16Dyn(Span<const int16_t>(a.data(), sz), Span<const int16_t>(b.data(), sz),
+                ks[t] = cpuSwiglu16Dyn(Span<const int16_t>(a.data(), sz), Span<const int16_t>(b.data(), sz),
                                                   Span<const int16_t>(lut.data(), 257u), rq,
                                                   Span<int32_t>(tmp32.data(), sz), Span<int8_t>(ref.data(), sz));
                 memcpy(&h1[t * inStride], a.data(), sz * 2u);
@@ -2920,7 +2909,7 @@ namespace
                 std::vector<int32_t> iv(rsz);
                 std::vector<int8_t> ov(rsz);
                 for (uint32_t i = 0; i < rsz; ++i) iv[i] = rng.range(-500000, 500000);
-                CPUVectorOps::requantizeAll(Span<const int32_t>(iv.data(), rsz), rq, Span<int8_t>(ov.data(), rsz));
+                cpuRequantizeAll(Span<const int32_t>(iv.data(), rsz), rq, Span<int8_t>(ov.data(), rsz));
                 memcpy(&rIn[t * rst0], iv.data(), rst0);
                 memcpy(&rExp[t * rst1], ov.data(), rst1);
             }
@@ -2947,13 +2936,13 @@ namespace
             if (isInt32)
             {
                 std::vector<int32_t> ref(dim);
-                CPUVectorOps::embed32(Span<const int8_t>(row.data(), dim), rq, Span<int32_t>(ref.data(), dim));
+                cpuEmbed32(Span<const int8_t>(row.data(), dim), rq, Span<int32_t>(ref.data(), dim));
                 memcpy(exp.data(), ref.data(), outRaw);
             }
             else
             {
                 std::vector<int16_t> ref(dim);
-                CPUVectorOps::embed(Span<const int8_t>(row.data(), dim), rq, Span<int16_t>(ref.data(), dim));
+                cpuEmbed(Span<const int8_t>(row.data(), dim), rq, Span<int16_t>(ref.data(), dim));
                 memcpy(exp.data(), ref.data(), outRaw);
             }
             sb.loadBytesToAct(outAct, init.data(), outAl);

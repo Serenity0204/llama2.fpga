@@ -1,30 +1,36 @@
 #pragma once
 
-#include <stdint.h>
-
-#include "common/AlignedBuffer.hpp"
+#include "backend/Backend.hpp"
 #include "common/Span.hpp"
-#include "engine/SamplerInterface.hpp"
+#include "common/Types.hpp"
+#include "engine/Attention.hpp"
+#include "engine/GreedySampler.hpp"
 #include "engine/Transformer.hpp"
-#include "kvcache/KVCacheInterface.hpp"
+#include "kvcache/KVCache.hpp"
+#include "model/ModelConfig.hpp"
+#include "model/ModelWeights.hpp"
 
-using TokenCallback = void (*)(int token, void* userData);
-
-// ============================================================================
-// InferenceEngine
-// ============================================================================
-// Coordinates prompt validation, KV-cache lifetime, prefill (GEMM), and
-// autoregressive decode (GEMV).
 class InferenceEngine
 {
 public:
-    InferenceEngine(Transformer* transformerPtr, KVCacheInterface* kvCachePtr, SamplerInterface* samplerPtr);
+    bool init(const ModelConfig& config, const ModelWeights& weights, bool useNpu);
+    void setTokenCallback(TokenCallback cb, void* userData);
 
-    int generate(Span<const int> promptTokens, int maxNewTokens, TokenCallback onToken, void* userData);
+    // Prefill -> KV cache -> autoregressive decode.
+    int run(Span<const int> promptTokens, int maxNewTokens);
+
+    const char* backendName() const { return this->backend.name(); }
+    bool usingNpu() const { return this->backend.usesNpu(); }
+
+    Transformer& getTransformer() { return this->transformer; }
+    KVCache& getKVCache() { return this->kvCache; }
 
 private:
-    Transformer* transformer;
-    KVCacheInterface* kvCache;
-    SamplerInterface* sampler;
-    AlignedBuffer<int32_t> logitsBuf;
+    Backend backend;
+    KVCache kvCache;
+    Attention attention;
+    GreedySampler sampler;
+    Transformer transformer;
+    TokenCallback tokenCb = nullptr;
+    void* tokenUserData = nullptr;
 };

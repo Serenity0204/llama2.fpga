@@ -6,9 +6,6 @@
 #include "model/ModelConfig.hpp"
 #include "model/ModelWeights.hpp"
 
-// ============================================================================
-// ModelImage
-// ============================================================================
 // Validated LMDL container header + LQI8 payload slice.
 struct ModelImage
 {
@@ -16,9 +13,6 @@ struct ModelImage
     char name[17];
 };
 
-// ============================================================================
-// ModelLoader
-// ============================================================================
 class ModelLoader
 {
 public:

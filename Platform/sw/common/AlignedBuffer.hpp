@@ -11,13 +11,8 @@
 #include "common/Span.hpp"
 #include "common/Types.hpp"
 
-// ============================================================================
-// AlignedBuffer<T>
-// ============================================================================
-// RAII heap buffer aligned and zero-padded to CACHE_LINE_BYTES (32 bytes),
-// which satisfies both 16-byte DMA alignment and 32-byte D-cache line
-// isolation so cache clean/invalidate never aliases neighboring allocations.
-// Move-only so ownership transfers cleanly without accidental copies.
+// Move-only heap buffer aligned and zero-padded to CACHE_LINE_BYTES (32 B) for
+// 16 B DMA alignment and D-cache line isolation.
 template <typename T>
 class AlignedBuffer
 {

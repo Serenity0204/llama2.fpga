@@ -4,10 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "backend/cpu/CPUGemm.hpp"
-#include "backend/cpu/CPUGemv.hpp"
-#include "backend/cpu/CPUVectorOps.hpp"
-#include "backend/npu/NPUBackend.hpp"
+#include "backend/Backend.hpp"
+#include "backend/CPUKernels.hpp"
 #include "common/AlignedBuffer.hpp"
 #include "common/FixedPoint.hpp"
 #include "common/MatrixView.hpp"
@@ -76,7 +74,7 @@ namespace
         return true;
     }
 
-    bool testLinearInt8(NPUBackend& npu)
+    bool testLinearInt8(Backend& npu)
     {
         constexpr int ROWS = 6;
         constexpr int COLS = 32;
@@ -115,7 +113,7 @@ namespace
         AlignedBuffer<int8_t> got8(ROWS);
         AlignedBuffer<int8_t> ref8(ROWS);
         npu.gemvOut8(w, x.asSpan().subspan(0u, COLS), got8.asSpan());
-        CPUGemv::gemvOut8(w, x.asSpan().subspan(0u, COLS), ref8.asSpan());
+        cpuGemvOut8(w, x.asSpan().subspan(0u, COLS), ref8.asSpan());
         if (memcmp(got8.data(), ref8.data(), ROWS) != 0)
         {
             return fail("int8 gemvOut8 mismatch");
@@ -124,7 +122,7 @@ namespace
         AlignedBuffer<int16_t> got16(ROWS);
         AlignedBuffer<int16_t> ref16(ROWS);
         npu.gemvOut16(w, x.asSpan().subspan(0u, COLS), got16.asSpan());
-        CPUGemv::gemvOut16(w, x.asSpan().subspan(0u, COLS), ref16.asSpan());
+        cpuGemvOut16(w, x.asSpan().subspan(0u, COLS), ref16.asSpan());
         if (memcmp(got16.data(), ref16.data(), ROWS * sizeof(int16_t)) != 0)
         {
             return fail("int8 gemvOut16 mismatch");
@@ -136,7 +134,7 @@ namespace
             ref16[static_cast<size_t>(r)] = got16[static_cast<size_t>(r)];
         }
         npu.gemvResidual(w, x.asSpan().subspan(0u, COLS), got16.asSpan());
-        CPUGemv::gemvResidual(w, x.asSpan().subspan(0u, COLS), ref16.asSpan());
+        cpuGemvResidual(w, x.asSpan().subspan(0u, COLS), ref16.asSpan());
         if (memcmp(got16.data(), ref16.data(), ROWS * sizeof(int16_t)) != 0)
         {
             return fail("int8 gemvResidual mismatch");
@@ -145,13 +143,13 @@ namespace
         AlignedBuffer<int32_t> got32(ROWS);
         AlignedBuffer<int32_t> ref32(ROWS);
         npu.gemvOut32(w, x.asSpan().subspan(0u, COLS), got32.asSpan());
-        CPUGemv::gemvOut32(w, x.asSpan().subspan(0u, COLS), ref32.asSpan());
+        cpuGemvOut32(w, x.asSpan().subspan(0u, COLS), ref32.asSpan());
         if (memcmp(got32.data(), ref32.data(), ROWS * sizeof(int32_t)) != 0)
         {
             return fail("int8 gemvOut32 mismatch");
         }
 
-        if (npu.gemvArgmax(w, x.asSpan().subspan(0u, COLS)) != CPUGemv::gemvArgmax(w, x.asSpan().subspan(0u, COLS)))
+        if (npu.gemvArgmax(w, x.asSpan().subspan(0u, COLS)) != cpuGemvArgmax(w, x.asSpan().subspan(0u, COLS)))
         {
             return fail("int8 gemvArgmax mismatch");
         }
@@ -161,7 +159,7 @@ namespace
         AlignedBuffer<int8_t> g8(2u * ROWS);
         AlignedBuffer<int8_t> r8(2u * ROWS);
         npu.gemmOut8(w, xMat, g8.asMatrix(2u, ROWS));
-        CPUGemm::gemmOut8(w, xMat, r8.asMatrix(2u, ROWS));
+        cpuGemmOut8(w, xMat, r8.asMatrix(2u, ROWS));
         if (memcmp(g8.data(), r8.data(), 2u * ROWS) != 0)
         {
             return fail("int8 gemmOut8 (nvec=2) mismatch");
@@ -170,7 +168,7 @@ namespace
         AlignedBuffer<int32_t> g32(2u * ROWS);
         AlignedBuffer<int32_t> r32(2u * ROWS);
         npu.gemmOut32(w, xMat, g32.asMatrix(2u, ROWS));
-        CPUGemm::gemmOut32(w, xMat, r32.asMatrix(2u, ROWS));
+        cpuGemmOut32(w, xMat, r32.asMatrix(2u, ROWS));
         if (memcmp(g32.data(), r32.data(), 2u * ROWS * sizeof(int32_t)) != 0)
         {
             return fail("int8 gemmOut32 (nvec=2) mismatch");
@@ -179,7 +177,7 @@ namespace
         return true;
     }
 
-    bool testLinearInt4(NPUBackend& npu)
+    bool testLinearInt4(Backend& npu)
     {
         constexpr int ROWS = 4;
         constexpr int COLS = 64;
@@ -224,7 +222,7 @@ namespace
         AlignedBuffer<int32_t> g32(2u * ROWS);
         AlignedBuffer<int32_t> r32(2u * ROWS);
         npu.gemmOut32(w, x.asMatrix(2u, COLS), g32.asMatrix(2u, ROWS));
-        CPUGemm::gemmOut32(w, x.asMatrix(2u, COLS), r32.asMatrix(2u, ROWS));
+        cpuGemmOut32(w, x.asMatrix(2u, COLS), r32.asMatrix(2u, ROWS));
         if (memcmp(g32.data(), r32.data(), 2u * ROWS * sizeof(int32_t)) != 0)
         {
             return fail("int4 gemmOut32 (nvec=2) mismatch");
@@ -353,7 +351,7 @@ namespace
         return true;
     }
 
-    bool testV6Nvec8AndAsync(NPUBackend& npu)
+    bool testV6Nvec8AndAsync(Backend& npu)
     {
         constexpr int NVEC = 8;
         constexpr int ROWS = 6;
@@ -393,7 +391,7 @@ namespace
         AlignedBuffer<int8_t> got8(static_cast<size_t>(NVEC * ROWS));
         AlignedBuffer<int8_t> ref8(static_cast<size_t>(NVEC * ROWS));
         npu.gemmOut8(w, x.asMatrix(NVEC, COLS), got8.asMatrix(NVEC, ROWS));
-        CPUGemm::gemmOut8(w, x.asMatrix(NVEC, COLS), ref8.asMatrix(NVEC, ROWS));
+        cpuGemmOut8(w, x.asMatrix(NVEC, COLS), ref8.asMatrix(NVEC, ROWS));
         if (memcmp(got8.data(), ref8.data(), static_cast<size_t>(NVEC * ROWS)) != 0)
         {
             return fail("v6 int8 gemmOut8 (nvec=8) mismatch");
@@ -431,7 +429,7 @@ namespace
         return true;
     }
 
-    bool testV6VecUnit(NPUBackend& npu)
+    bool testV6VecUnit(Backend& npu)
     {
         // 1. VEC_RMSNORM (int16 & int32 HDR)
         constexpr int NRM_SZ = 64;
@@ -448,13 +446,13 @@ namespace
         }
         NormWeights nw = {nrmRq.asSpan()};
         npu.rmsNorm(x16.asSpan(), nw, 1024, got8.asSpan());
-        CPUVectorOps::rmsNorm(x16.asSpan(), nw, 1024, ref8.asSpan());
+        cpuRmsNorm(x16.asSpan(), nw, 1024, ref8.asSpan());
         if (memcmp(got8.data(), ref8.data(), NRM_SZ) != 0)
         {
             return fail("v6 VEC_RMSNORM (int16) mismatch");
         }
         npu.rmsNorm32(x32.asSpan(), nw, 1024, got8.asSpan());
-        CPUVectorOps::rmsNorm32(x32.asSpan(), nw, 1024, ref8.asSpan());
+        cpuRmsNorm32(x32.asSpan(), nw, 1024, ref8.asSpan());
         if (memcmp(got8.data(), ref8.data(), NRM_SZ) != 0)
         {
             return fail("v6 VEC_RMSNORM (int32 HDR) mismatch");
@@ -470,7 +468,7 @@ namespace
         }
         const Requant ropeRq = {1024, 18};
         npu.ropeRotate(x16.asSpan(), cs.asSpan(), ROPE_HS, ropeRq, got8.asSpan());
-        CPUVectorOps::ropeRotate(x16.asSpan(), cs.asSpan(), ROPE_HS, ropeRq, ref8.asSpan());
+        cpuRopeRotate(x16.asSpan(), cs.asSpan(), ROPE_HS, ropeRq, ref8.asSpan());
         if (memcmp(got8.data(), ref8.data(), NRM_SZ) != 0)
         {
             return fail("v6 VEC_ROPE mismatch");
@@ -494,7 +492,7 @@ namespace
         }
         const Requant swRq = {1500, 16};
         npu.swiglu(h1_8.asSpan(), h3_8.asSpan(), lut257.asSpan().subspan(0u, 256u), swRq, swGot.asSpan());
-        CPUVectorOps::swiglu(h1_8.asSpan(), h3_8.asSpan(), lut257.asSpan().subspan(0u, 256u), swRq, swRef.asSpan());
+        cpuSwiglu(h1_8.asSpan(), h3_8.asSpan(), lut257.asSpan().subspan(0u, 256u), swRq, swRef.asSpan());
         if (memcmp(swGot.data(), swRef.data(), SW_SZ) != 0)
         {
             return fail("v6 VEC_SWIGLU8 mismatch");
@@ -512,8 +510,8 @@ namespace
         const Requant sw16Rq = {1200, 20};
         const int gotK = npu.swiglu16Dyn(h1_16.asSpan(), h3_16.asSpan(), lut257.asSpan().subspan(0u, 257u), sw16Rq,
                                          tmp32.asSpan(), swGot.asSpan());
-        const int refK = CPUVectorOps::swiglu16Dyn(h1_16.asSpan(), h3_16.asSpan(), lut257.asSpan().subspan(0u, 257u),
-                                                   sw16Rq, tmp32.asSpan(), swRef.asSpan());
+        const int refK = cpuSwiglu16Dyn(h1_16.asSpan(), h3_16.asSpan(), lut257.asSpan().subspan(0u, 257u), sw16Rq,
+                                        tmp32.asSpan(), swRef.asSpan());
         if (gotK != refK || memcmp(swGot.data(), swRef.data(), SW_SZ) != 0)
         {
             return fail("v6 VEC_SWIGLU16_DYN mismatch");
@@ -570,7 +568,7 @@ namespace
             return fail("v6 VEC_REQUANT exec failed");
         }
         CacheOps::invalidateRange(rqGot.data(), RA_SZ);
-        CPUVectorOps::requantizeAll(raD.asSpan(), rqCfg, rqRef.asSpan());
+        cpuRequantizeAll(raD.asSpan(), rqCfg, rqRef.asSpan());
         if (memcmp(rqGot.data(), rqRef.data(), RA_SZ) != 0)
         {
             return fail("v6 VEC_REQUANT mismatch");
@@ -805,7 +803,7 @@ namespace
             return fail("v8 VEC_EMBED failed");
         }
         CacheOps::invalidateRange(embGot.data(), DIM * sizeof(int32_t));
-        CPUVectorOps::embed32(embRow.asSpan(), embRq, embRef.asSpan());
+        cpuEmbed32(embRow.asSpan(), embRq, embRef.asSpan());
         if (memcmp(embGot.data(), embRef.data(), DIM * sizeof(int32_t)) != 0)
         {
             return fail("v8 VEC_EMBED int32 mismatch");
@@ -942,25 +940,14 @@ namespace
 
 bool NPUSelfTest::run()
 {
-    NPUBackend npu;
-    if (!testScalarAndDma() || !testLinearInt8(npu) || !testLinearInt4(npu) || !testAttentionGqa())
+    Backend npu;
+    npu.setUseNpu(true);
+    if (!testScalarAndDma() || !testLinearInt8(npu) || !testLinearInt4(npu) || !testAttentionGqa() ||
+        !testV6Nvec8AndAsync(npu) || !testV6VecUnit(npu) || !testV6AttnFlash() || !testV8Features())
     {
         return false;
     }
 
-    const bool v6 = NPUDriver::isV6();
-    const bool v7 = NPUDriver::isV7();
-    const bool v8 = NPUDriver::isV8();
-    if (v6 && (!testV6Nvec8AndAsync(npu) || !testV6VecUnit(npu) || !testV6AttnFlash()))
-    {
-        return false;
-    }
-    if (v8 && !testV8Features())
-    {
-        return false;
-    }
-
-    printf("[NPU] self-test passed (%s, NVEC=%d, ACT=%d KiB)\n",
-           v8 ? "v8" : (v7 ? "v7" : (v6 ? "v6" : "v5")), NPUDriver::maxVectors(), NPUDriver::actBytes() / 1024);
+    printf("[NPU] self-test passed (v8, NVEC=%d, ACT=%d KiB)\n", NPUDriver::maxVectors(), NPUDriver::actBytes() / 1024);
     return true;
 }

@@ -2,70 +2,49 @@
 
 #include <stdint.h>
 
-#include "backend/ComputeBackendInterface.hpp"
+#include "backend/Backend.hpp"
 #include "common/AlignedBuffer.hpp"
 #include "common/MatrixView.hpp"
 #include "common/Span.hpp"
-#include "engine/AttentionInterface.hpp"
-#include "engine/SamplerInterface.hpp"
-#include "engine/SequenceState.hpp"
-#include "kvcache/KVCacheInterface.hpp"
+#include "engine/Attention.hpp"
+#include "kvcache/KVCache.hpp"
 #include "model/ModelConfig.hpp"
 #include "model/ModelWeights.hpp"
 
-// ============================================================================
-// Transformer
-// ============================================================================
-// Orchestrates quantized Llama-2 prefill (tiled GEMM) and decode (GEMV)
-// through pluggable backend, attention, and KV-cache interfaces.
+// Quantized Llama-2 prefill (tiled GEMM) and decode (GEMV / SRAM-resident NPU v8).
 class Transformer
 {
 public:
     static constexpr int PREFILL_TILE_TOKENS = 8;
 
-    Transformer();
+    Transformer() = default;
 
-    void load(Span<const uint8_t> payload, ComputeBackendInterface* backendPtr, AttentionInterface* attentionPtr,
-              KVCacheInterface* kvCachePtr);
+    void load(const ModelConfig& cfg, const ModelWeights& w, Backend* backendPtr, Attention* attentionPtr,
+              KVCache* kvCachePtr);
 
-    // Runs tiled GEMM prefill over `promptTokens`, storing K/V in `kvCache`,
-    // advancing `seq`, and writing logits for the last prompt token.
-    void prefill(Span<const int> promptTokens, SequenceState& seq, Span<int32_t> lastLogitsOut);
+    void prefill(Span<const int> promptTokens, int& pos, Span<int32_t> lastLogitsOut);
+    int prefillNextToken(Span<const int> promptTokens, int& pos);
+    void forwardBatch(Span<const int> tokens, int& pos, MatrixView<int32_t> logitsOut);
+    void decode(int token, int& pos, Span<int32_t> logitsOut);
+    int decodeNextToken(int token, int& pos);
 
-    // Runs tiled GEMM prefill over `promptTokens` and returns the sampled next
-    // token using `sampler`.
-    int prefillNextToken(Span<const int> promptTokens, SequenceState& seq, SamplerInterface& sampler);
-
-    // Runs tiled GEMM over `tokens`, computing logits for every token row in
-    // `logitsOut` ([tokens.size(), vocabSize]). Ready for teacher-forcing and
-    // speculative decoding verification.
-    void forwardBatch(Span<const int> tokens, SequenceState& seq, MatrixView<int32_t> logitsOut);
-
-    // Runs single-token GEMV decode, updating `kvCache`, advancing `seq`, and
-    // writing logits into `logitsOut`.
-    void decode(int token, SequenceState& seq, Span<int32_t> logitsOut);
-
-    // Runs single-token GEMV decode and returns the next sampled token.
-    int decodeNextToken(int token, SequenceState& seq, SamplerInterface& sampler);
-
-    const ModelConfig& getConfig() const;
-    const ModelWeights& getWeights() const;
-    ComputeBackendInterface* getBackend() const;
+    const ModelConfig& getConfig() const { return this->config; }
+    const ModelWeights& getWeights() const { return *this->weightsPtr; }
 
 private:
     void allocateWorkspaces();
-    void runTileLayers(Span<const int> tileTokens, int startPos, int seqId);
-    void runSingleTokenLayers(int token, int pos, int seqId);
+    void runTileLayers(Span<const int> tileTokens, int startPos);
+    void runSingleTokenLayers(int token, int pos);
     bool canUseResidentDecode() const;
-    bool runResidentDecodeLayers(int token, int pos, int seqId, uint32_t& xbActOut, uint32_t& argmaxScratchOut);
+    bool runResidentDecodeLayers(int token, int pos, uint32_t& xbActOut, uint32_t& argmaxScratchOut);
     AttentionParams makeAttentionParams(const LayerWeights& layer) const;
 
-    ModelConfig config;
-    ModelWeights weights;
-    ComputeBackendInterface* backend;
-    AttentionInterface* attention;
-    KVCacheInterface* kvCache;
-    bool loaded;
+    ModelConfig config = {};
+    const ModelWeights* weightsPtr = nullptr;
+    Backend* backend = nullptr;
+    Attention* attention = nullptr;
+    KVCache* kvCache = nullptr;
+    bool loaded = false;
 
     // Prefill / batch tile scratch buffers ([PREFILL_TILE_TOKENS, ...]).
     AlignedBuffer<int16_t> xTile;
@@ -74,9 +53,7 @@ private:
     AlignedBuffer<int8_t> xbTile;
     AlignedBuffer<int16_t> q16Tile;
     AlignedBuffer<int16_t> k16Tile;
-    AlignedBuffer<int8_t> vTile;
     AlignedBuffer<int8_t> qTile;
-    AlignedBuffer<int8_t> kTile;
     AlignedBuffer<int8_t> attnTile;
     AlignedBuffer<int8_t> h1Tile;
     AlignedBuffer<int8_t> h3Tile;

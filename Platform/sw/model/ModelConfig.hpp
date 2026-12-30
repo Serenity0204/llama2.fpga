@@ -4,10 +4,7 @@
 
 #include "common/Types.hpp"
 
-// ============================================================================
-// ModelConfig
-// ============================================================================
-// Architectural hyperparameters loaded from an LQI8 v4/v5 model asset.
+// Model hyperparameters loaded from an LQI8 v4/v5 asset.
 struct ModelConfig
 {
     int dim;

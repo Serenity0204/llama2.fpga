@@ -5,11 +5,7 @@
 #include "hal/CycleCounter.hpp"
 #include "profiling/Profiler.hpp"
 
-// ============================================================================
-// ScopedProfile
-// ============================================================================
-// RAII helper that records elapsed cycles for a ProfileOp into the active
-// phase of Profiler::instance().
+// Records elapsed cycles for a ProfileOp into the active Profiler phase.
 class ScopedProfile
 {
 public:

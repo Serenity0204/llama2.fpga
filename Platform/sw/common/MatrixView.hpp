@@ -4,11 +4,7 @@
 
 #include "common/Span.hpp"
 
-// ============================================================================
-// MatrixView<T>
-// ============================================================================
-// Lightweight non-owning 2D row-major view with an explicit row stride
-// measured in elements.
+// Non-owning 2D row-major view with explicit element row stride.
 template <typename T>
 class MatrixView
 {

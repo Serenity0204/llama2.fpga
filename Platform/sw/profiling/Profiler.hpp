@@ -3,9 +3,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// ============================================================================
-// Profiler Enums
-// ============================================================================
 enum class ProfilePhase : uint8_t
 {
     Prefill,
@@ -35,12 +32,8 @@ enum class ProfileOp : uint8_t
     Count,
 };
 
-// ============================================================================
-// Profiler
-// ============================================================================
-// Tracks per-phase cycle counts, call counts, and processed tokens.
-// Uses a static class member singleton to avoid function-local static
-// destructor registration in freestanding builds.
+// Per-phase cycle counts, call counts, and token counts (static singleton avoids
+// destructor registration in freestanding builds).
 class Profiler
 {
 public:

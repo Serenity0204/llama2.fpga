@@ -61,27 +61,18 @@ namespace
 
 void menuRun(const Menu& menu)
 {
-    bool exitNow = false;
-
     clearScreen();
-    while (!exitNow)
+    for (;;)
     {
         printMenu(menu);
         const MenuItem* item = readSelection(menu);
-        if (item == nullptr)
+        if (item == nullptr || item->action == nullptr)
         {
             continue;
         }
 
-        if (item->exit)
-        {
-            exitNow = true;
-        }
-        else if (item->action != nullptr)
-        {
-            printf("\nRunning %s\n", item->description);
-            item->action();
-            puts("---");
-        }
+        printf("\nRunning %s\n", item->description);
+        item->action();
+        puts("---");
     }
 }

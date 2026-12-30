@@ -6,15 +6,6 @@ CXX     = $(TARGET_PREFIX)-g++
 OBJCOPY = $(TARGET_PREFIX)-objcopy
 MKDIR   = mkdir -p
 
-PROJECT_CONFIG ?= project.mk
-
-USE_SOFTWARE_CFU ?= 0
-
--include $(PROJECT_CONFIG)
-
-APP_EXTRA_SRCS ?=
-APP_DEFINES ?=
-
 BUILD_DIR      ?= $(abspath ../build/sw)
 OBJ_DIR        := $(BUILD_DIR)/obj
 LLAMA2_ASSET_DIR := $(abspath ../assets/llama2)
@@ -45,11 +36,11 @@ LLAMA2_MODEL   ?= $(LLAMA2_ASSET_DIR)/$(LLAMA2_MODEL_NAME)$(LLAMA2_QUANT).lmdl
 LLAMA2_REF     ?= $(LLAMA2_ASSET_DIR)/$(LLAMA2_MODEL_NAME)-fp32-ref.txt
 MAX_SEQ        ?= 1024
 PROFILE        ?= 0
+USE_NPU        ?= 1
 PROFILE_FLAG   := $(if $(filter 1,$(PROFILE)),--profile,)
 PYTHON         ?= python3
 RUNTIME_DIR    := runtime
 
-PROJECT_CONFIG_STATUS := $(if $(wildcard $(PROJECT_CONFIG)),$(PROJECT_CONFIG),not found)
 LINKER_SCRIPT := $(RUNTIME_DIR)/linker.ld
 STARTUP_SRC := $(RUNTIME_DIR)/crt0.s
 STARTUP_OBJ := $(OBJ_DIR)/$(RUNTIME_DIR)/crt0.o
@@ -62,10 +53,7 @@ RISCV_ISA := $(if $(RISCV_GCC_MAJOR),$(if $(shell test $(RISCV_GCC_MAJOR) -ge 12
 
 # RISC-V Compiled Params
 ARCH_FLAGS   := -march=$(RISCV_ISA) -mabi=ilp32 -mcmodel=medany
-DEFINES      := $(APP_DEFINES)
-ifeq ($(USE_SOFTWARE_CFU),1)
-DEFINES      += -DCFU_SOFTWARE_DEFINED
-endif
+DEFINES      := -DUSE_NPU=$(USE_NPU)
 ifeq ($(PROFILE),1)
 DEFINES      += -DPROFILE_SYNC_NPU
 endif
@@ -80,8 +68,8 @@ LDLIBS       := -lm -lstdc++ -lc
 
 INCLUDES := -I.
 
-SRC_DIRS := hal profiling model kvcache backend engine console tests
-APP_CPP_SRCS := main.cpp $(sort $(shell find $(SRC_DIRS) -name "*.cpp" 2>/dev/null) $(APP_EXTRA_SRCS))
+SRC_DIRS := hal profiling model kvcache backend engine console
+APP_CPP_SRCS := main.cpp $(sort $(shell find $(SRC_DIRS) -name "*.cpp" 2>/dev/null))
 APP_CPP_OBJS := $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(APP_CPP_SRCS))
 APP_OBJS := $(APP_CPP_OBJS) $(SYSCALLS_OBJ)
 DEPS := $(APP_CPP_OBJS:.o=.d) $(SYSCALLS_OBJ:.o=.d)
@@ -109,10 +97,10 @@ help:
 	@printf "\n"
 	@printf "Useful overrides:\n"
 	@printf "  TARGET_PREFIX=riscv64-unknown-elf\n"
-	@printf "  PROJECT_CONFIG=project.mk\n"
 	@printf "  LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M\n"
 	@printf "  CHAT_TEMPLATE=none|alpaca|chatml\n"
 	@printf "  WBITS=8|6|4 CLS_BITS=8|6|4 weight bits (layers, classifier)\n"
+	@printf "  USE_NPU=1|0              enable NPU v8 acceleration (default: 1)\n"
 	@printf "  PROFILE=0|1              show per-op prefill/decode profiling tables\n"
 	@printf "\n"
 	@printf "See ../../README.md for Llama2 assets and menu usage.\n"
@@ -121,13 +109,12 @@ models:
 	@printf "Llama2 model: %s\n" "$(LLAMA2_MODEL)"
 
 config:
-	@printf "PROJECT_CONFIG=%s\n" "$(PROJECT_CONFIG_STATUS)"
 	@printf "TARGET_PREFIX=%s\n" "$(TARGET_PREFIX)"
 	@printf "RISCV_ISA=%s\n" "$(RISCV_ISA)"
 	@printf "LLAMA2_MODEL=%s\n" "$(LLAMA2_MODEL)"
 	@printf "LLAMA2_TOKENIZER=%s\n" "$(LLAMA2_TOKENIZER)"
 	@printf "CHAT_TEMPLATE=%s\n" "$(CHAT_TEMPLATE)"
-	@printf "USE_SOFTWARE_CFU=%s\n" "$(USE_SOFTWARE_CFU)"
+	@printf "USE_NPU=%s\n" "$(USE_NPU)"
 	@printf "PROFILE=%s\n" "$(PROFILE)"
 	@printf "BUILD_DIR=%s\n" "$(BUILD_DIR)"
 

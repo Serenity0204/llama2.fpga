@@ -3,7 +3,6 @@
 #include "common/PlatformConfig.hpp"
 #include "console/LLMConsole.hpp"
 #include "console/Menu.hpp"
-#include "tests/PlatformTest.hpp"
 
 namespace
 {
@@ -17,16 +16,13 @@ namespace
         printf("[INFO] Clock: %u Hz\n", static_cast<unsigned>(PLATFORM_CLOCK_HZ));
         printf("[INFO] Llama2 model region: 0x%08x - 0x%08x\n", static_cast<unsigned>(MODEL_REGION_BASE),
                static_cast<unsigned>(MODEL_REGION_END - 1u));
-        PlatformTest::printNow();
     }
 
     const MenuItem MAIN_ITEMS[] = {
-        {'t', "Llama2 fixed-prompt inference", &LLMConsole::runFixed, false},
-        {'i', "Llama2 interactive inference", &LLMConsole::runInteractive, false},
-        {'p', "Cycle counter test", &PlatformTest::runCycleCounterTest, false},
-        {'a', "Platform test", &PlatformTest::run, false},
-        {'s', "System info", &printSystemInfo, false},
-        {'\0', nullptr, nullptr, true},
+        {'t', "Llama2 fixed-prompt inference", &LLMConsole::runFixed},
+        {'i', "Llama2 interactive inference", &LLMConsole::runInteractive},
+        {'s', "System info", &printSystemInfo},
+        {'\0', nullptr, nullptr},
     };
 
     const Menu MAIN_MENU = {

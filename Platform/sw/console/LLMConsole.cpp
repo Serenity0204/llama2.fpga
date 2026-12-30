@@ -5,21 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "backend/cpu/CPUBackend.hpp"
-#include "backend/npu/NPUBackend.hpp"
 #include "backend/npu/NPUSelfTest.hpp"
 #include "common/PlatformConfig.hpp"
 #include "common/Span.hpp"
 #include "common/Types.hpp"
-#include "engine/GreedySampler.hpp"
 #include "engine/InferenceEngine.hpp"
-#include "engine/NPUAttention.hpp"
-#include "engine/StandardAttention.hpp"
-#include "engine/Transformer.hpp"
 #include "hal/CycleCounter.hpp"
 #include "hal/NPUDriver.hpp"
 #include "hal/UART.hpp"
-#include "kvcache/ContiguousKVCache.hpp"
 #include "model/ModelLoader.hpp"
 #include "profiling/Profiler.hpp"
 
@@ -35,15 +28,9 @@ constexpr int MAX_REQUEST_BYTES = 32 + 11 * MAX_PROMPT_TOKENS;
 
 struct RuntimeContext
 {
-    CPUBackend cpuBackend;
-    NPUBackend npuBackend;
-    ContiguousKVCache kvCache;
-    StandardAttention stdAttention;
-    NPUAttention npuAttention;
-    GreedySampler sampler;
-    Transformer transformer;
-    InferenceEngine* engine = nullptr;
-    bool usingNpu = false;
+    ModelConfig config;
+    ModelWeights weights;
+    InferenceEngine engine;
     bool initialized = false;
 };
 
@@ -56,40 +43,43 @@ struct GenerationRecord
     int tokens[MAX_NEW_TOKENS] = {};
 };
 
+void recordToken(int token, void* userData)
+{
+    GenerationRecord* rec = static_cast<GenerationRecord*>(userData);
+    rec->lastTokenCycles = CycleCounter::read64();
+    if (rec->count == 0) rec->firstTokenCycles = rec->lastTokenCycles;
+    if (rec->count < MAX_NEW_TOKENS)
+    {
+        rec->tokens[rec->count++] = token;
+    }
+}
+
 RuntimeContext& getRuntime()
 {
     static RuntimeContext ctx;
     if (!ctx.initialized)
     {
-        const uintptr_t regionStart = reinterpret_cast<uintptr_t>(_model_region_start);
-        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(_model_region_end);
-        const size_t capacity = regionEnd - regionStart;
-
+        const size_t capacity = static_cast<size_t>(_model_region_end - _model_region_start);
         ModelImage image;
         if (!ModelLoader::openImage(Span<const uint8_t>(_model_region_start, capacity), image))
         {
             return ctx;
         }
 
-        ctx.usingNpu = NPUDriver::isPresent() && NPUSelfTest::run();
-        ComputeBackendInterface* activeBackend = ctx.usingNpu ? static_cast<ComputeBackendInterface*>(&ctx.npuBackend)
-                                                              : static_cast<ComputeBackendInterface*>(&ctx.cpuBackend);
-        AttentionInterface* activeAttention = ctx.usingNpu ? static_cast<AttentionInterface*>(&ctx.npuAttention)
-                                                           : static_cast<AttentionInterface*>(&ctx.stdAttention);
+        ModelLoader::load(image.payload, ctx.config, ctx.weights);
 
-        ctx.transformer.load(image.payload, activeBackend, activeAttention, &ctx.kvCache);
-        const ModelConfig& cfg = ctx.transformer.getConfig();
-        const bool attnOk = ctx.usingNpu ? ctx.npuAttention.configure(cfg.numHeads, cfg.seqLen, cfg.dim)
-                                         : ctx.stdAttention.configure(cfg.numHeads, cfg.seqLen, cfg.dim);
-        if (!ctx.kvCache.configure(cfg.numLayers, cfg.seqLen, cfg.kvDim()) || !attnOk)
+#if defined(USE_NPU) && (USE_NPU == 0)
+        const bool useNpu = false;
+#else
+        const bool useNpu = NPUDriver::isPresent() && NPUSelfTest::run();
+#endif
+        if (!ctx.engine.init(ctx.config, ctx.weights, useNpu))
         {
-            printf("@LLM1 ERR failed to allocate KV cache or attention workspace\n");
+            printf("@LLM1 ERR failed to initialize inference engine\n");
             fflush(stdout);
             return ctx;
         }
 
-        static InferenceEngine engine(&ctx.transformer, &ctx.kvCache, &ctx.sampler);
-        ctx.engine = &engine;
         ctx.initialized = true;
     }
     return ctx;
@@ -149,17 +139,6 @@ int parsePrompt(const char* line, int vocabSize, int context, int bosTokenId, Sp
     return count;
 }
 
-void recordToken(int token, void* userData)
-{
-    GenerationRecord* rec = static_cast<GenerationRecord*>(userData);
-    rec->lastTokenCycles = CycleCounter::read64();
-    if (rec->count == 0) rec->firstTokenCycles = rec->lastTokenCycles;
-    if (rec->count < MAX_NEW_TOKENS)
-    {
-        rec->tokens[rec->count++] = token;
-    }
-}
-
 void reportPhaseProfile(ProfilePhase phase)
 {
     const Profiler& profiler = Profiler::instance();
@@ -170,17 +149,17 @@ void reportPhaseProfile(ProfilePhase phase)
     for (size_t i = 0; i < opCount; ++i)
     {
         const ProfileOp op = static_cast<ProfileOp>(i);
-        const uint64_t cycles = profiler.opCycles(phase, op);
-        printf("%sP %s.%s %llu\n", FRAME_PREFIX, pName, Profiler::opName(op), static_cast<unsigned long long>(cycles));
+        printf("%sP %s.%s %llu\n", FRAME_PREFIX, pName, Profiler::opName(op),
+               static_cast<unsigned long long>(profiler.opCycles(phase, op)));
     }
 }
 
-void reportProfile(const ComputeBackendInterface* backend, bool usingNpu)
+void reportProfile(const InferenceEngine& engine)
 {
-    printf("%sP backend %s\n", FRAME_PREFIX, backend != nullptr ? backend->name() : "unknown");
+    printf("%sP backend %s\n", FRAME_PREFIX, engine.backendName());
     reportPhaseProfile(ProfilePhase::Prefill);
     reportPhaseProfile(ProfilePhase::Decode);
-    if (usingNpu)
+    if (engine.usingNpu())
     {
         printf("%sP npu_busy %u\n", FRAME_PREFIX,
                static_cast<unsigned>(NPUDriver::readCounter(NPUCounter::BusyCycles)));
@@ -202,9 +181,9 @@ void reportError(const char* reason)
 void serve(char mode)
 {
     RuntimeContext& runtime = getRuntime();
-    if (!runtime.initialized || runtime.engine == nullptr) return;
+    if (!runtime.initialized) return;
 
-    const ModelConfig& cfg = runtime.transformer.getConfig();
+    const ModelConfig& cfg = runtime.config;
     const int vocabSize = cfg.vocabSize;
     int context = cfg.seqLen;
     if (context > MAX_PROMPT_TOKENS) context = MAX_PROMPT_TOKENS;
@@ -235,14 +214,14 @@ void serve(char mode)
         static GenerationRecord record;
         record.count = 0;
         Profiler::instance().reset();
-        if (runtime.usingNpu)
+        if (runtime.engine.usingNpu())
         {
             NPUDriver::clearCounters();
         }
+        runtime.engine.setTokenCallback(&recordToken, &record);
         record.startCycles = record.firstTokenCycles = record.lastTokenCycles = CycleCounter::read64();
 
-        const int generated = runtime.engine->generate(Span<const int>(tokens, static_cast<size_t>(count)),
-                                                       MAX_NEW_TOKENS, &recordToken, &record);
+        const int generated = runtime.engine.run(Span<const int>(tokens, static_cast<size_t>(count)), MAX_NEW_TOKENS);
         if (generated < 0)
         {
             reportError("invalid prompt");
@@ -254,7 +233,7 @@ void serve(char mode)
             printf("%sT %d\n", FRAME_PREFIX, record.tokens[i]);
         }
 
-        reportProfile(runtime.transformer.getBackend(), runtime.usingNpu);
+        reportProfile(runtime.engine);
 
         const uint64_t ttft = generated > 0 ? (record.firstTokenCycles - record.startCycles) : 0u;
         const uint64_t decode = record.lastTokenCycles - record.firstTokenCycles;
