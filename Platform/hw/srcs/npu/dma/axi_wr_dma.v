@@ -3,17 +3,18 @@
 // 128-bit AXI4 streaming write DMA.
 //
 // Features:
-//   - 16-beat (128-bit data + 16-bit WSTRB) internal FIFO
-//   - Deadlock-free burst gating: waits until fifo_count >= burst_beats (<= 16)
+//   - 32-beat (128-bit data + 16-bit WSTRB) internal FIFO
+//   - Deadlock-free burst gating: waits until fifo_count >= burst_beats (<= 32)
+//   - 2-stage AW burst calculation pipeline (ST_CALC1 -> ST_CALC2) for 150 MHz+
 //   - AXI4 4 KiB burst-boundary splitting
 //   - Tail WSTRB mask support
 //   - Sticky BRESP error tracking
 //////////////////////////////////////////////////////////////////////////////////
 
 module axi_wr_dma #(
-    parameter integer MAX_BURST       = 16,
+    parameter integer MAX_BURST       = 32,
     parameter integer MAX_OUTSTANDING = 8,
-    parameter integer FIFO_DEPTH      = 16
+    parameter integer FIFO_DEPTH      = 32
 ) (
     input  wire         clk,
     input  wire         rst_n,
@@ -71,16 +72,18 @@ module axi_wr_dma #(
     assign M_AXI_BREADY  = 1'b1;
 
     localparam [2:0] ST_IDLE   = 3'd0;
-    localparam [2:0] ST_CALC   = 3'd1;
-    localparam [2:0] ST_AW     = 3'd2;
-    localparam [2:0] ST_W      = 3'd3;
-    localparam [2:0] ST_WAIT_B = 3'd4;
+    localparam [2:0] ST_CALC1  = 3'd1;
+    localparam [2:0] ST_CALC2  = 3'd2;
+    localparam [2:0] ST_AW     = 3'd3;
+    localparam [2:0] ST_W      = 3'd4;
+    localparam [2:0] ST_WAIT_B = 3'd5;
 
     reg [2:0]  state;
     reg [31:0] cur_addr;
     reg [23:0] rem_beats;
-    reg [4:0]  burst_beats_r;
-    reg [4:0]  w_rem;
+    reg [5:0]  next_burst_r;
+    reg [5:0]  burst_beats_r;
+    reg [5:0]  w_rem;
     reg [4:0]  b_outstanding;
 
     wire fifo_full;
@@ -114,27 +117,29 @@ module axi_wr_dma #(
     assign M_AXI_WVALID = (state == ST_W) && !fifo_empty;
     assign M_AXI_WDATA  = fifo_rd_data[127:0];
     assign M_AXI_WSTRB  = fifo_rd_data[143:128];
-    assign M_AXI_WLAST  = (state == ST_W) && (w_rem == 5'd1);
+    assign M_AXI_WLAST  = (state == ST_W) && (w_rem == 6'd1);
 
     assign busy_o    = (state != ST_IDLE);
     assign cmd_ready = (state == ST_IDLE);
 
-    // 4 KiB boundary calculation (MAX_BURST <= 16 fits inside 16-beat FIFO)
-    wire [8:0] beats_to_4k = 9'd256 - {1'b0, cur_addr[11:4]};
-    wire [8:0] max_b       = MAX_BURST[8:0];
-    wire [8:0] rem_capped  = (rem_beats > {15'd0, max_b}) ? max_b : rem_beats[8:0];
-    wire [8:0] next_burst  = (rem_capped > beats_to_4k) ? beats_to_4k : rem_capped;
+    // 4 KiB boundary calculation (MAX_BURST <= 32 fits inside 32-beat FIFO)
+    wire [8:0] beats_to_4k   = 9'd256 - {1'b0, cur_addr[11:4]};
+    wire [8:0] max_b         = MAX_BURST[8:0];
+    wire [8:0] rem_capped    = (rem_beats > {15'd0, max_b}) ? max_b : rem_beats[8:0];
+    wire [8:0] next_burst    = (rem_capped > beats_to_4k) ? beats_to_4k : rem_capped;
+    wire [7:0] next_burst_m1 = {2'b00, next_burst_r} - 8'd1;
 
     wire can_issue_aw = (b_outstanding < MAX_OUTSTANDING[4:0]);
-    wire fifo_ready   = (fifo_count >= next_burst[4:0]);
+    wire fifo_ready   = (fifo_count >= next_burst_r);
 
     always @(posedge clk) begin
         if (!rst_n) begin
             state         <= ST_IDLE;
             cur_addr      <= 32'd0;
             rem_beats     <= 24'd0;
-            burst_beats_r <= 5'd0;
-            w_rem         <= 5'd0;
+            next_burst_r  <= 6'd0;
+            burst_beats_r <= 6'd0;
+            w_rem         <= 6'd0;
             b_outstanding <= 5'd0;
             err_o         <= 1'b0;
             M_AXI_AWADDR  <= 32'd0;
@@ -161,17 +166,22 @@ module axi_wr_dma #(
                         if (cmd_total_beats != 24'd0) begin
                             cur_addr  <= cmd_addr;
                             rem_beats <= cmd_total_beats;
-                            state     <= ST_CALC;
+                            state     <= ST_CALC1;
                         end
                     end
                 end
 
-                ST_CALC: begin
+                ST_CALC1: begin
+                    next_burst_r <= next_burst[5:0];
+                    state        <= ST_CALC2;
+                end
+
+                ST_CALC2: begin
                     if (can_issue_aw && fifo_ready) begin
                         M_AXI_AWADDR  <= cur_addr;
-                        M_AXI_AWLEN   <= next_burst[7:0] - 8'd1;
+                        M_AXI_AWLEN   <= next_burst_m1;
                         M_AXI_AWVALID <= 1'b1;
-                        burst_beats_r <= next_burst[4:0];
+                        burst_beats_r <= next_burst_r;
                         state         <= ST_AW;
                     end
                 end
@@ -180,23 +190,23 @@ module axi_wr_dma #(
                     if (aw_fire) begin
                         M_AXI_AWVALID <= 1'b0;
                         w_rem         <= burst_beats_r;
-                        rem_beats     <= rem_beats - {19'd0, burst_beats_r};
-                        cur_addr      <= cur_addr + {23'd0, burst_beats_r, 4'b0000};
+                        rem_beats     <= rem_beats - {18'd0, burst_beats_r};
+                        cur_addr      <= cur_addr + {22'd0, burst_beats_r, 4'b0000};
                         state         <= ST_W;
                     end
                 end
 
                 ST_W: begin
                     if (w_fire) begin
-                        if (w_rem == 5'd1) begin
-                            w_rem <= 5'd0;
+                        if (w_rem == 6'd1) begin
+                            w_rem <= 6'd0;
                             if (rem_beats != 24'd0) begin
-                                state <= ST_CALC;
+                                state <= ST_CALC1;
                             end else begin
                                 state <= ST_WAIT_B;
                             end
                         end else begin
-                            w_rem <= w_rem - 5'd1;
+                            w_rem <= w_rem - 6'd1;
                         end
                     end
                 end

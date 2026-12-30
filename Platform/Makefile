@@ -5,7 +5,7 @@ SW_DIR      := $(ROOT_DIR)/sw
 BOOT_DIR    := $(ROOT_DIR)/hw/boot
 
 LLAMA2      ?= 260K
-# Weight bits of the layer matrices and of the classifier (8 or 4).
+# Weight bits of the layer matrices and of the classifier (8, 6, or 4).
 WBITS       ?= 8
 CLS_BITS    ?= $(WBITS)
 LLAMA2_QUANT := $(if $(filter 8-8,$(WBITS)-$(CLS_BITS)),,-w$(WBITS)c$(CLS_BITS))

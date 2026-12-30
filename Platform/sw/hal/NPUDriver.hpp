@@ -8,7 +8,7 @@
 // ============================================================================
 // NPUDriver
 // ============================================================================
-// Low-level driver for the modular NPU v5/v6 accelerator (magic 0x4E05/0x4E06).
+// Low-level driver for the modular NPU v5/v6/v7 accelerator (magic 0x4E05/0x4E06/0x4E07).
 // All commands go through CustomInsn::exec so firmware runs against the RTL
 // CUSTOM-0 interface while host builds can link FakeNPU via softwareCustomInsn.
 enum class NPUStatus : uint32_t
@@ -39,6 +39,7 @@ class NPUDriver
 public:
     static constexpr uint32_t NPU_MAGIC_V5 = 0x4E05u;
     static constexpr uint32_t NPU_MAGIC_V6 = 0x4E06u;
+    static constexpr uint32_t NPU_MAGIC_V7 = 0x4E07u;
     static constexpr int NPU_MAX_ACT_BYTES = 65536;
     static constexpr int NPU_MAX_NVEC = 8;
 
@@ -157,6 +158,7 @@ public:
 
     static bool isPresent();
     static bool isV6();
+    static bool isV7();
     static int maxVectors();
     static int actBytes();
 

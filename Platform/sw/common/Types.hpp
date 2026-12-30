@@ -9,11 +9,12 @@
 // Every mode first computes v = requantize(acc, rowRequantizer).
 enum class Epilogue : uint8_t
 {
-    Out8,     // int8  out[r] = sat8(v)
-    Out16,    // int16 out[r] = sat16(v)
-    Residual, // int16 out[r] = sat16(out[r] + v)
-    Out32,    // int32 out[r * nvec + j] = v
-    Argmax,   // int32 out[j] = first r with the largest v
+    Out8,       // int8  out[r] = sat8(v)
+    Out16,      // int16 out[r] = sat16(v)
+    Residual,   // int16 out[r] = sat16(out[r] + v)
+    Out32,      // int32 out[r * nvec + j] = v
+    Argmax,     // int32 out[j] = first r with the largest v
+    Residual32, // int32 out[r] = sat32(out[r] + v)
 };
 
 // ============================================================================

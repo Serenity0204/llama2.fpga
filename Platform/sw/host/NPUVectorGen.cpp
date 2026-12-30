@@ -44,7 +44,7 @@ namespace
     constexpr uint32_t kStatusOk = 0x00000000u;
     constexpr uint32_t kStatusBad = 0x40000000u;
     constexpr uint32_t kStatusErr = 0x80000000u;
-    constexpr uint32_t kInfoWord = 0x4E060840u;
+    constexpr uint32_t kInfoWord = 0x4E070840u;
 
     constexpr uint32_t kF3Scalar = 0u;
     constexpr uint32_t kF3Linear = 4u;
@@ -78,7 +78,8 @@ namespace
         EPI_OUT16 = 1u,
         EPI_RES = 2u,
         EPI_OUT32 = 3u,
-        EPI_ARGMAX = 4u
+        EPI_ARGMAX = 4u,
+        EPI_RES32 = 5u
     };
 
     struct Rng
@@ -112,10 +113,10 @@ namespace
         return static_cast<uint8_t>((static_cast<uint8_t>(lo) & 0x0Fu) | ((static_cast<uint8_t>(hi) & 0x0Fu) << 4));
     }
 
-    static inline uint32_t packLinearMode(uint32_t epi, bool isInt4, int gshift, int nvec)
+    static inline uint32_t packLinearMode(uint32_t epi, bool isInt4, int gshift, int nvec, bool isInt6 = false)
     {
         const uint32_t gcode = isInt4 ? static_cast<uint32_t>(gshift - 5) : 0u;
-        return (epi & 0x7u) | (isInt4 ? (1u << 3) : 0u) | ((gcode & 0x3u) << 4) |
+        return (epi & 0x7u) | (isInt4 ? (1u << 3) : 0u) | ((gcode & 0x3u) << 4) | (isInt6 ? (1u << 6) : 0u) |
                ((static_cast<uint32_t>(nvec - 1) & 0xFu) << 8);
     }
 
@@ -485,6 +486,59 @@ namespace
         return x;
     }
 
+    BuiltMatrix buildQuantMatrixW6(int rows, int cols, Rng& rng, bool extremeWeights = false, int forceShift = -1)
+    {
+        BuiltMatrix bm;
+        const int wBytes = ((cols * 6) / 8 + 15) & ~15;
+        const int recBytes = 16 + wBytes;
+        bm.raw.assign(static_cast<size_t>(rows) * static_cast<size_t>(recBytes), 0u);
+
+        for (int r = 0; r < rows; ++r)
+        {
+            uint8_t* rec = &bm.raw[static_cast<size_t>(r) * static_cast<size_t>(recBytes)];
+            const int s = (forceShift >= 1 && forceShift <= 31) ? forceShift : rng.range(1, 31);
+            int32_t m = (s <= 10) ? rng.range(1, 1024)
+                                  : ((s <= 20) ? rng.range(100, 500000) : rng.range(10000, 2000000000));
+            if ((rng.next() & 1u) != 0u) m = -m;
+            const Requant rq = {m, s};
+            memcpy(rec, &rq, sizeof(Requant));
+
+            uint8_t* wDst = rec + 16;
+            for (int k = 0; k < cols; k += 4)
+            {
+                int8_t w4[4];
+                for (int i = 0; i < 4; ++i)
+                {
+                    if (extremeWeights)
+                    {
+                        const int8_t edges[4] = {-32, -31, 0, 31};
+                        w4[i] = edges[(r * 3 + k + i) & 3];
+                    }
+                    else
+                    {
+                        w4[i] = static_cast<int8_t>(rng.range(-31, 31));
+                    }
+                }
+                const uint32_t v = (static_cast<uint32_t>(w4[0]) & 0x3Fu) |
+                                   ((static_cast<uint32_t>(w4[1]) & 0x3Fu) << 6u) |
+                                   ((static_cast<uint32_t>(w4[2]) & 0x3Fu) << 12u) |
+                                   ((static_cast<uint32_t>(w4[3]) & 0x3Fu) << 18u);
+                const size_t bIdx = static_cast<size_t>((k / 4) * 3);
+                wDst[bIdx] = static_cast<uint8_t>(v & 0xFFu);
+                wDst[bIdx + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                wDst[bIdx + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            }
+        }
+
+        bm.view.data = Span<const uint8_t>(bm.raw.data(), bm.raw.size());
+        bm.view.rows = rows;
+        bm.view.cols = cols;
+        bm.view.wbits = 6;
+        bm.view.gshift = 0;
+        bm.view.recordBytes = recBytes;
+        return bm;
+    }
+
     void runLinearTest(SimBuilder& sb, const std::string& name, const BuiltMatrix& bm, const std::vector<int8_t>& xFlat,
                        int nvec, Epi epi, Rng& rng, bool crossW4K = false, bool crossOut4K = false, bool perf = false,
                        const std::vector<int16_t>* preRes = nullptr, uint32_t xStridePad = 0u, uint32_t outStridePad = 0u)
@@ -493,6 +547,7 @@ namespace
         const int rows = bm.view.rows;
         const int cols = bm.view.cols;
         const bool isInt4 = (bm.view.wbits == 4);
+        const bool isInt6 = (bm.view.wbits == 6);
 
         // 1. Place weights in DDR
         const uint32_t wSize = static_cast<uint32_t>(bm.raw.size());
@@ -693,7 +748,7 @@ namespace
                     (static_cast<uint64_t>(outStride) << 48) | (static_cast<uint64_t>(outAct) << 32) |
                         (static_cast<uint64_t>(xStride) << 16) | static_cast<uint64_t>(xAct));
 
-        const uint32_t mode = packLinearMode(epi, isInt4, bm.view.gshift, nvec);
+        const uint32_t mode = packLinearMode(epi, isInt4, bm.view.gshift, nvec, isInt6);
         sb.cmd(kF3Linear, kLinRun, mode, 0u, expRet, perf);
 
         // 5. Verify output + guard bytes
@@ -1210,7 +1265,7 @@ namespace
             sb.cmd(kF3Linear, f7, mode, 0u, kStatusBad);
         };
         checkBad(65u, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);            // bad op
-        checkBad(kLinRun, packLinearMode(5u, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);              // bad epi
+        checkBad(kLinRun, packLinearMode(6u, false, 0, 1), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);              // bad epi
         checkBad(kLinRun, (3u << 4) | (1u << 3), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);                        // bad gshift
         checkBad(kLinRun, (8u << 8), 0x4000u, 0x5000u, 4, 32, 0, 0, 64, 0);                                    // nvec=9
         checkBad(kLinRun, packLinearMode(EPI_OUT8, false, 0, 1), 0x4000u, 0x5000u, 0, 32, 0, 0, 64, 0);        // rows=0
@@ -2253,6 +2308,189 @@ namespace
         }
     }
 
+    void buildV7Tests(SimBuilder& sb, Rng& rng)
+    {
+        // --- 1. EPI_RES32 (mode[2:0]=5): nvec=1 and nvec=8, including int32 +/- saturation overflow ---
+        auto runRes32Test = [&](const char* label, const BuiltMatrix& bm, const std::vector<int8_t>& xFlat, int nvec,
+                                const std::vector<int32_t>& preVals) {
+            sb.label(label);
+            const int rows = bm.view.rows;
+            const int cols = bm.view.cols;
+            const uint32_t wDdr = sb.alloc(static_cast<uint32_t>(bm.raw.size()));
+            sb.writeDdr(wDdr, bm.raw.data(), static_cast<uint32_t>(bm.raw.size()));
+
+            const uint32_t xStride = ceil16(static_cast<uint32_t>(cols));
+            const uint32_t xAct = 0x0000u;
+            const uint32_t xTotalBytes = static_cast<uint32_t>(nvec) * xStride;
+            std::vector<uint8_t> xPadded(xTotalBytes, static_cast<uint8_t>(kSentinelAct));
+            for (int t = 0; t < nvec; ++t)
+            {
+                memcpy(&xPadded[static_cast<size_t>(t) * xStride], &xFlat[static_cast<size_t>(t * cols)],
+                       static_cast<size_t>(cols));
+            }
+            sb.loadBytesToAct(xAct, xPadded.data(), xTotalBytes);
+
+            const uint32_t outAct = ceil16(xTotalBytes) + 64u;
+            const uint32_t outStride = ceil16(static_cast<uint32_t>(rows) * 4u);
+            const uint32_t outActBytes = static_cast<uint32_t>(nvec) * outStride;
+            std::vector<uint8_t> actInit(outActBytes, static_cast<uint8_t>(kSentinelAct));
+            std::vector<uint8_t> actExp = actInit;
+
+            MatrixView<const int8_t> xMat(xFlat.data(), static_cast<size_t>(nvec), static_cast<size_t>(cols),
+                                          static_cast<size_t>(cols));
+            std::vector<int32_t> deltaRef(static_cast<size_t>(nvec) * static_cast<size_t>(rows), 0);
+            if (nvec == 1)
+            {
+                CPUGemv::gemvOut32(bm.view, xMat[0], Span<int32_t>(deltaRef.data(), deltaRef.size()));
+            }
+            else
+            {
+                MatrixView<int32_t> dMat(deltaRef.data(), static_cast<size_t>(nvec), static_cast<size_t>(rows),
+                                         static_cast<size_t>(rows));
+                CPUGemm::gemmOut32(bm.view, xMat, dMat);
+            }
+
+            for (int t = 0; t < nvec; ++t)
+            {
+                for (int r = 0; r < rows; ++r)
+                {
+                    const int32_t prev = preVals[static_cast<size_t>(t * rows + r)];
+                    memcpy(&actInit[static_cast<size_t>(t) * outStride + static_cast<size_t>(r) * 4u], &prev, 4u);
+                    int64_t sum = static_cast<int64_t>(prev) +
+                                  static_cast<int64_t>(deltaRef[static_cast<size_t>(t * rows + r)]);
+                    if (sum > 2147483647ll) sum = 2147483647ll;
+                    if (sum < -2147483648ll) sum = -2147483648ll;
+                    const int32_t sat = static_cast<int32_t>(sum);
+                    memcpy(&actExp[static_cast<size_t>(t) * outStride + static_cast<size_t>(r) * 4u], &sat, 4u);
+                }
+            }
+            sb.loadBytesToAct(outAct, actInit.data(), outActBytes);
+
+            sb.writeArg(kF3Linear, 0u, static_cast<uint64_t>(wDdr));
+            sb.writeArg(kF3Linear, 1u, (static_cast<uint64_t>(cols) << 32) | static_cast<uint64_t>(rows));
+            sb.writeArg(kF3Linear, 2u,
+                        (static_cast<uint64_t>(outStride) << 48) | (static_cast<uint64_t>(outAct) << 32) |
+                            (static_cast<uint64_t>(xStride) << 16) | static_cast<uint64_t>(xAct));
+            sb.cmd(kF3Linear, kLinRun,
+                   packLinearMode(EPI_RES32, bm.view.wbits == 4, bm.view.gshift, nvec, bm.view.wbits == 6), 0u,
+                   kStatusOk);
+            sb.verifyActBytes(outAct, actExp.data(), outActBytes);
+        };
+
+        // nvec=1 with forced positive & negative int32 saturation corners
+        {
+            auto m1 = buildQuantMatrix(9, 64, false, 0, rng, true, 1, false);
+            auto x1 = makeXBatch(1, 64, rng, true);
+            std::vector<int32_t> pre1 = {
+                2147483647,  // guaranteed +sat when delta > 0
+                -2147483648, // guaranteed -sat when delta < 0
+                2147483000,  -2147483000, 12345, -67890, 0, 2147483646, -2147483647};
+            runRes32Test("v7_lin_res32_i8_n1_sat", m1, x1, 1, pre1);
+
+            auto m4 = buildQuantMatrix(13, 64, true, 5, rng);
+            auto x8 = makeXBatch(8, 64, rng);
+            std::vector<int32_t> pre8(8u * 13u, 0);
+            for (size_t i = 0; i < pre8.size(); ++i)
+            {
+                if (i % 7 == 0) pre8[i] = 2147483640;
+                else if (i % 7 == 1) pre8[i] = -2147483640;
+                else pre8[i] = rng.range(-100000, 100000);
+            }
+            runRes32Test("v7_lin_res32_i4_n8_sat", m4, x8, 8, pre8);
+        }
+
+        // EPI_RES32 BadConfig overflow check
+        sb.label("v7_res32_bad_config");
+        sb.writeArg(kF3Linear, 0u, 0x4000ull);
+        sb.writeArg(kF3Linear, 1u, (32ull << 32) | 5ull); // 5 * 4 = 20B > 16B remaining at 0xFFF0
+        sb.writeArg(kF3Linear, 2u, (32ull << 48) | (0xFFF0ull << 32) | (32ull << 16) | 0x0000ull);
+        sb.cmd(kF3Linear, kLinRun, packLinearMode(EPI_RES32, false, 0, 1), 0u, kStatusBad);
+
+        // --- 2. Depth-16 async command FIFO backpressure burst (20 loads + 20 stores) ---
+        sb.label("v7_async_fifo_depth16_burst");
+        {
+            const uint32_t sz = 64u;
+            const int N = 20;
+            std::vector<uint32_t> srcAddrs(N), dstAddrs(N);
+            std::vector<std::vector<uint8_t>> pats(N);
+            for (int i = 0; i < N; ++i)
+            {
+                pats[static_cast<size_t>(i)].resize(sz);
+                for (uint32_t b = 0; b < sz; ++b) pats[static_cast<size_t>(i)][b] = rng.nextU8();
+                srcAddrs[static_cast<size_t>(i)] = sb.alloc(sz);
+                dstAddrs[static_cast<size_t>(i)] = sb.alloc(sz);
+                sb.writeDdr(srcAddrs[static_cast<size_t>(i)], pats[static_cast<size_t>(i)].data(), sz);
+            }
+            for (int i = 0; i < N; ++i)
+            {
+                const uint32_t actOff = 0xA000u + static_cast<uint32_t>(i) * sz;
+                sb.cmd(kF3Sys, kSysLoad | kAsyncBit, srcAddrs[static_cast<size_t>(i)], (sz << 16) | actOff, kStatusOk);
+            }
+            for (int i = 0; i < N; ++i)
+            {
+                const uint32_t actOff = 0xA000u + static_cast<uint32_t>(i) * sz;
+                sb.cmd(kF3Sys, kSysStore | kAsyncBit, dstAddrs[static_cast<size_t>(i)], (sz << 16) | actOff,
+                       kStatusOk);
+            }
+            sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusOk);
+            for (int i = 0; i < N; ++i)
+            {
+                sb.checkDdr(dstAddrs[static_cast<size_t>(i)], pats[static_cast<size_t>(i)].data(), sz);
+            }
+        }
+
+        // --- 3. W6 packed 6-bit weight streaming unpacker tests ---
+        {
+            // Reject is_int4 && is_int6 -> BadConfig
+            sb.label("v7_w6_int4_conflict_bad");
+            sb.writeArg(kF3Linear, 0u, 0x4000ull);
+            sb.writeArg(kF3Linear, 1u, (32ull << 32) | 4ull);
+            sb.writeArg(kF3Linear, 2u, (16ull << 48) | (0x1000ull << 32) | (32ull << 16) | 0x0000ull);
+            sb.cmd(kF3Linear, kLinRun, packLinearMode(EPI_OUT8, true, 5, 1, true), 0u, kStatusBad);
+
+            // cols=32 (Phase 1 row-end, zero pad), nvec=1 & 8, extreme weights
+            auto w32 = buildQuantMatrixW6(17, 32, rng, true);
+            runLinearTest(sb, "v7_w6_c32_n1_o8_ext", w32, makeXBatch(1, 32, rng, true), 1, EPI_OUT8, rng);
+            runLinearTest(sb, "v7_w6_c32_n8_o16_ext", w32, makeXBatch(8, 32, rng, true), 8, EPI_OUT16, rng);
+
+            // cols=64 (Phase 3 row-end + input stall), Res + Out32 + Argmax
+            auto w64 = buildQuantMatrixW6(19, 64, rng, true);
+            runLinearTest(sb, "v7_w6_c64_n1_res", w64, makeXBatch(1, 64, rng), 1, EPI_RES, rng);
+            runLinearTest(sb, "v7_w6_c64_n8_o32_4k", w64, makeXBatch(8, 64, rng), 8, EPI_OUT32, rng, true, true);
+            runLinearTest(sb, "v7_w6_c64_n8_am", w64, makeXBatch(8, 64, rng), 8, EPI_ARGMAX, rng);
+
+            // Real model dimensions: 288 (stories15M), 576 (SmolLM2), 768 (stories110M)
+            auto w288 = buildQuantMatrixW6(15, 288, rng);
+            runLinearTest(sb, "v7_w6_c288_n1_o8", w288, makeXBatch(1, 288, rng), 1, EPI_OUT8, rng);
+            runLinearTest(sb, "v7_w6_c288_n8_o16", w288, makeXBatch(8, 288, rng), 8, EPI_OUT16, rng);
+
+            auto w576 = buildQuantMatrixW6(13, 576, rng);
+            runLinearTest(sb, "v7_w6_c576_n1_o32", w576, makeXBatch(1, 576, rng), 1, EPI_OUT32, rng);
+            runLinearTest(sb, "v7_w6_c576_n8_am", w576, makeXBatch(8, 576, rng), 8, EPI_ARGMAX, rng);
+
+            auto w768 = buildQuantMatrixW6(11, 768, rng);
+            runLinearTest(sb, "v7_w6_c768_n1_res", w768, makeXBatch(1, 768, rng), 1, EPI_RES, rng);
+            runLinearTest(sb, "v7_w6_c768_n8_o8", w768, makeXBatch(8, 768, rng), 8, EPI_OUT8, rng, true);
+
+            // W6 + EPI_RES32 (backpressure + saturation corners)
+            auto w64Sat = buildQuantMatrixW6(33, 64, rng, true, 1);
+            std::vector<int32_t> preW6_1(33, 0);
+            for (size_t i = 0; i < preW6_1.size(); ++i)
+            {
+                preW6_1[i] = (i % 3 == 0) ? 2147483640 : ((i % 3 == 1) ? -2147483640 : rng.range(-50000, 50000));
+            }
+            runRes32Test("v7_w6_c64_n1_res32_bp", w64Sat, makeXBatch(1, 64, rng, true), 1, preW6_1);
+
+            auto w288Sat = buildQuantMatrixW6(25, 288, rng, false, 4);
+            std::vector<int32_t> preW6_8(8u * 25u, 0);
+            for (size_t i = 0; i < preW6_8.size(); ++i)
+            {
+                preW6_8[i] = (i % 5 == 0) ? 2147483630 : ((i % 5 == 1) ? -2147483630 : rng.range(-80000, 80000));
+            }
+            runRes32Test("v7_w6_c288_n8_res32_bp", w288Sat, makeXBatch(8, 288, rng), 8, preW6_8);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2269,6 +2507,7 @@ int main(int argc, char** argv)
     buildAttnFlashTests(sb, rng);
     buildV6Tests(sb, rng);
     buildVecTests(sb, rng);
+    buildV7Tests(sb, rng);
 
     return sb.save(outDir) ? 0 : 1;
 }

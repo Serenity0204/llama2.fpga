@@ -45,8 +45,8 @@ module linear_ctrl #(
 
     // Datapath preload ports (x_buf & scale_buf)
     output reg               x_wr_en_o,
-    output reg  [VEC_W-1:0]  x_wr_vec_o,
-    output reg  [6:0]        x_wr_beat_o,
+    (* max_fanout = 8 *) output reg  [VEC_W-1:0]  x_wr_vec_o,
+    (* max_fanout = 8 *) output reg  [6:0]        x_wr_beat_o,
     output reg  [127:0]      x_wr_data_o,
 
     output reg               scale_wr_en_o,
@@ -54,8 +54,8 @@ module linear_ctrl #(
     output reg  [127:0]      scale_wr_data_o,
 
     // Datapath weight beat feed interface
-    output reg               feed_valid_o,
-    output reg  [127:0]      feed_w_beat_o,
+    output wire              feed_valid_o,
+    output wire [127:0]      feed_w_beat_o,
     output reg  [6:0]        feed_w_beat_idx_o,
     output reg  [15:0]       feed_row_idx_o,
     output reg  signed [31:0] feed_row_m_o,
@@ -103,16 +103,18 @@ module linear_ctrl #(
     localparam [2:0] EPI_RES    = 3'd2;
     localparam [2:0] EPI_OUT32  = 3'd3;
     localparam [2:0] EPI_ARGMAX = 3'd4;
+    localparam [2:0] EPI_RES32  = 3'd5;
 
     localparam integer ACT_BYTES = (1 << (ACT_AW + 4)); // 65536
 
     localparam [2:0] ST_IDLE      = 3'd0;
     localparam [2:0] ST_CHECK1    = 3'd1;
     localparam [2:0] ST_CHECK2    = 3'd2;
-    localparam [2:0] ST_LOAD_X    = 3'd3;
-    localparam [2:0] ST_ISSUE_DMA = 3'd4;
-    localparam [2:0] ST_STREAM    = 3'd5;
-    localparam [2:0] ST_DRAIN     = 3'd6;
+    localparam [2:0] ST_CHECK3    = 3'd3;
+    localparam [2:0] ST_LOAD_X    = 3'd4;
+    localparam [2:0] ST_ISSUE_DMA = 3'd5;
+    localparam [2:0] ST_STREAM    = 3'd6;
+    localparam [2:0] ST_DRAIN     = 3'd7;
 
     localparam [1:0] PH_HDR    = 2'd0;
     localparam [1:0] PH_SCALE  = 2'd1;
@@ -138,39 +140,50 @@ module linear_ctrl #(
     wire [2:0]  in_epi        = mode_r[2:0];
     wire        in_is_int4    = mode_r[3];
     wire [1:0]  in_gshift_c   = mode_r[5:4];
+    wire        in_is_int6    = mode_r[6];
     wire [3:0]  in_nvec_m1    = mode_r[11:8];
     wire [3:0]  in_nvec       = {1'b0, in_nvec_m1[VEC_W-1:0]} + 4'd1;
 
+    // Stage 1 (ST_CHECK1): register x_last_off / out_last_off (breaks mul -> add -> add path)
+    // Stage 2 (ST_CHECK2): register end-offset comparisons
+    // Stage 3 (ST_CHECK3): pure comparison cfg_ok + geometry multiply
     wire [19:0] x_last_off    = {4'd0, in_x_act} + (in_nvec_m1[VEC_W-1:0] * in_x_stride);
-    wire [20:0] x_end_byte    = {1'b0, x_last_off} + {9'd0, in_cols[11:0]};
-
     wire [19:0] out_last_off  = {4'd0, in_out_act} + (in_nvec_m1[VEC_W-1:0] * in_out_stride);
-    wire [20:0] out_end_o8    = {1'b0, out_last_off} + {5'd0, in_rows[15:0]};
-    wire [20:0] out_end_o16   = {1'b0, out_last_off} + {4'd0, in_rows[15:0], 1'b0};
+    reg  [19:0] x_last_off_r;
+    reg  [19:0] out_last_off_r;
+
+    wire [20:0] x_end_byte    = {1'b0, x_last_off_r}   + {9'd0, in_cols[11:0]};
+    wire [20:0] out_end_o8    = {1'b0, out_last_off_r} + {5'd0, in_rows[15:0]};
+    wire [20:0] out_end_o16   = {1'b0, out_last_off_r} + {4'd0, in_rows[15:0], 1'b0};
+    wire [20:0] out_end_res32 = {1'b0, out_last_off_r} + {3'd0, in_rows[15:0], 2'b00};
     wire [16:0] out_end_am    = {1'b0, in_out_act} + ((in_nvec_m1 >= 4'd4) ? 17'd32 : 17'd16);
 
     // Registered between ST_CHECK1 and ST_CHECK2 to break arg* -> multiply -> bounds -> CE fanout
     reg [20:0] x_end_byte_r;
     reg [20:0] out_end_o8_r;
     reg [20:0] out_end_o16_r;
+    reg [20:0] out_end_res32_r;
     reg [16:0] out_end_am_r;
-    reg [23:0] tot_rd_r;
-    reg [23:0] tot_wr_r;
+    reg [15:0] in_rows_r;
+    reg [8:0]  in_rec_beats_r;
     reg [3:0]  in_nvec_r;
     reg [7:0]  in_x_beats_r;
     reg [7:0]  in_w_beats_r;
+    reg [7:0]  in_dp_beats_r;
     reg [2:0]  in_s_beats_r;
 
     wire out_cfg_ok =
-        (in_epi == EPI_OUT8)   ? (in_out_act[3:0] == 4'd0 && (in_nvec_r == 4'd1 || in_out_stride[3:0] == 4'd0) && out_end_o8_r  <= ACT_BYTES[20:0]) :
-        (in_epi == EPI_OUT16)  ? (in_out_act[3:0] == 4'd0 && (in_nvec_r == 4'd1 || in_out_stride[3:0] == 4'd0) && out_end_o16_r <= ACT_BYTES[20:0]) :
-        (in_epi == EPI_RES)    ? (in_out_act[3:0] == 4'd0 && (in_nvec_r == 4'd1 || in_out_stride[3:0] == 4'd0) && out_end_o16_r <= ACT_BYTES[20:0]) :
+        (in_epi == EPI_OUT8)   ? (in_out_act[3:0] == 4'd0 && (in_nvec_r == 4'd1 || in_out_stride[3:0] == 4'd0) && out_end_o8_r    <= ACT_BYTES[20:0]) :
+        (in_epi == EPI_OUT16)  ? (in_out_act[3:0] == 4'd0 && (in_nvec_r == 4'd1 || in_out_stride[3:0] == 4'd0) && out_end_o16_r   <= ACT_BYTES[20:0]) :
+        (in_epi == EPI_RES)    ? (in_out_act[3:0] == 4'd0 && (in_nvec_r == 4'd1 || in_out_stride[3:0] == 4'd0) && out_end_o16_r   <= ACT_BYTES[20:0]) :
+        (in_epi == EPI_RES32)  ? (in_out_act[3:0] == 4'd0 && (in_nvec_r == 4'd1 || in_out_stride[3:0] == 4'd0) && out_end_res32_r <= ACT_BYTES[20:0]) :
         (in_epi == EPI_OUT32)  ? (in_ddr_out[3:0] == 4'd0) :
         (in_epi == EPI_ARGMAX) ? (in_out_act[3:0] == 4'd0 && out_end_am_r <= ACT_BYTES[16:0]) :
                                  1'b0;
 
     wire cfg_ok = (op_r == 6'd0) &&
-                  (in_epi <= EPI_ARGMAX) &&
+                  (in_epi <= EPI_RES32) &&
+                  !(in_is_int4 && in_is_int6) &&
                   (!in_is_int4 || in_gshift_c <= 2'd2) &&
                   (in_nvec_m1 < NVEC[3:0]) &&
                   (in_rows >= 32'd1 && in_rows <= 32'd65535) &&
@@ -182,8 +195,11 @@ module linear_ctrl #(
                   out_cfg_ok;
 
     // Precomputed record geometry
+    reg        cfg_is_int6_r;
     reg [7:0]  x_beats_r;     // 2..128
-    reg [7:0]  w_beats_r;     // 1..64 (int4) or 2..128 (int8)
+    reg [7:0]  w_beats_r;     // 1..64 (int4), 2..96 (int6), or 2..128 (int8)
+    reg [7:0]  w_beats_m1_r;  // datapath beats - 1 (1..63 int4, 1..127 int6/int8)
+    reg [15:0] rows_m1_r;
     reg [2:0]  scale_beats_r; // 0..4
     reg [1:0]  gshift_c_r;
     reg [31:0] w_ddr_r;
@@ -193,19 +209,25 @@ module linear_ctrl #(
     reg [23:0] total_rd_beats_r;
     reg [23:0] total_wr_beats_r;
 
-    // Combinational geometry calculation on start
-    wire [7:0]  in_x_beats = in_cols[11:4];
-    wire [7:0]  in_w_beats = in_is_int4 ? {1'b0, in_cols[11:5]} : in_cols[11:4];
+    // Combinational geometry calculation: stage 1 (ST_CHECK1) slices; stage 2 (ST_CHECK2) multiplies
+    wire [7:0]  in_x_beats    = in_cols[11:4];
+    wire [9:0]  in_x_beats_x3 = {1'b0, in_x_beats, 1'b0} + {2'b0, in_x_beats};
+    wire [9:0]  in_x_beats_p3 = in_x_beats_x3 + 10'd3;
+    wire [7:0]  in_w6_beats   = in_x_beats_p3[9:2];
+    wire [7:0]  in_w_beats    = in_is_int4 ? {1'b0, in_cols[11:5]} :
+                                in_is_int6 ? in_w6_beats :
+                                             in_cols[11:4];
+    wire [7:0]  in_dp_beats   = in_is_int4 ? {1'b0, in_cols[11:5]} : in_cols[11:4];
     wire [6:0]  in_ngrp    = (in_gshift_c == 2'd0) ? in_cols[11:5] :
                              (in_gshift_c == 2'd1) ? {1'b0, in_cols[11:6]} :
                                                      {2'b0, in_cols[11:7]};
     wire [6:0]  in_ngrp_p15 = in_ngrp + 7'd15;
     wire [2:0]  in_s_beats = in_is_int4 ? in_ngrp_p15[6:4] : 3'd0;
     wire [8:0]  in_rec_beats = 9'd1 + {6'd0, in_s_beats} + {1'b0, in_w_beats};
-    wire [23:0] in_tot_rd  = in_rows[15:0] * in_rec_beats;
-    wire [19:0] in_tot_elems = in_rows[15:0] * in_nvec;
-    wire [19:0] in_tot_elems_p3 = in_tot_elems + 20'd3;
-    wire [23:0] in_tot_wr  = {6'd0, in_tot_elems_p3[19:2]};
+    wire [23:0] in_tot_rd_s2  = in_rows_r * in_rec_beats_r;
+    wire [19:0] in_tot_elems_s2 = in_rows_r * in_nvec_r;
+    wire [19:0] in_tot_elems_p3_s2 = in_tot_elems_s2 + 20'd3;
+    wire [23:0] in_tot_wr_s2  = {6'd0, in_tot_elems_p3_s2[19:2]};
 
     // FSM registers
     reg [2:0]        state;
@@ -222,17 +244,49 @@ module linear_ctrl #(
     reg              ld_rd_valid;
     reg [VEC_W-1:0]  ld_rd_vec;
     reg [6:0]        ld_rd_beat;
+    reg              ld_rd_valid2;
+    reg [VEC_W-1:0]  ld_rd_vec2;
+    reg [6:0]        ld_rd_beat2;
+    (* keep = "true" *) reg [127:0] x_sram_cap_r;
 
-    // Stream parsing registers
+    // Stream parsing registers & W6 streaming unpacker
     reg [15:0]        cur_row_r;
     reg [1:0]         scale_idx_r;
     reg [6:0]         w_idx_r;
     reg signed [31:0] cur_m_r;
     reg [31:0]        cur_s_r;
+    reg               feed_valid_r;
+    reg [127:0]       feed_w_beat_r;
+
+    wire         w6_en       = (state == ST_STREAM) && (beat_phase == PH_WEIGHT) && cfg_is_int6_r;
+    wire         w6_row_last = ({1'b0, w_idx_r} == w_beats_m1_r);
+    wire         w6_in_ready;
+    wire         w6_fire;
+    wire         w6_out_valid;
+    wire [127:0] w6_out_data;
+
+    weight_unpack_w6 u_w6_unpack (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .clr_i      (cfg_start_pulse_o),
+        .en_i       (w6_en),
+        .bp_i       (epi_bp_i),
+        .row_last_i (w6_row_last),
+        .in_valid_i (rd_out_valid_i),
+        .in_data_i  (rd_out_data_i),
+        .in_ready_o (w6_in_ready),
+        .fire_o     (w6_fire),
+        .out_valid_o(w6_out_valid),
+        .out_data_o (w6_out_data)
+    );
+
+    assign feed_valid_o  = cfg_is_int6_r ? w6_out_valid : feed_valid_r;
+    assign feed_w_beat_o = cfg_is_int6_r ? w6_out_data  : feed_w_beat_r;
 
     assign rd_cmd_row_stride_o = 32'd0;
     assign rd_cmd_num_rows_o   = 16'd1;
-    assign rd_out_ready_o      = (state == ST_STREAM) && !epi_bp_i;
+    assign rd_out_ready_o      = (state == ST_STREAM) && !epi_bp_i &&
+                                 (!cfg_is_int6_r || (beat_phase != PH_WEIGHT) || w6_in_ready);
 
     assign x_sram_rd_en_o   = (state == ST_LOAD_X) && !ld_issue_done;
     assign x_sram_rd_addr_o = ld_sram_addr_r;
@@ -273,20 +327,25 @@ module linear_ctrl #(
             arg0_r               <= 64'd0;
             arg1_r               <= 64'd0;
             arg2_r               <= 64'd0;
+            x_last_off_r         <= 20'd0;
+            out_last_off_r       <= 20'd0;
             x_end_byte_r         <= 21'd0;
             out_end_o8_r         <= 21'd0;
             out_end_o16_r        <= 21'd0;
+            out_end_res32_r      <= 21'd0;
             out_end_am_r         <= 17'd0;
-            tot_rd_r             <= 24'd0;
-            tot_wr_r             <= 24'd0;
+            in_rows_r            <= 16'd0;
+            in_rec_beats_r       <= 9'd0;
             in_nvec_r            <= 4'd0;
             in_x_beats_r         <= 8'd0;
             in_w_beats_r         <= 8'd0;
+            in_dp_beats_r        <= 8'd0;
             in_s_beats_r         <= 3'd0;
             beat_phase           <= PH_HDR;
             done_o               <= 1'b0;
             result_o             <= 32'd0;
             cfg_is_int4_o        <= 1'b0;
+            cfg_is_int6_r        <= 1'b0;
             cfg_epi_o            <= 3'd0;
             cfg_nvec_m1_o        <= {VEC_W{1'b0}};
             cfg_rows_o           <= 16'd0;
@@ -295,6 +354,8 @@ module linear_ctrl #(
             cfg_start_pulse_o    <= 1'b0;
             x_beats_r            <= 8'd0;
             w_beats_r            <= 8'd0;
+            w_beats_m1_r         <= 8'd0;
+            rows_m1_r            <= 16'd0;
             scale_beats_r        <= 3'd0;
             gshift_c_r           <= 2'd0;
             w_ddr_r              <= 32'd0;
@@ -319,6 +380,10 @@ module linear_ctrl #(
             ld_rd_valid          <= 1'b0;
             ld_rd_vec            <= {VEC_W{1'b0}};
             ld_rd_beat           <= 7'd0;
+            ld_rd_valid2         <= 1'b0;
+            ld_rd_vec2           <= {VEC_W{1'b0}};
+            ld_rd_beat2          <= 7'd0;
+            x_sram_cap_r         <= 128'd0;
             x_wr_en_o            <= 1'b0;
             x_wr_vec_o           <= {VEC_W{1'b0}};
             x_wr_beat_o          <= 7'd0;
@@ -326,8 +391,8 @@ module linear_ctrl #(
             scale_wr_en_o        <= 1'b0;
             scale_wr_idx_o       <= 2'd0;
             scale_wr_data_o      <= 128'd0;
-            feed_valid_o         <= 1'b0;
-            feed_w_beat_o        <= 128'd0;
+            feed_valid_r         <= 1'b0;
+            feed_w_beat_r        <= 128'd0;
             feed_w_beat_idx_o    <= 7'd0;
             feed_row_idx_o       <= 16'd0;
             feed_row_m_o         <= 32'sd0;
@@ -347,7 +412,8 @@ module linear_ctrl #(
             cfg_start_pulse_o <= 1'b0;
             x_wr_en_o         <= 1'b0;
             scale_wr_en_o     <= 1'b0;
-            feed_valid_o      <= 1'b0;
+            feed_valid_r      <= 1'b0;
+            x_sram_cap_r      <= x_sram_rd_data_i;
 
             case (state)
                 ST_IDLE: begin
@@ -367,20 +433,20 @@ module linear_ctrl #(
                 end
 
                 ST_CHECK1: begin
-                    // Register intermediate bounds/geometry terms to break arg* -> multiply -> CE fanout
-                    x_end_byte_r  <= x_end_byte;
-                    out_end_o8_r  <= out_end_o8;
-                    out_end_o16_r <= out_end_o16;
-                    out_end_am_r  <= out_end_am;
-                    tot_rd_r      <= in_tot_rd;
-                    tot_wr_r      <= in_tot_wr;
-                    in_nvec_r     <= in_nvec;
-                    in_x_beats_r  <= in_x_beats;
-                    in_w_beats_r  <= in_w_beats;
-                    in_s_beats_r  <= in_s_beats;
+                    // Stage 1: register offset multiplies & static config (breaks mul -> add -> add)
+                    x_last_off_r    <= x_last_off;
+                    out_last_off_r  <= out_last_off;
+                    in_rows_r       <= in_rows[15:0];
+                    in_rec_beats_r  <= in_rec_beats;
+                    in_nvec_r       <= in_nvec;
+                    in_x_beats_r    <= in_x_beats;
+                    in_w_beats_r    <= in_w_beats;
+                    in_dp_beats_r   <= in_dp_beats;
+                    in_s_beats_r    <= in_s_beats;
 
                     // Pre-latch static config unconditionally (zero CE fanout from cfg_ok)
                     cfg_is_int4_o    <= in_is_int4;
+                    cfg_is_int6_r    <= in_is_int6;
                     cfg_epi_o        <= in_epi;
                     cfg_nvec_m1_o    <= in_nvec_m1[VEC_W-1:0];
                     cfg_rows_o       <= in_rows[15:0];
@@ -398,6 +464,7 @@ module linear_ctrl #(
                     ld_vec_base_r  <= in_x_act[ACT_AW+3:4];
                     ld_issue_done  <= 1'b0;
                     ld_rd_valid    <= 1'b0;
+                    ld_rd_valid2   <= 1'b0;
 
                     cur_row_r   <= 16'd0;
                     scale_idx_r <= 2'd0;
@@ -408,11 +475,23 @@ module linear_ctrl #(
                 end
 
                 ST_CHECK2: begin
+                    // Stage 2: register end-offset sums before bounds compare
+                    x_end_byte_r    <= x_end_byte;
+                    out_end_o8_r    <= out_end_o8;
+                    out_end_o16_r   <= out_end_o16;
+                    out_end_res32_r <= out_end_res32;
+                    out_end_am_r    <= out_end_am;
+                    state           <= ST_CHECK3;
+                end
+
+                ST_CHECK3: begin
                     x_beats_r        <= in_x_beats_r;
                     w_beats_r        <= in_w_beats_r;
+                    w_beats_m1_r     <= in_dp_beats_r - 8'd1;
+                    rows_m1_r        <= in_rows_r - 16'd1;
                     scale_beats_r    <= in_s_beats_r;
-                    total_rd_beats_r <= tot_rd_r;
-                    total_wr_beats_r <= tot_wr_r;
+                    total_rd_beats_r <= in_tot_rd_s2;
+                    total_wr_beats_r <= in_tot_wr_s2;
 
                     if (!cfg_ok) begin
                         done_o   <= 1'b1;
@@ -425,13 +504,40 @@ module linear_ctrl #(
                 end
 
                 ST_LOAD_X: begin
-                    // Capture previous cycle's SRAM read into datapath x_buf
-                    if (ld_rd_valid) begin
-                        x_wr_en_o   <= 1'b1;
-                        x_wr_vec_o  <= ld_rd_vec;
-                        x_wr_beat_o <= ld_rd_beat;
-                        x_wr_data_o <= x_sram_rd_data_i;
+                    // Overlap AXI4 read (and Out32 write) DMA launch with act_sram -> x_buf preload.
+                    // rd_out_ready_o stays 0 during ST_LOAD_X so prefetched beats buffer safely in axi_rd_dma.
+                    if (!rd_cmd_sent) begin
+                        if (!rd_cmd_valid_o) begin
+                            rd_cmd_valid_o     <= 1'b1;
+                            rd_cmd_addr_o      <= w_ddr_r;
+                            rd_cmd_row_beats_o <= total_rd_beats_r;
+                        end else if (rd_cmd_ready_i) begin
+                            rd_cmd_valid_o <= 1'b0;
+                            rd_cmd_sent    <= 1'b1;
+                        end
                     end
+
+                    if (need_wr_dma && !wr_cmd_sent) begin
+                        if (!wr_cmd_valid_o) begin
+                            wr_cmd_valid_o       <= 1'b1;
+                            wr_cmd_addr_o        <= ddr_out_r;
+                            wr_cmd_total_beats_o <= total_wr_beats_r;
+                        end else if (wr_cmd_ready_i) begin
+                            wr_cmd_valid_o <= 1'b0;
+                            wr_cmd_sent    <= 1'b1;
+                        end
+                    end
+
+                    // 2-stage SRAM read capture (Edge 1: act_sram, Edge 2: x_sram_cap_r, Edge 3: x_wr_data_o)
+                    if (ld_rd_valid2) begin
+                        x_wr_en_o   <= 1'b1;
+                        x_wr_vec_o  <= ld_rd_vec2;
+                        x_wr_beat_o <= ld_rd_beat2;
+                        x_wr_data_o <= x_sram_cap_r;
+                    end
+                    ld_rd_valid2 <= ld_rd_valid;
+                    ld_rd_vec2   <= ld_rd_vec;
+                    ld_rd_beat2  <= ld_rd_beat;
 
                     // Issue next SRAM read
                     if (!ld_issue_done) begin
@@ -454,8 +560,13 @@ module linear_ctrl #(
                         end
                     end else begin
                         ld_rd_valid <= 1'b0;
-                        if (!ld_rd_valid) begin
-                            state <= ST_ISSUE_DMA;
+                        if (!ld_rd_valid && !ld_rd_valid2) begin
+                            if ((rd_cmd_sent || (rd_cmd_valid_o && rd_cmd_ready_i)) &&
+                                (!need_wr_dma || wr_cmd_sent || (wr_cmd_valid_o && wr_cmd_ready_i))) begin
+                                state <= ST_STREAM;
+                            end else begin
+                                state <= ST_ISSUE_DMA;
+                            end
                         end
                     end
                 end
@@ -490,7 +601,31 @@ module linear_ctrl #(
                 end
 
                 ST_STREAM: begin
-                    if (rd_fire) begin
+                    if (cfg_is_int6_r && (beat_phase == PH_WEIGHT)) begin
+                        if (w6_fire) begin
+                            feed_w_beat_idx_o <= w_idx_r;
+                            feed_row_idx_o    <= cur_row_r;
+                            feed_row_m_o      <= cur_m_r;
+                            feed_row_s_o      <= cur_s_r;
+                            feed_grp_idx_o    <= cur_grp_idx;
+                            feed_grp_first_o  <= cur_grp_first;
+                            feed_grp_last_o   <= cur_grp_last;
+                            feed_row_first_o  <= (w_idx_r == 7'd0);
+                            feed_row_last_o   <= w6_row_last;
+
+                            if (w6_row_last) begin
+                                w_idx_r <= 7'd0;
+                                if (cur_row_r == rows_m1_r) begin
+                                    state <= ST_DRAIN;
+                                end else begin
+                                    cur_row_r  <= cur_row_r + 16'd1;
+                                    beat_phase <= PH_HDR;
+                                end
+                            end else begin
+                                w_idx_r <= w_idx_r + 7'd1;
+                            end
+                        end
+                    end else if (rd_fire) begin
                         case (beat_phase)
                             PH_HDR: begin
                                 cur_m_r     <= $signed(rd_out_data_i[31:0]);
@@ -514,8 +649,8 @@ module linear_ctrl #(
                             end
 
                             PH_WEIGHT: begin
-                                feed_valid_o      <= 1'b1;
-                                feed_w_beat_o     <= rd_out_data_i;
+                                feed_valid_r      <= 1'b1;
+                                feed_w_beat_r     <= rd_out_data_i;
                                 feed_w_beat_idx_o <= w_idx_r;
                                 feed_row_idx_o    <= cur_row_r;
                                 feed_row_m_o      <= cur_m_r;
@@ -524,11 +659,11 @@ module linear_ctrl #(
                                 feed_grp_first_o  <= cur_grp_first;
                                 feed_grp_last_o   <= cur_grp_last;
                                 feed_row_first_o  <= (w_idx_r == 7'd0);
-                                feed_row_last_o   <= ({1'b0, w_idx_r} + 8'd1 >= w_beats_r);
+                                feed_row_last_o   <= ({1'b0, w_idx_r} == w_beats_m1_r);
 
-                                if ({1'b0, w_idx_r} + 8'd1 >= w_beats_r) begin
+                                if ({1'b0, w_idx_r} == w_beats_m1_r) begin
                                     w_idx_r <= 7'd0;
-                                    if (cur_row_r + 16'd1 >= cfg_rows_o) begin
+                                    if (cur_row_r == rows_m1_r) begin
                                         state <= ST_DRAIN;
                                     end else begin
                                         cur_row_r  <= cur_row_r + 16'd1;

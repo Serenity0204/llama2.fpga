@@ -27,11 +27,34 @@ module requant_pipe #(
     output reg  [META_W-1:0]      meta_o
 );
 
+    // Stage 0: input register stage breaks cross-module mux -> DSP A/B critical path
+    reg               v_s0;
+    reg [META_W-1:0]  meta_s0;
+    reg [5:0]         s_s0;
+    reg signed [31:0] x_s0;
+    reg signed [31:0] m_s0;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            v_s0    <= 1'b0;
+            meta_s0 <= {META_W{1'b0}};
+            s_s0    <= 6'd0;
+            x_s0    <= 32'sd0;
+            m_s0    <= 32'sd0;
+        end else begin
+            v_s0    <= valid_i;
+            meta_s0 <= meta_i;
+            s_s0    <= s_i[5:0];
+            x_s0    <= x_i;
+            m_s0    <= m_i;
+        end
+    end
+
     // Stage 1: 4 x (16/17-bit) partial products (DSP48E1 friendly)
-    wire signed [15:0] x_hi = x_i[31:16];
-    wire signed [16:0] x_lo = {1'b0, x_i[15:0]};
-    wire signed [15:0] m_hi = m_i[31:16];
-    wire signed [16:0] m_lo = {1'b0, m_i[15:0]};
+    wire signed [15:0] x_hi = x_s0[31:16];
+    wire signed [16:0] x_lo = {1'b0, x_s0[15:0]};
+    wire signed [15:0] m_hi = m_s0[31:16];
+    wire signed [16:0] m_lo = {1'b0, m_s0[15:0]};
 
     reg               v_s1;
     reg [META_W-1:0]  meta_s1;
@@ -51,13 +74,13 @@ module requant_pipe #(
             p_lh_s1 <= 33'sd0;
             p_ll_s1 <= 32'd0;
         end else begin
-            v_s1    <= valid_i;
-            meta_s1 <= meta_i;
-            s_s1    <= s_i[5:0];
+            v_s1    <= v_s0;
+            meta_s1 <= meta_s0;
+            s_s1    <= s_s0;
             p_hh_s1 <= x_hi * m_hi;
             p_hl_s1 <= x_hi * m_lo;
             p_lh_s1 <= x_lo * m_hi;
-            p_ll_s1 <= x_i[15:0] * m_i[15:0];
+            p_ll_s1 <= x_s0[15:0] * m_s0[15:0];
         end
     end
 

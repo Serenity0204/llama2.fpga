@@ -1,15 +1,17 @@
 # Out-of-context timing check of the CPU alone (no SoC, no block design):
-# synthesize, place and route hw/srcs/sources_1/imports at 81.25 MHz (12.308 ns), then report.
+# synthesize, place and route hw/srcs/sources_1/imports at 150 MHz (6.667 ns) by default, then report.
 #
-#   vivado -mode batch -source Platform/hw/cpu_ooc.tcl [-tclargs OUT_DIR [synth]]
+#   vivado -mode batch -source Platform/hw/cpu_ooc.tcl [-tclargs OUT_DIR [synth|route] [CLK_PERIOD_NS]]
 
 set script_dir [file dirname [file normalize [info script]]]
 set root_dir   [file normalize "$script_dir/.."]
 set hw_srcs    "$script_dir/srcs"
 set out_dir    [file normalize "$root_dir/build/hw/cpu_ooc"]
 set synth_only 0
+set clk_period 6.667
 if {$argc >= 1} { set out_dir [file normalize [lindex $argv 0]] }
 if {$argc >= 2 && [lindex $argv 1] eq "synth"} { set synth_only 1 }
+if {$argc >= 3} { set clk_period [lindex $argv 2] }
 file mkdir $out_dir
 
 set_part xc7a100tcsg324-1
@@ -43,10 +45,11 @@ if {[file exists $boot_hex]} {
 
 synth_design -top CPU -mode out_of_context -flatten_hierarchy rebuilt
 
-# 81.25 MHz = 12.308 ns (matches MIG ui_clk)
-create_clock -name clk -period 12.308 [get_ports clk]
+# Default 150 MHz = 6.667 ns (override via 3rd CLI arg)
+create_clock -name clk -period $clk_period [get_ports clk]
 
 proc report_all {out_dir tag} {
+    global clk_period
     report_timing_summary -delay_type min_max -max_paths 20 -input_pins -file $out_dir/timing_$tag.rpt
     report_timing -sort_by slack -max_paths 20 -path_type full -input_pins -file $out_dir/worst_paths_$tag.rpt
     report_utilization -hierarchical -hierarchical_depth 3 -file $out_dir/util_$tag.rpt
@@ -70,8 +73,11 @@ proc report_all {out_dir tag} {
     }
     close $f
 
-    set wp [get_timing_paths -max_paths 1]
-    puts ">> \[CPU OOC $tag\] WNS = [get_property SLACK $wp] ns"
+    set wp_max [get_timing_paths -delay_type max -max_paths 1]
+    set wp_min [get_timing_paths -delay_type min -max_paths 1]
+    set n_fail_max [llength [get_timing_paths -delay_type max -max_paths 20000 -nworst 1 -slack_lesser_than 0]]
+    set n_fail_min [llength [get_timing_paths -delay_type min -max_paths 20000 -nworst 1 -slack_lesser_than 0]]
+    puts ">> \[CPU OOC $tag\] period = $clk_period ns | WNS = [get_property SLACK $wp_max] ns ($n_fail_max failing) | WHS = [get_property SLACK $wp_min] ns ($n_fail_min failing)"
     puts [exec cat $out_dir/failing_$tag.txt]
 }
 

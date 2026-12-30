@@ -102,9 +102,9 @@ public:
         m.recordBytes = this->readI32();
 
         const int expectedCols = (inCols + 31) & ~31;
-        const bool validBits = (m.wbits == 8 || m.wbits == 4);
+        const bool validBits = (m.wbits == 8 || m.wbits == 6 || m.wbits == 4);
         const bool validGroup = (m.wbits != 4) || (m.gshift >= 5 && m.gshift <= 7);
-        const int expectedRecBytes = 16 + m.scaleBytes() + (m.cols * m.wbits) / 8;
+        const int expectedRecBytes = 16 + m.scaleBytes() + m.weightBytes();
 
         if (m.rows != outRows || m.cols != expectedCols || !validBits || !validGroup || m.cols > MAX_MATRIX_COLS ||
             m.recordBytes != expectedRecBytes)

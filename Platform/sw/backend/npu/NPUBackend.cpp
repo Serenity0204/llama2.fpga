@@ -49,7 +49,7 @@ bool NPUBackend::canAccelerateLinear(const QuantMatrix& w) const
     {
         return false;
     }
-    if (w.wbits != 8 && !(w.wbits == 4 && w.gshift >= 5 && w.gshift <= 7))
+    if (w.wbits != 8 && !(w.wbits == 6 && NPUDriver::isV7()) && !(w.wbits == 4 && w.gshift >= 5 && w.gshift <= 7))
     {
         return false;
     }
@@ -73,6 +73,10 @@ int NPUBackend::chooseChunkSize(const QuantMatrix& w, Epilogue epi, int maxToken
     else if (epi == Epilogue::Out16 || epi == Epilogue::Residual)
     {
         outStride = alignUp(static_cast<size_t>(w.rows) * sizeof(int16_t), DMA_ALIGNMENT);
+    }
+    else if (epi == Epilogue::Residual32)
+    {
+        outStride = alignUp(static_cast<size_t>(w.rows) * sizeof(int32_t), DMA_ALIGNMENT);
     }
 
     int limit = NPUDriver::maxVectors();
@@ -378,8 +382,8 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
         }
     }
 
-    // For Residual, load the n existing accumulator vectors into outAct[j * outStride].
-    if (epi == Epilogue::Residual)
+    // For Residual / Residual32, load the n existing accumulator vectors into outAct[j * outStride].
+    if (epi == Epilogue::Residual || epi == Epilogue::Residual32)
     {
         for (int j = 0; j < n; ++j)
         {
@@ -553,6 +557,27 @@ void NPUBackend::gemvResidual(const QuantMatrix& w, Span<const int8_t> x, Span<i
     }
 
     CPUBackend::gemvResidual(w, x, accOut);
+}
+
+void NPUBackend::gemvResidual32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> accOut)
+{
+    if (!NPUDriver::isV7() || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS ||
+        this->chooseChunkSize(w, Epilogue::Residual32, 1) < 1)
+    {
+        CPUBackend::gemvResidual32(w, x, accOut);
+        return;
+    }
+
+    ScopedProfile profile(ProfileOp::Gemv);
+    MatrixView<const int8_t> xView(x.data(), 1u, static_cast<size_t>(w.cols));
+    const size_t outBytes = static_cast<size_t>(w.rows) * sizeof(int32_t);
+    if (this->runGemmChunkOut(w, xView, 0u, 1, Epilogue::Residual32, sizeof(int32_t),
+                              reinterpret_cast<uint8_t*>(accOut.data()), outBytes))
+    {
+        return;
+    }
+
+    CPUBackend::gemvResidual32(w, x, accOut);
 }
 
 void NPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> out)
@@ -779,6 +804,35 @@ void NPUBackend::gemmResidual(const QuantMatrix& w, MatrixView<const int8_t> x, 
         {
             CPUBackend::gemmResidual(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
                                      accOut.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
+            return;
+        }
+        t += n;
+    }
+}
+
+void NPUBackend::gemmResidual32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut)
+{
+    const int numTokens = static_cast<int>(x.rows());
+    const int chunkMax = this->chooseChunkSize(w, Epilogue::Residual32, numTokens);
+    if (!NPUDriver::isV7() || numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
+    {
+        CPUBackend::gemmResidual32(w, x, accOut);
+        return;
+    }
+
+    ScopedProfile profile(ProfileOp::Gemm);
+    const size_t rowStrideBytes = accOut.stride() * sizeof(int32_t);
+    uint8_t* outBase = reinterpret_cast<uint8_t*>(accOut.data());
+    int t = 0;
+    while (t < numTokens)
+    {
+        const int remaining = numTokens - t;
+        const int n = remaining < chunkMax ? remaining : chunkMax;
+        if (!this->runGemmChunkOut(w, x, static_cast<size_t>(t), n, Epilogue::Residual32, sizeof(int32_t), outBase,
+                                   rowStrideBytes))
+        {
+            CPUBackend::gemmResidual32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)),
+                                       accOut.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)));
             return;
         }
         t += n;

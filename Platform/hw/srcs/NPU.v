@@ -1,13 +1,15 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Single-clock synchronous NPU top-level (NPU v6, Phase 3).
+// Single-clock synchronous NPU top-level (NPU v7).
 //
 // Pure structural wiring connecting:
-//   - npu_cmd_decode, npu_regfile, npu_cmd_fifo (depth 8), npu_dispatcher, npu_perf_cnt
-//   - axi_rd_dma, axi_wr_dma, axi_dma_arbiter
+//   - npu_cmd_decode, npu_regfile, npu_cmd_fifo (depth 16), npu_dispatcher, npu_perf_cnt
+//   - axi_rd_dma (MAX_BURST=256, OUTSTANDING=16, FIFO=32)
+//   - axi_wr_dma (MAX_BURST=32, OUTSTANDING=8, FIFO=32)
+//   - axi_dma_arbiter
 //   - act_sram (64 KiB), act_sram_arbiter
-//   - sys_unit (funct3 = 7, INFO = 0x4E06_0840)
-//   - linear_unit (funct3 = 4, NVEC = 8, DSP48E1 dual-lane SIMD)
+//   - sys_unit (funct3 = 7, INFO = 0x4E07_0840)
+//   - linear_unit (funct3 = 4, NVEC = 8, DSP48E1 dual-lane SIMD, EPI_RES32)
 //   - vec_unit (funct3 = 5, elementwise / LUT VPU)
 //   - attn_unit (funct3 = 6)
 //
@@ -33,7 +35,7 @@ module NPU (
 
     // 128-bit AXI4 master interface
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWADDR" *)
-    (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME M_AXI, PROTOCOL AXI4, DATA_WIDTH 128, ID_WIDTH 4, AWUSER_WIDTH 16, ARUSER_WIDTH 16, NUM_READ_OUTSTANDING 8, NUM_WRITE_OUTSTANDING 8, MAX_BURST_LENGTH 64, HAS_REGION 0" *)
+    (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME M_AXI, PROTOCOL AXI4, DATA_WIDTH 128, ID_WIDTH 4, AWUSER_WIDTH 16, ARUSER_WIDTH 16, NUM_READ_OUTSTANDING 16, NUM_WRITE_OUTSTANDING 8, MAX_BURST_LENGTH 256, HAS_REGION 0" *)
     output wire [31:0]  M_AXI_AWADDR,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI AWLEN" *)
     output wire [7:0]   M_AXI_AWLEN,
@@ -128,7 +130,7 @@ module NPU (
     wire [31:0] fifo_wr_rs1, fifo_wr_rs2, fifo_rs1, fifo_rs2;
     wire [63:0] fifo_wr_arg0, fifo_wr_arg1, fifo_wr_arg2;
     wire [63:0] fifo_arg0, fifo_arg1, fifo_arg2;
-    wire [3:0]  fifo_count;
+    wire [4:0]  fifo_count;
 
     wire        sys_start, lin_start, vec_start, attn_start;
     wire [5:0]  cmd_op;
@@ -168,7 +170,7 @@ module NPU (
     );
 
     npu_cmd_fifo #(
-        .DEPTH(8)
+        .DEPTH(16)
     ) u_cmd_fifo (
         .clk      (clk),
         .rst_n    (rst_n),
@@ -193,7 +195,7 @@ module NPU (
         .count_o  (fifo_count)
     );
 
-    wire [3:0] _unused_fifo_count = fifo_count;
+    wire [4:0] _unused_fifo_count = fifo_count;
 
     npu_dispatcher u_dispatcher (
         .clk           (clk),
@@ -381,9 +383,9 @@ module NPU (
     );
 
     axi_rd_dma #(
-        .MAX_BURST      (64),
-        .MAX_OUTSTANDING(8),
-        .FIFO_DEPTH     (16)
+        .MAX_BURST      (256),
+        .MAX_OUTSTANDING(16),
+        .FIFO_DEPTH     (32)
     ) u_rd_dma (
         .clk           (clk),
         .rst_n         (rst_n),
@@ -419,9 +421,9 @@ module NPU (
     );
 
     axi_wr_dma #(
-        .MAX_BURST      (16),
+        .MAX_BURST      (32),
         .MAX_OUTSTANDING(8),
-        .FIFO_DEPTH     (16)
+        .FIFO_DEPTH     (32)
     ) u_wr_dma (
         .clk            (clk),
         .rst_n          (rst_n),

@@ -24,7 +24,7 @@ module attn_ctrl #(
     output reg  [31:0] result_o,
 
     // Selected datapath mode (0=scores, 1=values, 2=flash)
-    output reg  [1:0]  op_mode_o,
+    (* max_fanout = 16 *) output reg  [1:0]  op_mode_o,
 
     // Shared geometry config latched for datapaths
     output reg  [31:0]        cfg_ddr_addr_o,
@@ -77,9 +77,10 @@ module attn_ctrl #(
     localparam [2:0] ST_IDLE   = 3'd0;
     localparam [2:0] ST_CHECK1 = 3'd1;
     localparam [2:0] ST_CHECK2 = 3'd2;
-    localparam [2:0] ST_SCORE  = 3'd3;
-    localparam [2:0] ST_VALUE  = 3'd4;
-    localparam [2:0] ST_FLASH  = 3'd5;
+    localparam [2:0] ST_CHECK3 = 3'd3;
+    localparam [2:0] ST_SCORE  = 3'd4;
+    localparam [2:0] ST_VALUE  = 3'd5;
+    localparam [2:0] ST_FLASH  = 3'd6;
 
     reg [2:0]  state;
 
@@ -131,8 +132,15 @@ module attn_ctrl #(
     reg  [4:0]  num_kv_heads_r;
     reg  [11:0] dim_r;
     reg  [2:0]  sr_beats_r;
-    reg  [17:0] probs_bytes_r;
+    (* use_dsp = "no" *) reg  [17:0] probs_bytes_r;
     reg  [7:0]  q_stride_r;
+
+    // Registered between ST_CHECK2 and ST_CHECK3 to break kv_dim_w multiply -> bounds -> CE fanout
+    reg  [11:0] kv_dim_w_r;
+    reg         probs_end_ok_r;
+    reg         acc_end_ok_r;
+    reg         q_end_ok_r;
+    reg         out_end_ok_r;
 
     wire [11:0] kv_dim_w   = num_kv_heads_r * in_head_size[7:0];
     wire [18:0] probs_end  = {3'd0, in_act_base} + {1'b0, probs_bytes_r};
@@ -142,7 +150,7 @@ module attn_ctrl #(
 
     wire common_ok = div_ok_r &&
                      (in_head_size >= 16'd8 && in_head_size <= 16'd128 && in_head_size[2:0] == 3'd0) &&
-                     (kv_dim_w[3:0] == 4'd0 && kv_dim_w <= 12'd1024 && kv_dim_w != 12'd0) &&
+                     (kv_dim_w_r[3:0] == 4'd0 && kv_dim_w_r <= 12'd1024 && kv_dim_w_r != 12'd0) &&
                      (dim_r <= 12'd1024 && dim_r != 12'd0);
 
     wire score_ok = (op_r == OP_SCORES) && common_ok &&
@@ -150,26 +158,26 @@ module attn_ctrl #(
                     (rs2_r[3:0] == 4'd0) &&
                     (in_act_base[3:0] == 4'd0) &&
                     (in_block_len >= 16'd1 && in_block_len <= 16'd4096) &&
-                    (q_end <= ACT_BYTES[16:0]);
+                    q_end_ok_r;
 
     wire value_ok = (op_r == OP_VALUES) && common_ok &&
                     (rs1_r[3:0] == 4'd0) &&
                     (in_act_base[3:0] == 4'd0) &&
                     (in_acc_act[3:0] == 4'd0) &&
                     (in_block_len >= 16'd1 && in_block_len <= 16'd512) &&
-                    (probs_end <= ACT_BYTES[18:0]) &&
-                    (acc_end <= ACT_BYTES[16:0]);
+                    probs_end_ok_r &&
+                    acc_end_ok_r;
 
     wire flash_ok = (op_r == OP_FLASH) && common_ok &&
                     (rs1_r[3:0] == 4'd0) &&
                     (rs2_r[3:0] == 4'd0) &&
                     (in_exp_ddr[3:0] == 4'd0) &&
                     (in_act_base[3:0] == 4'd0) &&
-                    (q_end <= ACT_BYTES[16:0]) &&
+                    q_end_ok_r &&
                     (in_block_len >= 16'd1 && in_block_len <= 16'd4096) &&
                     (in_score_rq_s >= 6'd1 && in_score_rq_s <= 6'd62) &&
                     (in_attend_rq_s >= 6'd1 && in_attend_rq_s <= 6'd62) &&
-                    (!in_last_block || ((in_acc_act[3:0] == 4'd0) && (out_end <= ACT_BYTES[16:0])));
+                    (!in_last_block || ((in_acc_act[3:0] == 4'd0) && out_end_ok_r));
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -186,6 +194,11 @@ module attn_ctrl #(
             sr_beats_r            <= 3'd0;
             probs_bytes_r         <= 18'd0;
             q_stride_r            <= 8'd0;
+            kv_dim_w_r            <= 12'd0;
+            probs_end_ok_r        <= 1'b0;
+            acc_end_ok_r          <= 1'b0;
+            q_end_ok_r            <= 1'b0;
+            out_end_ok_r          <= 1'b0;
             done_o                <= 1'b0;
             result_o              <= 32'd0;
             op_mode_o             <= 2'd0;
@@ -262,12 +275,22 @@ module attn_ctrl #(
                 end
 
                 ST_CHECK2: begin
+                    kv_dim_w_r            <= kv_dim_w;
+                    probs_end_ok_r        <= (probs_end <= ACT_BYTES[18:0]);
+                    acc_end_ok_r          <= (acc_end   <= ACT_BYTES[16:0]);
+                    q_end_ok_r            <= (q_end     <= ACT_BYTES[16:0]);
+                    out_end_ok_r          <= (out_end   <= ACT_BYTES[16:0]);
+
                     cfg_num_kv_heads_o    <= num_kv_heads_r;
-                    cfg_kv_row_beats_o    <= kv_dim_w[10:4];
                     cfg_dim_beats_o       <= dim_r[10:4];
                     cfg_dim_words_o       <= dim_r[10:2];
                     cfg_score_row_beats_o <= sr_beats_r;
                     cfg_q_stride_chunks_o <= q_stride_r;
+                    state                 <= ST_CHECK3;
+                end
+
+                ST_CHECK3: begin
+                    cfg_kv_row_beats_o    <= kv_dim_w_r[10:4];
 
                     if (score_ok) begin
                         op_mode_o     <= 2'd0;

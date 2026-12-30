@@ -81,6 +81,12 @@ void CPUBackend::gemvResidual(const QuantMatrix& w, Span<const int8_t> x, Span<i
     CPUGemv::gemvResidual(w, x, accOut);
 }
 
+void CPUBackend::gemvResidual32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> accOut)
+{
+    ScopedProfile profile(ProfileOp::Gemv);
+    CPUGemv::gemvResidual32(w, x, accOut);
+}
+
 void CPUBackend::gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> out)
 {
     ScopedProfile profile(ProfileOp::Gemv);
@@ -109,6 +115,12 @@ void CPUBackend::gemmResidual(const QuantMatrix& w, MatrixView<const int8_t> x, 
 {
     ScopedProfile profile(ProfileOp::Gemm);
     CPUGemm::gemmResidual(w, x, accOut);
+}
+
+void CPUBackend::gemmResidual32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut)
+{
+    ScopedProfile profile(ProfileOp::Gemm);
+    CPUGemm::gemmResidual32(w, x, accOut);
 }
 
 void CPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> out)

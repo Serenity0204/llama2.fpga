@@ -4,11 +4,11 @@
 //
 // Features:
 //   - 4 MiB 128-bit DDR model initialized to sentinel 0xA5 (loads ddr_init.hex)
-//   - Up to 8 outstanding read bursts & 8 outstanding write responses
+//   - Up to 16 outstanding read bursts & 8 outstanding write responses
 //   - Configurable random AXI4 stalls (+stall=0..90, +seed=<int>)
 //   - Strict AXI4 protocol assertions:
 //       * 4 KiB boundary crossing on every AR and AW burst
-//       * ARSIZE/AWSIZE == 3'b100, BURST == 2'b01, LEN < 64, 16B alignment
+//       * ARSIZE/AWSIZE == 3'b100, BURST == 2'b01, ARLEN <= 255, AWLEN < 32, 16B alignment
 //       * AWVALID/ARVALID/WVALID & payload stability while !READY
 //       * WLAST exact beat == AWLEN
 //       * X/Z checks on control/status/address/data
@@ -285,10 +285,6 @@ module npu_tb;
                     $display("AXI ERR [%0s]: ARSIZE=%b ARBURST=%b", cur_label, M_AXI_ARSIZE, M_AXI_ARBURST);
                     proto_errs = proto_errs + 1;
                 end
-                if (M_AXI_ARLEN >= 8'd64) begin
-                    $display("AXI ERR [%0s]: ARLEN=%0d >= 64", cur_label, M_AXI_ARLEN);
-                    proto_errs = proto_errs + 1;
-                end
                 if (M_AXI_ARADDR[3:0] !== 4'd0) begin
                     $display("AXI ERR [%0s]: ARADDR=%08x unaligned", cur_label, M_AXI_ARADDR);
                     proto_errs = proto_errs + 1;
@@ -311,8 +307,8 @@ module npu_tb;
                     $display("AXI ERR [%0s]: AWSIZE=%b AWBURST=%b", cur_label, M_AXI_AWSIZE, M_AXI_AWBURST);
                     proto_errs = proto_errs + 1;
                 end
-                if (M_AXI_AWLEN >= 8'd64) begin
-                    $display("AXI ERR [%0s]: AWLEN=%0d >= 64", cur_label, M_AXI_AWLEN);
+                if (M_AXI_AWLEN >= 8'd32) begin
+                    $display("AXI ERR [%0s]: AWLEN=%0d >= 32", cur_label, M_AXI_AWLEN);
                     proto_errs = proto_errs + 1;
                 end
                 if (M_AXI_AWADDR[3:0] !== 4'd0) begin
@@ -334,7 +330,7 @@ module npu_tb;
     end
 
     // ------------------------------------------------------------------------
-    // AXI4 Read Slave (up to 8 outstanding AR bursts)
+    // AXI4 Read Slave (up to 16 outstanding AR bursts)
     // ------------------------------------------------------------------------
     reg [31:0] ar_q_addr [0:Q_DEPTH-1];
     reg [7:0]  ar_q_len  [0:Q_DEPTH-1];
@@ -378,8 +374,8 @@ module npu_tb;
             M_AXI_RLAST   <= 1'b0;
             M_AXI_RID     <= 4'd0;
         end else begin
-            // Randomize ARREADY (leave room in queue)
-            if (ar_q_cnt >= 5'd8) begin
+            // Randomize ARREADY (leave room in queue, up to 16 outstanding)
+            if (ar_q_cnt >= 5'd16) begin
                 M_AXI_ARREADY <= 1'b0;
             end else if (stall_pct == 0) begin
                 M_AXI_ARREADY <= 1'b1;

@@ -70,13 +70,14 @@ module linear_datapath #(
 
     // ------------------------------------------------------------------------
     // Alignment stage a0: sync-read x_buf even/odd banks alongside weight beat
+    // Alignment stage a1: register muxed x_buf BRAM outputs before mac_lanes_pair
     // ------------------------------------------------------------------------
     wire [5:0] x_rd_addr = cfg_is_int4_i ? feed_w_beat_idx_i[5:0] : feed_w_beat_idx_i[6:1];
 
     reg               v_a0;
     reg [127:0]       w_beat_a0;
-    reg               is_int4_a0;
-    reg               x_odd_sel_a0;
+    (* max_fanout = 16 *) reg is_int4_a0;
+    (* max_fanout = 16 *) reg x_odd_sel_a0;
     reg [7:0]         scale_a0;
     reg [15:0]        row_idx_a0;
     reg signed [31:0] m_a0;
@@ -86,6 +87,19 @@ module linear_datapath #(
     reg               grp_last_a0;
     reg               row_first_a0;
     reg               row_last_a0;
+
+    reg               v_a1;
+    reg [127:0]       w_beat_a1;
+    reg               is_int4_a1;
+    reg [7:0]         scale_a1;
+    reg [15:0]        row_idx_a1;
+    reg signed [31:0] m_a1;
+    reg [31:0]        s_a1;
+    reg [5:0]         grp_idx_a1;
+    reg               grp_first_a1;
+    reg               grp_last_a1;
+    reg               row_first_a1;
+    reg               row_last_a1;
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -102,22 +116,47 @@ module linear_datapath #(
             grp_last_a0  <= 1'b0;
             row_first_a0 <= 1'b0;
             row_last_a0  <= 1'b0;
+            v_a1         <= 1'b0;
+            w_beat_a1    <= 128'd0;
+            is_int4_a1   <= 1'b0;
+            scale_a1     <= 8'd0;
+            row_idx_a1   <= 16'd0;
+            m_a1         <= 32'sd0;
+            s_a1         <= 32'd0;
+            grp_idx_a1   <= 6'd0;
+            grp_first_a1 <= 1'b0;
+            grp_last_a1  <= 1'b0;
+            row_first_a1 <= 1'b0;
+            row_last_a1  <= 1'b0;
         end else begin
-            v_a0 <= feed_valid_i;
-            if (feed_valid_i) begin
-                w_beat_a0    <= feed_w_beat_i;
-                is_int4_a0   <= cfg_is_int4_i;
-                x_odd_sel_a0 <= feed_w_beat_idx_i[0];
-                scale_a0     <= scale_buf[feed_grp_idx_i];
-                row_idx_a0   <= feed_row_idx_i;
-                m_a0         <= feed_row_m_i;
-                s_a0         <= feed_row_s_i;
-                grp_idx_a0   <= feed_grp_idx_i;
-                grp_first_a0 <= feed_grp_first_i;
-                grp_last_a0  <= feed_grp_last_i;
-                row_first_a0 <= feed_row_first_i;
-                row_last_a0  <= feed_row_last_i;
-            end
+            // Free-running metadata/data regs cut feed_valid_o & v_a0 CE fanout dramatically;
+            // v_a0 / v_a1 qualify all downstream state updates.
+            v_a0         <= feed_valid_i;
+            w_beat_a0    <= feed_w_beat_i;
+            is_int4_a0   <= cfg_is_int4_i;
+            x_odd_sel_a0 <= feed_w_beat_idx_i[0];
+            scale_a0     <= scale_buf[feed_grp_idx_i];
+            row_idx_a0   <= feed_row_idx_i;
+            m_a0         <= feed_row_m_i;
+            s_a0         <= feed_row_s_i;
+            grp_idx_a0   <= feed_grp_idx_i;
+            grp_first_a0 <= feed_grp_first_i;
+            grp_last_a0  <= feed_grp_last_i;
+            row_first_a0 <= feed_row_first_i;
+            row_last_a0  <= feed_row_last_i;
+
+            v_a1         <= v_a0;
+            w_beat_a1    <= w_beat_a0;
+            is_int4_a1   <= is_int4_a0;
+            scale_a1     <= scale_a0;
+            row_idx_a1   <= row_idx_a0;
+            m_a1         <= m_a0;
+            s_a1         <= s_a0;
+            grp_idx_a1   <= grp_idx_a0;
+            grp_first_a1 <= grp_first_a0;
+            grp_last_a1  <= grp_last_a0;
+            row_first_a1 <= row_first_a0;
+            row_last_a1  <= row_last_a0;
         end
     end
 
@@ -166,16 +205,31 @@ module linear_datapath #(
             wire [127:0] x1_b0 = lane1_act ? (is_int4_a0 ? x1_even_q : (x_odd_sel_a0 ? x1_odd_q : x1_even_q)) : 128'd0;
             wire [127:0] x1_b1 = lane1_act ? x1_odd_q : 128'd0;
 
+            reg [127:0] x0_b0_a1, x0_b1_a1, x1_b0_a1, x1_b1_a1;
+            always @(posedge clk) begin
+                if (!rst_n) begin
+                    x0_b0_a1 <= 128'd0;
+                    x0_b1_a1 <= 128'd0;
+                    x1_b0_a1 <= 128'd0;
+                    x1_b1_a1 <= 128'd0;
+                end else begin
+                    x0_b0_a1 <= x0_b0;
+                    x0_b1_a1 <= x0_b1;
+                    x1_b0_a1 <= x1_b0;
+                    x1_b1_a1 <= x1_b1;
+                end
+            end
+
             mac_lanes_pair u_mac_pair (
                 .clk       (clk),
                 .rst_n     (rst_n),
-                .valid_i   (v_a0),
-                .is_int4_i (is_int4_a0),
-                .w_beat_i  (w_beat_a0),
-                .x0_beat0_i(x0_b0),
-                .x0_beat1_i(x0_b1),
-                .x1_beat0_i(x1_b0),
-                .x1_beat1_i(x1_b1),
+                .valid_i   (v_a1),
+                .is_int4_i (is_int4_a1),
+                .w_beat_i  (w_beat_a1),
+                .x0_beat0_i(x0_b0_a1),
+                .x0_beat1_i(x0_b1_a1),
+                .x1_beat0_i(x1_b0_a1),
+                .x1_beat1_i(x1_b1_a1),
                 .valid_o   (mac_valid[p]),
                 .sum0_o    (mac_sum[2*p]),
                 .sum1_o    (mac_sum[2*p+1])
@@ -184,25 +238,25 @@ module linear_datapath #(
     endgenerate
 
     // ------------------------------------------------------------------------
-    // Metadata delay matching mac_lanes_pair 4-cycle latency (m0 -> m1 -> m2 -> m3)
+    // Metadata delay matching mac_lanes_pair 7-cycle latency (m0..m6)
     // ------------------------------------------------------------------------
-    reg [3:0]         v_m;
-    reg               is_int4_m   [0:3];
-    reg [7:0]         scale_m     [0:3];
-    reg [15:0]        row_idx_m   [0:3];
-    reg signed [31:0] m_m         [0:3];
-    reg [31:0]        s_m         [0:3];
-    reg [5:0]         grp_idx_m   [0:3];
-    reg               grp_first_m [0:3];
-    reg               grp_last_m  [0:3];
-    reg               row_first_m [0:3];
-    reg               row_last_m  [0:3];
+    reg [6:0]         v_m;
+    reg               is_int4_m   [0:6];
+    reg [7:0]         scale_m     [0:6];
+    reg [15:0]        row_idx_m   [0:6];
+    reg signed [31:0] m_m         [0:6];
+    reg [31:0]        s_m         [0:6];
+    reg [5:0]         grp_idx_m   [0:6];
+    (* shreg_extract = "no" *) reg               grp_first_m [0:6];
+    (* shreg_extract = "no" *) reg               grp_last_m  [0:6];
+    (* shreg_extract = "no" *) reg               row_first_m [0:6];
+    (* shreg_extract = "no" *) reg               row_last_m  [0:6];
 
     integer st;
     always @(posedge clk) begin
         if (!rst_n) begin
-            v_m <= 4'd0;
-            for (st = 0; st < 4; st = st + 1) begin
+            v_m <= 7'd0;
+            for (st = 0; st < 7; st = st + 1) begin
                 is_int4_m[st]   <= 1'b0;
                 scale_m[st]     <= 8'd0;
                 row_idx_m[st]   <= 16'd0;
@@ -215,19 +269,19 @@ module linear_datapath #(
                 row_last_m[st]  <= 1'b0;
             end
         end else begin
-            v_m[0]         <= v_a0;
-            is_int4_m[0]   <= is_int4_a0;
-            scale_m[0]     <= scale_a0;
-            row_idx_m[0]   <= row_idx_a0;
-            m_m[0]         <= m_a0;
-            s_m[0]         <= s_a0;
-            grp_idx_m[0]   <= grp_idx_a0;
-            grp_first_m[0] <= grp_first_a0;
-            grp_last_m[0]  <= grp_last_a0;
-            row_first_m[0] <= row_first_a0;
-            row_last_m[0]  <= row_last_a0;
+            v_m[0]         <= v_a1;
+            is_int4_m[0]   <= is_int4_a1;
+            scale_m[0]     <= scale_a1;
+            row_idx_m[0]   <= row_idx_a1;
+            m_m[0]         <= m_a1;
+            s_m[0]         <= s_a1;
+            grp_idx_m[0]   <= grp_idx_a1;
+            grp_first_m[0] <= grp_first_a1;
+            grp_last_m[0]  <= grp_last_a1;
+            row_first_m[0] <= row_first_a1;
+            row_last_m[0]  <= row_last_a1;
 
-            for (st = 1; st < 4; st = st + 1) begin
+            for (st = 1; st < 7; st = st + 1) begin
                 v_m[st]         <= v_m[st-1];
                 is_int4_m[st]   <= is_int4_m[st-1];
                 scale_m[st]     <= scale_m[st-1];
@@ -247,10 +301,10 @@ module linear_datapath #(
     // Stage s1: group sum accumulation
     // ------------------------------------------------------------------------
     reg signed [31:0] gsum_r [0:NVEC-1];
-    reg signed [31:0] gs_s1  [0:NVEC-1];
+    (* dont_touch = "true" *) reg signed [31:0] gs_s1  [0:NVEC-1];
     reg               v_s1;
-    reg               is_int4_s1;
-    reg [7:0]         scale_s1;
+    (* max_fanout = 16 *) reg is_int4_s1;
+    (* max_fanout = 16 *) reg [7:0] scale_s1;
     reg               emit_term_s1;
     reg               acc_first_s1;
     reg               acc_last_s1;
@@ -280,19 +334,19 @@ module linear_datapath #(
         end else begin
             v_s1 <= mac_valid[0];
             if (mac_valid[0]) begin
-                is_int4_s1   <= is_int4_m[3];
-                scale_s1     <= scale_m[3];
-                emit_term_s1 <= !is_int4_m[3] || grp_last_m[3];
-                acc_first_s1 <= is_int4_m[3] ? (grp_idx_m[3] == 6'd0) : row_first_m[3];
-                acc_last_s1  <= row_last_m[3];
-                row_idx_s1   <= row_idx_m[3];
-                m_s1         <= m_m[3];
-                s_s1         <= s_m[3];
+                is_int4_s1   <= is_int4_m[6];
+                scale_s1     <= scale_m[6];
+                emit_term_s1 <= !is_int4_m[6] || grp_last_m[6];
+                acc_first_s1 <= is_int4_m[6] ? (grp_idx_m[6] == 6'd0) : row_first_m[6];
+                acc_last_s1  <= row_last_m[6];
+                row_idx_s1   <= row_idx_m[6];
+                m_s1         <= m_m[6];
+                s_s1         <= s_m[6];
 
                 for (v = 0; v < NVEC; v = v + 1) begin
                     sum_ext   = {{10{mac_sum[v][21]}}, mac_sum[v]};
-                    next_gsum = (is_int4_m[3] && !grp_first_m[3]) ? (gsum_r[v] + sum_ext) : sum_ext;
-                    if (is_int4_m[3]) begin
+                    next_gsum = (is_int4_m[6] && !grp_first_m[6]) ? (gsum_r[v] + sum_ext) : sum_ext;
+                    if (is_int4_m[6]) begin
                         gsum_r[v] <= next_gsum;
                     end
                     gs_s1[v] <= next_gsum;
@@ -302,45 +356,83 @@ module linear_datapath #(
     end
 
     // ------------------------------------------------------------------------
-    // Stage s2: optional unsigned uint8 group-scale multiply
+    // Stage s2a: split 32x9 into TWO independent non-cascaded DSP multiplies
+    //            (eliminates 4.37 ns PCIN cascade -> +2.4 ns slack!)
+    // Stage s2b: combine low 32 bits + int4/int8 select
     // ------------------------------------------------------------------------
+    (* dont_touch = "true" *) reg [7:0] scale_s1_rep [0:NVEC-1];
+    (* use_dsp = "yes" *) reg signed [24:0] prod_s2a_hi [0:NVEC-1];
+    (* use_dsp = "yes" *) reg        [24:0] prod_s2a_lo [0:NVEC-1];
+    reg signed [31:0] gs_s2a [0:NVEC-1];
+    (* max_fanout = 16 *) reg v_s2a;
+    reg               is_int4_s2a;
+    reg               acc_first_s2a;
+    reg               acc_last_s2a;
+    reg [15:0]        row_idx_s2a;
+    reg signed [31:0] m_s2a;
+    reg [31:0]        s_s2a;
+
     reg signed [31:0] prod_s2 [0:NVEC-1];
-    reg               v_s2;
+    (* max_fanout = 16 *) reg v_s2;
     reg               acc_first_s2;
     reg               acc_last_s2;
     reg [15:0]        row_idx_s2;
     reg signed [31:0] m_s2;
     reg [31:0]        s_s2;
 
-    reg signed [40:0] scaled_tmp;
+    reg [31:0] scaled_comb_v;
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            v_s2         <= 1'b0;
-            acc_first_s2 <= 1'b0;
-            acc_last_s2  <= 1'b0;
-            row_idx_s2   <= 16'd0;
-            m_s2         <= 32'sd0;
-            s_s2         <= 32'd0;
+            v_s2a         <= 1'b0;
+            is_int4_s2a   <= 1'b0;
+            acc_first_s2a <= 1'b0;
+            acc_last_s2a  <= 1'b0;
+            row_idx_s2a   <= 16'd0;
+            m_s2a         <= 32'sd0;
+            s_s2a         <= 32'd0;
+            v_s2          <= 1'b0;
+            acc_first_s2  <= 1'b0;
+            acc_last_s2   <= 1'b0;
+            row_idx_s2    <= 16'd0;
+            m_s2          <= 32'sd0;
+            s_s2          <= 32'd0;
             for (v = 0; v < NVEC; v = v + 1) begin
-                prod_s2[v] <= 32'sd0;
+                scale_s1_rep[v] <= 8'd0;
+                prod_s2a_hi[v]  <= 25'sd0;
+                prod_s2a_lo[v]  <= 25'd0;
+                gs_s2a[v]       <= 32'sd0;
+                prod_s2[v]      <= 32'sd0;
             end
         end else begin
-            v_s2 <= v_s1 && emit_term_s1;
-            if (v_s1 && emit_term_s1) begin
-                acc_first_s2 <= acc_first_s1;
-                acc_last_s2  <= acc_last_s1;
-                row_idx_s2   <= row_idx_s1;
-                m_s2         <= m_s1;
-                s_s2         <= s_s1;
+            if (mac_valid[0]) begin
                 for (v = 0; v < NVEC; v = v + 1) begin
-                    if (is_int4_s1) begin
-                        scaled_tmp = gs_s1[v] * $signed({1'b0, scale_s1});
-                        prod_s2[v] <= scaled_tmp[31:0];
-                    end else begin
-                        prod_s2[v] <= gs_s1[v];
-                    end
+                    scale_s1_rep[v] <= scale_m[6];
                 end
+            end
+
+            v_s2a         <= v_s1 && emit_term_s1;
+            is_int4_s2a   <= is_int4_s1;
+            acc_first_s2a <= acc_first_s1;
+            acc_last_s2a  <= acc_last_s1;
+            row_idx_s2a   <= row_idx_s1;
+            m_s2a         <= m_s1;
+            s_s2a         <= s_s1;
+            for (v = 0; v < NVEC; v = v + 1) begin
+                prod_s2a_hi[v] <= $signed(gs_s1[v][31:16]) * $signed({1'b0, scale_s1_rep[v]});
+                prod_s2a_lo[v] <= {9'd0, gs_s1[v][15:0]} * {17'd0, scale_s1_rep[v]};
+                gs_s2a[v]      <= gs_s1[v];
+            end
+
+            v_s2         <= v_s2a;
+            acc_first_s2 <= acc_first_s2a;
+            acc_last_s2  <= acc_last_s2a;
+            row_idx_s2   <= row_idx_s2a;
+            m_s2         <= m_s2a;
+            s_s2         <= s_s2a;
+            for (v = 0; v < NVEC; v = v + 1) begin
+                scaled_comb_v = {prod_s2a_hi[v][15:0], 16'd0} + {7'd0, prod_s2a_lo[v]};
+                prod_s2[v] <= is_int4_s2a ? $signed(scaled_comb_v) : gs_s2a[v];
             end
         end
     end
@@ -379,6 +471,6 @@ module linear_datapath #(
         end
     end
 
-    assign busy_o = feed_valid_i || v_a0 || (v_m != 4'd0) || v_s1 || v_s2 || row_out_valid_o;
+    assign busy_o = feed_valid_i || v_a0 || v_a1 || (v_m != 7'd0) || v_s1 || v_s2a || v_s2 || row_out_valid_o;
 
 endmodule

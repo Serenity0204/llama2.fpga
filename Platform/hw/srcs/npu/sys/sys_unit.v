@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // System control & DMA unit (funct3 = 7):
-//   op 0: INFO            -> {16'h4E06, 8'(NVEC), 8'(ACT_KB)} = 32'h4E06_0840
+//   op 0: INFO            -> {16'h4E07, 8'(NVEC), 8'(ACT_KB)} = 32'h4E07_0840
 //   op 1: COUNTER         -> rs1[1:0]: 0=busy, 1=rd_beats, 2=rd_stalls, 3=wr_beats
 //   op 2: CLEAR_COUNTERS  -> clear all 4 performance counters
 //   op 3: DMA_LOAD        -> copy DDR (rs1) -> act_sram (rs2[15:0]), bytes=rs2[31:16]
@@ -77,7 +77,7 @@ module sys_unit #(
     localparam [31:0] STATUS_OK   = 32'd0;
     localparam [31:0] STATUS_BAD  = {2'd1, 30'd0};
     localparam [31:0] STATUS_ERR  = {2'd2, 30'd0};
-    localparam [31:0] INFO_WORD   = {16'h4E06, NVEC[7:0], ACT_KB[7:0]};
+    localparam [31:0] INFO_WORD   = {16'h4E07, NVEC[7:0], ACT_KB[7:0]};
     localparam integer ACT_BYTES  = ACT_KB * 1024;
 
     localparam [2:0] ST_IDLE       = 3'd0;
@@ -107,10 +107,10 @@ module sys_unit #(
     assign wr_in_data_o        = st_buf_data;
     assign wr_in_strb_o        = 16'hFFFF;
 
-    // Issue SRAM read whenever buffer is empty (or being consumed) and no read is in flight
+    // Issue SRAM read whenever buffer is empty (no cross-module wr_in_ready_i path into act_sram/beats_rem)
     wire st_buf_consume = st_buf_valid && wr_in_ready_i;
     wire st_issue_rd    = (state == ST_ST_STREAM) && (beats_rem_r != 13'd0) &&
-                          !st_rd_pending && (!st_buf_valid || st_buf_consume);
+                          !st_rd_pending && !st_buf_valid;
 
     assign sram_rd_en_o   = st_issue_rd;
     assign sram_rd_addr_o = act_idx_r;

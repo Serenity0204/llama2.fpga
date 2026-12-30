@@ -4,15 +4,16 @@
 //
 // Features:
 //   - AXI4 4 KiB burst-boundary splitting
-//   - MAX_BURST = 64 beats (1024 B), MAX_OUTSTANDING = 8 read bursts in flight
-//   - 16-beat FWFT output FIFO hiding short consumer stalls
+//   - MAX_BURST = 256 beats (4096 B), MAX_OUTSTANDING = 16 read bursts in flight
+//   - 32-beat FWFT output FIFO hiding short consumer stalls
+//   - 2-stage AR burst calculation pipeline (AR_CALC1 -> AR_CALC2) for 150 MHz+
 //   - Sticky RRESP error tracking
 //////////////////////////////////////////////////////////////////////////////////
 
 module axi_rd_dma #(
-    parameter integer MAX_BURST       = 64,
-    parameter integer MAX_OUTSTANDING = 8,
-    parameter integer FIFO_DEPTH      = 16
+    parameter integer MAX_BURST       = 256,
+    parameter integer MAX_OUTSTANDING = 16,
+    parameter integer FIFO_DEPTH      = 32
 ) (
     input  wire         clk,
     input  wire         rst_n,
@@ -69,9 +70,11 @@ module axi_rd_dma #(
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
 
-    localparam [1:0] AR_IDLE = 2'd0;
-    localparam [1:0] AR_CALC = 2'd1;
-    localparam [1:0] AR_SEND = 2'd2;
+    localparam [1:0] AR_IDLE  = 2'd0;
+    localparam [1:0] AR_CALC1 = 2'd1;
+    localparam [1:0] AR_CALC2 = 2'd2;
+    localparam [1:0] AR_SEND  = 2'd3;
+    reg        ar_calc_phase;
 
     reg [1:0]  ar_state;
     reg [31:0] cur_addr;
@@ -80,6 +83,9 @@ module axi_rd_dma #(
     reg [23:0] row_beats_r;
     reg [23:0] row_rem;
     reg [15:0] rows_rem;
+    reg [8:0]  beats_to_4k_r;
+    reg [8:0]  rem_capped_r;
+    reg [8:0]  next_burst_r;
     reg [8:0]  burst_beats_r;
     reg [4:0]  outstanding;
 
@@ -117,23 +123,28 @@ module axi_rd_dma #(
     assign busy_o       = axi_active_o || !fifo_empty;
     assign cmd_ready    = !busy_o;
 
-    // 4 KiB boundary calculation for cur_addr (16B-aligned)
-    wire [8:0] beats_to_4k = 9'd256 - {1'b0, cur_addr[11:4]};
-    wire [8:0] max_b       = MAX_BURST[8:0];
-    wire [8:0] rem_capped  = (row_rem > {15'd0, max_b}) ? max_b : row_rem[8:0];
-    wire [8:0] next_burst  = (rem_capped > beats_to_4k) ? beats_to_4k : rem_capped;
+    // 4 KiB boundary calculation for cur_addr (16B-aligned, 1..256 beats, 2-stage registered)
+    wire [8:0] beats_to_4k   = 9'd256 - {1'b0, cur_addr[11:4]};
+    wire [8:0] max_b         = MAX_BURST[8:0];
+    wire [8:0] rem_capped    = (row_rem > {15'd0, max_b}) ? max_b : row_rem[8:0];
+    wire [8:0] next_burst_c  = (rem_capped_r > beats_to_4k_r) ? beats_to_4k_r : rem_capped_r;
+    wire [8:0] next_burst_m1 = next_burst_r - 9'd1;
 
     wire can_issue_ar = (outstanding < MAX_OUTSTANDING[4:0]);
 
     always @(posedge clk) begin
         if (!rst_n) begin
             ar_state      <= AR_IDLE;
+            ar_calc_phase <= 1'b0;
             cur_addr      <= 32'd0;
             row_addr      <= 32'd0;
             row_stride_r  <= 32'd0;
             row_beats_r   <= 24'd0;
             row_rem       <= 24'd0;
             rows_rem      <= 16'd0;
+            beats_to_4k_r <= 9'd0;
+            rem_capped_r  <= 9'd0;
+            next_burst_r  <= 9'd0;
             burst_beats_r <= 9'd0;
             outstanding   <= 5'd0;
             err_o         <= 1'b0;
@@ -165,17 +176,30 @@ module axi_rd_dma #(
                             row_beats_r  <= cmd_row_beats;
                             row_rem      <= cmd_row_beats;
                             rows_rem     <= cmd_num_rows;
-                            ar_state     <= AR_CALC;
+                            ar_calc_phase <= 1'b0;
+                            ar_state      <= AR_CALC1;
                         end
                     end
                 end
 
-                AR_CALC: begin
+                AR_CALC1: begin
+                    if (!ar_calc_phase) begin
+                        beats_to_4k_r <= beats_to_4k;
+                        rem_capped_r  <= rem_capped;
+                        ar_calc_phase <= 1'b1;
+                    end else begin
+                        next_burst_r  <= next_burst_c;
+                        ar_calc_phase <= 1'b0;
+                        ar_state      <= AR_CALC2;
+                    end
+                end
+
+                AR_CALC2: begin
                     if (can_issue_ar) begin
                         M_AXI_ARADDR  <= cur_addr;
-                        M_AXI_ARLEN   <= next_burst[7:0] - 8'd1;
+                        M_AXI_ARLEN   <= next_burst_m1[7:0];
                         M_AXI_ARVALID <= 1'b1;
-                        burst_beats_r <= next_burst;
+                        burst_beats_r <= next_burst_r;
                         ar_state      <= AR_SEND;
                     end
                 end
@@ -186,13 +210,13 @@ module axi_rd_dma #(
                         if (row_rem > {15'd0, burst_beats_r}) begin
                             row_rem  <= row_rem - {15'd0, burst_beats_r};
                             cur_addr <= cur_addr + {19'd0, burst_beats_r, 4'b0000};
-                            ar_state <= AR_CALC;
+                            ar_state <= AR_CALC1;
                         end else if (rows_rem > 16'd1) begin
                             rows_rem <= rows_rem - 16'd1;
                             row_addr <= row_addr + row_stride_r;
                             cur_addr <= row_addr + row_stride_r;
                             row_rem  <= row_beats_r;
-                            ar_state <= AR_CALC;
+                            ar_state <= AR_CALC1;
                         end else begin
                             rows_rem <= 16'd0;
                             row_rem  <= 24'd0;

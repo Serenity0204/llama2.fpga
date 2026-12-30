@@ -37,7 +37,7 @@ namespace
         {
             return false;
         }
-        if (w.wbits != 8 && !(w.wbits == 4 && w.gshift >= 5 && w.gshift <= 7))
+        if (w.wbits != 8 && !(w.wbits == 6 && NPUDriver::isV7()) && !(w.wbits == 4 && w.gshift >= 5 && w.gshift <= 7))
         {
             return false;
         }
@@ -355,10 +355,17 @@ void Transformer::runTileLayers(Span<const int> tileTokens, int startPos, int se
             ScopedProfile profile(ProfileOp::OutProj);
             if (hdr)
             {
-                this->backend->gemmOut32(layer.wo, attnMat, resDelta32Mat);
-                for (size_t t = 0; t < numTokens; ++t)
+                if (NPUDriver::isV7())
                 {
-                    addShiftedResidual(x32Mat[t], resDelta32Mat[t], 0);
+                    this->backend->gemmResidual32(layer.wo, attnMat, x32Mat);
+                }
+                else
+                {
+                    this->backend->gemmOut32(layer.wo, attnMat, resDelta32Mat);
+                    for (size_t t = 0; t < numTokens; ++t)
+                    {
+                        addShiftedResidual(x32Mat[t], resDelta32Mat[t], 0);
+                    }
                 }
             }
             else
@@ -422,10 +429,22 @@ void Transformer::runTileLayers(Span<const int> tileTokens, int startPos, int se
             ScopedProfile profile(ProfileOp::FfnDown);
             if (hdr)
             {
-                this->backend->gemmOut32(layer.w2, hpMat, resDelta32Mat);
-                for (size_t t = 0; t < numTokens; ++t)
+                bool allZeroShift = NPUDriver::isV7();
+                for (size_t t = 0; allZeroShift && t < numTokens; ++t)
                 {
-                    addShiftedResidual(x32Mat[t], resDelta32Mat[t], hpShiftK[t]);
+                    allZeroShift = (hpShiftK[t] == 0);
+                }
+                if (allZeroShift)
+                {
+                    this->backend->gemmResidual32(layer.w2, hpMat, x32Mat);
+                }
+                else
+                {
+                    this->backend->gemmOut32(layer.w2, hpMat, resDelta32Mat);
+                    for (size_t t = 0; t < numTokens; ++t)
+                    {
+                        addShiftedResidual(x32Mat[t], resDelta32Mat[t], hpShiftK[t]);
+                    }
                 }
             }
             else
@@ -667,8 +686,15 @@ void Transformer::runSingleTokenLayers(int token, int pos, int seqId)
             ScopedProfile profile(ProfileOp::OutProj);
             if (hdr)
             {
-                this->backend->gemvOut32(layer.wo, attnVec, resDelta32Vec);
-                addShiftedResidual(x32Vec, resDelta32Vec, 0);
+                if (NPUDriver::isV7())
+                {
+                    this->backend->gemvResidual32(layer.wo, attnVec, x32Vec);
+                }
+                else
+                {
+                    this->backend->gemvOut32(layer.wo, attnVec, resDelta32Vec);
+                    addShiftedResidual(x32Vec, resDelta32Vec, 0);
+                }
             }
             else
             {
@@ -722,8 +748,15 @@ void Transformer::runSingleTokenLayers(int token, int pos, int seqId)
             ScopedProfile profile(ProfileOp::FfnDown);
             if (hdr)
             {
-                this->backend->gemvOut32(layer.w2, hpVec, resDelta32Vec);
-                addShiftedResidual(x32Vec, resDelta32Vec, hpShiftK);
+                if (NPUDriver::isV7() && hpShiftK == 0)
+                {
+                    this->backend->gemvResidual32(layer.w2, hpVec, x32Vec);
+                }
+                else
+                {
+                    this->backend->gemvOut32(layer.w2, hpVec, resDelta32Vec);
+                    addShiftedResidual(x32Vec, resDelta32Vec, hpShiftK);
+                }
             }
             else
             {
@@ -1036,11 +1069,20 @@ bool Transformer::runResidentDecodeLayers(int token, int pos, int seqId, uint16_
             ScopedProfile profile(ProfileOp::OutProj);
             if (hdr)
             {
-                NPUDriver::LinearCmd woCmd = {&layer.wo, lay.attn, dimU16, 1, Epilogue::Out32, 0u, 0u,
-                                              this->resDelta32.data()};
-                const NPUDriver::VecResAdd32Cmd addCmd = {lay.x, 0u, dim, true, this->resDelta32.data(), 0};
-                ok = ok && NPUDriver::linearAsync(woCmd).ok();
-                ok = ok && NPUDriver::vecResAdd32Async(addCmd).ok();
+                if (NPUDriver::isV7())
+                {
+                    NPUDriver::LinearCmd woCmd = {&layer.wo, lay.attn, dimU16, 1, Epilogue::Residual32, lay.x,
+                                                  static_cast<uint16_t>(dim * sizeof(int32_t)), nullptr};
+                    ok = ok && NPUDriver::linearAsync(woCmd).ok();
+                }
+                else
+                {
+                    NPUDriver::LinearCmd woCmd = {&layer.wo, lay.attn, dimU16, 1, Epilogue::Out32, 0u, 0u,
+                                                  this->resDelta32.data()};
+                    const NPUDriver::VecResAdd32Cmd addCmd = {lay.x, 0u, dim, true, this->resDelta32.data(), 0};
+                    ok = ok && NPUDriver::linearAsync(woCmd).ok();
+                    ok = ok && NPUDriver::vecResAdd32Async(addCmd).ok();
+                }
             }
             else
             {
@@ -1110,11 +1152,20 @@ bool Transformer::runResidentDecodeLayers(int token, int pos, int seqId, uint16_
             ScopedProfile profile(ProfileOp::FfnDown);
             if (hdr)
             {
-                NPUDriver::LinearCmd w2Cmd = {&layer.w2, lay.hp, padHiddenU16, 1, Epilogue::Out32, 0u, 0u,
-                                              this->resDelta32.data()};
-                const NPUDriver::VecResAdd32Cmd addCmd = {lay.x, 0u, dim, true, this->resDelta32.data(), hpShiftK};
-                ok = ok && NPUDriver::linearAsync(w2Cmd).ok();
-                ok = ok && NPUDriver::vecResAdd32Async(addCmd).ok();
+                if (NPUDriver::isV7() && hpShiftK == 0)
+                {
+                    NPUDriver::LinearCmd w2Cmd = {&layer.w2, lay.hp, padHiddenU16, 1, Epilogue::Residual32, lay.x,
+                                                  static_cast<uint16_t>(dim * sizeof(int32_t)), nullptr};
+                    ok = ok && NPUDriver::linearAsync(w2Cmd).ok();
+                }
+                else
+                {
+                    NPUDriver::LinearCmd w2Cmd = {&layer.w2, lay.hp, padHiddenU16, 1, Epilogue::Out32, 0u, 0u,
+                                                  this->resDelta32.data()};
+                    const NPUDriver::VecResAdd32Cmd addCmd = {lay.x, 0u, dim, true, this->resDelta32.data(), hpShiftK};
+                    ok = ok && NPUDriver::linearAsync(w2Cmd).ok();
+                    ok = ok && NPUDriver::vecResAdd32Async(addCmd).ok();
+                }
             }
             else
             {

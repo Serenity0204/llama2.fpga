@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Streaming Elementwise / LUT Vector Datapath (vec_dp, NPU v6 Phase 3).
+// Pipelined Streaming Elementwise / LUT Vector Datapath (vec_dp, NPU v7).
 //
 // All 6 VPU ops are 100% bit-exact with CPUVectorOps.cpp and
 // Transformer.cpp::addShiftedResidual:
@@ -11,13 +11,12 @@
 //   4: VEC_RES_ADD32    (in-place int32 += shifted int32 from SRAM or DDR)
 //   5: VEC_REQUANT      (int32 -> int8)
 //
-// Features:
-//   - Tagged LUT cache ({cache_valid, cache_ddr_addr, cache_is257}) skips DMA
-//     reload on repeated calls with the same LUT address.
-//   - Tail-byte masking on sram_wr_strb handles ANY size >= 1 (including
-//     stories260K hiddenDim = 172) without corrupting adjacent SRAM bytes.
-//   - Full AXI SLVERR drain & LUT cache invalidation on error.
-//   - Shares 1 external requant_pipe + 1 external vec_math unit.
+// NPU v7 upgrades for 150 MHz+ closure & throughput:
+//   - Every DSP input and LUT/BRAM read output is strictly registered.
+//   - Hot inner element loops are pipelined at ~1 element/cycle (SWIGLU8,
+//     SWIGLU16 Pass 1 & 2, RMSNORM MAX/SS/OUT, RES_ADD32, ROPE, REQUANT).
+//   - 2-cycle CLZ/shift, 2-stage 64-bit partial-product adds, registered abs32.
+//   - Tail-byte masking on sram_wr_strb handles ANY size >= 1 (e.g. 172, 65).
 //////////////////////////////////////////////////////////////////////////////////
 
 module vec_dp #(
@@ -149,100 +148,97 @@ module vec_dp #(
     // ------------------------------------------------------------------------
     // Local memories:
     //   - Cached SiLU LUT (257 x 16b in 264 slots for 33 x 8 DMA beats)
+    //   - Dual-read copy keeps both y0 and y1 LUT reads registered in 1 cycle
     //   - RoPE cos_sin_buf (128 x 16b for max headSize = 128)
     // ------------------------------------------------------------------------
     reg        cache_valid_r;
     reg [31:0] cache_ddr_addr_r;
     reg        cache_is257_r;
 
-    (* ram_style = "distributed" *) reg signed [15:0] lut_mem [0:263];
-    (* ram_style = "distributed" *) reg signed [15:0] cs_mem  [0:127];
+    (* ram_style = "distributed" *) reg signed [15:0] lut_mem  [0:263];
+    (* ram_style = "distributed" *) reg signed [15:0] lut_mem2 [0:263];
+    (* ram_style = "distributed" *) reg signed [15:0] cs_mem   [0:127];
 
     // ------------------------------------------------------------------------
-    // FSM states (7-bit encoding, dedicated state per step)
+    // FSM states
     // ------------------------------------------------------------------------
-    localparam [6:0]
-        S_IDLE            = 7'd0,
-        S_DMA_CMD         = 7'd1,
-        S_DMA_DRAIN       = 7'd2,
-        S_TBL_RECV        = 7'd3,
-        S_TBL_UNPACK      = 7'd4,
+    localparam [5:0]
+        S_IDLE            = 6'd0,
+        S_DMA_CMD         = 6'd1,
+        S_DMA_DRAIN       = 6'd2,
+        S_TBL_RECV        = 6'd3,
+        S_TBL_UNPACK      = 6'd4,
         // op 0: VEC_RMSNORM
-        S_NRM_MAX_RD      = 7'd5,
-        S_NRM_MAX_WAIT    = 7'd6,
-        S_NRM_MAX_PROC    = 7'd7,
-        S_NRM_SHIFT       = 7'd8,
-        S_NRM_SS_RD       = 7'd9,
-        S_NRM_SS_WAIT     = 7'd10,
-        S_NRM_SS_PROC     = 7'd11,
-        S_NRM_SS_MUL      = 7'd12,
-        S_NRM_SS_ACC      = 7'd13,
-        S_NRM_WAIT_MEAN   = 7'd14,
-        S_NRM_WAIT_SQRT   = 7'd15,
-        S_NRM_WAIT_INV    = 7'd16,
-        S_NRM_OUT_RD      = 7'd17,
-        S_NRM_OUT_WAIT    = 7'd18,
-        S_NRM_OUT_DMA     = 7'd19,
-        S_NRM_OUT_SEL     = 7'd20,
-        S_NRM_OUT_MUL1    = 7'd21,
-        S_NRM_OUT_MUL2    = 7'd22,
-        S_NRM_OUT_PUSH    = 7'd23,
+        S_NRM_MAX_RD      = 6'd5,
+        S_NRM_MAX_WAIT    = 6'd6,
+        S_NRM_MAX_ISS     = 6'd7,
+        S_NRM_MAX_DRAIN   = 6'd8,
+        S_NRM_CLZ         = 6'd9,
+        S_NRM_SHIFT       = 6'd10,
+        S_NRM_EPS         = 6'd11,
+        S_NRM_SS_RD       = 6'd12,
+        S_NRM_SS_WAIT     = 6'd13,
+        S_NRM_SS_ISS      = 6'd14,
+        S_NRM_SS_DRAIN    = 6'd15,
+        S_NRM_WAIT_MEAN   = 6'd16,
+        S_NRM_WAIT_SQRT   = 6'd17,
+        S_NRM_WAIT_INV    = 6'd18,
+        S_NRM_OUT_RD      = 6'd19,
+        S_NRM_OUT_WAIT    = 6'd20,
+        S_NRM_OUT_DMA     = 6'd21,
+        S_NRM_OUT_ISS     = 6'd22,
         // op 1: VEC_ROPE
-        S_ROPE_RD         = 7'd24,
-        S_ROPE_WAIT       = 7'd25,
-        S_ROPE_LD_C       = 7'd26,
-        S_ROPE_LD_S       = 7'd27,
-        S_ROPE_MUL        = 7'd28,
-        S_ROPE_PUSH0      = 7'd29,
-        S_ROPE_PUSH1      = 7'd30,
+        S_ROPE_RD         = 6'd23,
+        S_ROPE_WAIT       = 6'd24,
+        S_ROPE_LD_C       = 6'd25,
+        S_ROPE_LD_S       = 6'd26,
+        S_ROPE_MUL        = 6'd27,
+        S_ROPE_PUSH0      = 6'd28,
+        S_ROPE_PUSH1      = 6'd29,
         // op 2: VEC_SWIGLU8
-        S_SW8_RD_H1       = 7'd31,
-        S_SW8_WAIT_H1     = 7'd32,
-        S_SW8_RD_H3       = 7'd33,
-        S_SW8_WAIT_H3     = 7'd34,
-        S_SW8_LUT         = 7'd35,
-        S_SW8_MUL         = 7'd36,
-        S_SW8_PUSH        = 7'd37,
+        S_SW8_RD_H1       = 6'd30,
+        S_SW8_WAIT_H1     = 6'd31,
+        S_SW8_RD_H3       = 6'd32,
+        S_SW8_WAIT_H3     = 6'd33,
+        S_SW8_ISS         = 6'd34,
         // op 3: VEC_SWIGLU16_DYN
-        S_SW16_P1_RD_H1   = 7'd38,
-        S_SW16_P1_WAIT_H1 = 7'd39,
-        S_SW16_P1_RD_H3   = 7'd40,
-        S_SW16_P1_WAIT_H3 = 7'd41,
-        S_SW16_P1_PREP    = 7'd42,
-        S_SW16_P1_LUT0    = 7'd43,
-        S_SW16_P1_LUT1    = 7'd44,
-        S_SW16_P1_INTERP  = 7'd45,
-        S_SW16_P1_MUL     = 7'd46,
-        S_SW16_P1_PUSH    = 7'd47,
-        S_SW16_DRAIN_P1   = 7'd48,
-        S_SW16_CALC_SH    = 7'd49,
-        S_SW16_P2_RD      = 7'd50,
-        S_SW16_P2_WAIT    = 7'd51,
-        S_SW16_P2_RND     = 7'd52,
-        S_SW16_P2_PROC    = 7'd53,
+        S_SW16_P1_RD_H1   = 6'd35,
+        S_SW16_P1_WAIT_H1 = 6'd36,
+        S_SW16_P1_RD_H3   = 6'd37,
+        S_SW16_P1_WAIT_H3 = 6'd38,
+        S_SW16_P1_ISS     = 6'd39,
+        S_SW16_DRAIN_P1   = 6'd40,
+        S_SW16_CLZ        = 6'd41,
+        S_SW16_CALC_SH    = 6'd42,
+        S_SW16_P2_RD      = 6'd43,
+        S_SW16_P2_WAIT    = 6'd44,
+        S_SW16_P2_ISS     = 6'd45,
+        S_SW16_P2_DRAIN   = 6'd46,
         // op 4: VEC_RES_ADD32
-        S_RES_RD_X        = 7'd54,
-        S_RES_WAIT_X      = 7'd55,
-        S_RES_RD_D        = 7'd56,
-        S_RES_WAIT_D      = 7'd57,
-        S_RES_DMA_D       = 7'd58,
-        S_RES_SHIFT       = 7'd59,
-        S_RES_PROC        = 7'd60,
+        S_RES_RD_X        = 6'd47,
+        S_RES_WAIT_X      = 6'd48,
+        S_RES_RD_D        = 6'd49,
+        S_RES_WAIT_D      = 6'd50,
+        S_RES_DMA_D       = 6'd51,
+        S_RES_ISS         = 6'd52,
+        S_RES_DRAIN       = 6'd53,
         // op 5: VEC_REQUANT
-        S_RQ_RD           = 7'd61,
-        S_RQ_WAIT         = 7'd62,
-        S_RQ_PUSH         = 7'd63,
+        S_RQ_RD           = 6'd54,
+        S_RQ_WAIT         = 6'd55,
+        S_RQ_PUSH         = 6'd56,
         // Drain & finish
-        S_WAIT_RQ_DRAIN   = 7'd64,
-        S_FINISH          = 7'd65;
+        S_WAIT_RQ_DRAIN   = 6'd57,
+        S_FINISH          = 6'd58;
 
-    reg [6:0] state;
-    reg [6:0] dma_next_state;
+    reg [5:0] state;
+    reg [5:0] dma_next_state;
 
     // Latched config copies
     reg [2:0]         op_r;
     reg [ACT_AW-1:0]  act0_base_r, act1_base_r, act2_base_r, tmp_base_r;
     reg [12:0]        size_r;
+    (* max_fanout = 8 *) reg [12:0]        size_m1_r;
+    reg [12:0]        size_m2_r;
     reg [7:0]         head_size_r;
     reg [6:0]         half_head_r;
     reg               flag_r;
@@ -252,7 +248,7 @@ module vec_dp #(
     reg [31:0]        rq_s_r;
 
     // Loop & staging registers
-    reg [12:0]  idx_r;
+    (* max_fanout = 8 *) reg [12:0]  idx_r;
     reg [12:0]  head_base_r;
     reg [6:0]   f_idx_r;
     reg [127:0] beat_a_r;
@@ -264,39 +260,87 @@ module vec_dp #(
     reg         tbl_is_rope;
     reg         tbl_is_lut;
 
+    // Shared CLZ & max-abs tracking registers
+    reg [31:0] max_abs_r;
+    reg [5:0]  clz_r;
+    reg        rq_abs_v_r;
+    reg [31:0] rq_abs_r;
+
     // RMSNorm registers
-    reg [31:0]        max_abs_r;
     reg [4:0]         nrm_shift_r;
+    reg [63:0]        nrm_eps_term_r;
     reg [63:0]        ss_r;
-    reg signed [16:0] xi_s_r;
-    (* use_dsp = "yes" *) reg [33:0] xi_sq_r;
     reg [46:0]        inv_r;
-    (* use_dsp = "yes" *) reg signed [32:0] p_hi_r;
-    (* use_dsp = "yes" *) reg signed [33:0] p_mid_r;
-    (* use_dsp = "yes" *) reg signed [33:0] p_lo_r;
-    reg signed [63:0] nrm_prod_r;
-    reg signed [31:0] nrm_rq_m_r;
-    reg [31:0]        nrm_rq_s_r;
+    // RMSNorm MAX pipeline: s0=abs32 -> commit max_abs_r
+    reg               nrm_max_v_r;
+    reg [31:0]        nrm_max_abs_r;
+    // RMSNorm SS pipeline: s0=shift -> s1=mul -> s2=acc
+    reg               ss_v0, ss_v1;
+    (* dont_touch = "true" *) reg signed [16:0] ss_xi_r;
+    (* use_dsp = "yes" *) reg [33:0] ss_sq_r;
+    // RMSNorm OUT pipeline: s0=sel -> s1=mul1 -> s2=add1 -> s3=add2 -> s4=rnd -> push
+    reg               no_v0, no_v1, no_v2, no_v3, no_v4;
+    reg [3:0]         no_i0, no_i1, no_i2, no_i3, no_i4;
+    reg               no_l0, no_l1, no_l2, no_l3, no_l4;
+    (* dont_touch = "true" *) reg signed [31:0] no_m0, no_m1, no_m2, no_m3, no_m4;
+    reg [31:0]        no_s0, no_s1, no_s2, no_s3, no_s4;
+    reg signed [16:0] no_xi_r;
+    (* use_dsp = "yes" *) reg signed [32:0] no_phi_r;
+    (* use_dsp = "yes" *) reg signed [33:0] no_pmid_r;
+    (* use_dsp = "yes" *) reg signed [33:0] no_plo_r;
+    reg signed [63:0] no_pm_r;
+    reg signed [63:0] no_plo_ext_r;
+    reg signed [63:0] no_prod_r;
+    reg signed [31:0] no_t32_r;
 
     // RoPE registers
     reg signed [15:0] rope_a_r, rope_b_r, rope_c_r, rope_s_r;
     (* use_dsp = "yes" *) reg signed [31:0] rope_ac_r, rope_bs_r, rope_as_r, rope_bc_r;
 
-    // SwiGLU registers
-    reg signed [15:0] sw_y0_r, sw_y1_r, sw_h3_r;
-    reg signed [7:0]  sw8_h3_r;
-    reg [7:0]         sw_idx_r;
-    reg [7:0]         sw_frac_r;
-    reg signed [17:0] sw_silu_r;
-    (* use_dsp = "yes" *) reg signed [33:0] sw_prod_r;
+    // SwiGLU8 pipeline: s0=lut_cap -> s1=dsp_areg -> s2=mul -> s3=fabric_iso -> push
+    reg               sw8_v0, sw8_v0b, sw8_v1, sw8_v2;
+    reg [3:0]         sw8_i0, sw8_i0b, sw8_i1, sw8_i2;
+    reg               sw8_l0, sw8_l0b, sw8_l1, sw8_l2;
+    reg signed [15:0] sw8_y_s0, sw8_y_r;
+    reg signed [7:0]  sw8_h3_s0, sw8_h3_r;
+    (* use_dsp = "yes" *) reg signed [23:0] sw8_prod_r;
+    (* use_dsp = "no", dont_touch = "true" *) reg signed [23:0] sw8_prod_s2;
+
+    // SwiGLU16 Pass 1 pipeline: s0=prep -> s1=lut0/1 -> s2=dy -> s3=imul -> s4=iadd -> s5=mul -> s6=fabric_iso -> push
+    reg               sw16_v0, sw16_v1, sw16_v2, sw16_v3, sw16_v4, sw16_v5, sw16_v6;
+    reg [1:0]         sw16_i0, sw16_i1, sw16_i2, sw16_i3, sw16_i4, sw16_i5, sw16_i6;
+    reg               sw16_l0, sw16_l1, sw16_l2, sw16_l3, sw16_l4, sw16_l5, sw16_l6;
+    reg [7:0]         sw16_idx0;
+    reg [7:0]         sw16_f0, sw16_f1, sw16_f2;
+    reg signed [15:0] sw16_h0, sw16_h1, sw16_h2, sw16_h3, sw16_h4;
+    reg signed [15:0] sw16_y0_1, sw16_y0_2, sw16_y0_3;
+    reg signed [15:0] sw16_y1_1;
+    reg signed [16:0] sw16_dy_2;
+    (* use_dsp = "yes" *) reg signed [25:0] sw16_imul_3;
+    reg signed [17:0] sw16_silu_4;
+    (* use_dsp = "yes" *) reg signed [33:0] sw16_prod_5;
+    (* use_dsp = "no", dont_touch = "true" *) reg signed [31:0] sw16_prod_s6;
+
+    // SwiGLU16 Pass 2 pipeline: s0=add_half -> s1=shift+sat8 -> wr
     reg [4:0]         sw_shift_out_r;
     reg signed [31:0] sw16_half32_r;
-    reg [7:0]         sw16_out8_r;
+    reg               sp2_v0, sp2_v1, sp2_v2;
+    reg [3:0]         sp2_i0, sp2_i1, sp2_i2;
+    reg               sp2_l0, sp2_l1, sp2_l2;
+    reg signed [31:0] sp2_raw0, sp2_sum0;
+    reg signed [31:0] sp2_rnd1;
+    reg [7:0]         sp2_out2;
 
-    // Residual Add32 pipeline registers (breaks 64b shift+round+add+sat32 path)
+    // Residual Add32 pipeline: s0=pre_round -> s1=shift -> s2=add64 -> s3=sat32+wr
     reg signed [63:0] res_half_r;
-    reg signed [63:0] res_x64_r;
-    reg signed [63:0] res_d_shifted_r;
+    reg               res_sh_pos_r;
+    reg               res_sh_zero_r;
+    reg               rs_v0, rs_v1, rs_v2, rs_v3;
+    reg [1:0]         rs_i0, rs_i1, rs_i2, rs_i3;
+    reg               rs_l0, rs_l1, rs_l2, rs_l3;
+    reg signed [63:0] rs_x0, rs_x1;
+    reg signed [63:0] rs_dpre0, rs_dsh1, rs_sum2;
+    reg signed [31:0] rs_sat3;
 
     // Output writer registers
     reg              wr_mode_i32_r;
@@ -304,7 +348,12 @@ module vec_dp #(
     reg [127:0]      wr_beat_buf_r;
     reg [15:0]       wr_strb_buf_r;
     reg              rq_drain_seen_last_r;
-    reg              sram_rd_wait_r;
+    reg              rq_r_v;
+    reg signed [31:0] rq_r_out;
+    reg [7:0]        rq_r_s8;
+    reg [4:0]        rq_r_meta;
+    reg [1:0]        sram_rd_wait_r;
+    (* keep = "true" *) reg [127:0] sram_rd_cap_r;
     reg              err_r;
     reg [29:0]       val_r;
 
@@ -324,65 +373,56 @@ module vec_dp #(
     wire [2:0]         rope_b_slot = idx_r[2:0] + 3'd1;
     wire signed [15:0] cur_rope_b  = $signed(beat_a_r[16*rope_b_slot +: 16]);
 
-    wire is_last_elem      = (idx_r + 13'd1 == size_r);
-    wire is_last_rope_pair = (idx_r + 13'd2 == size_r);
+    wire is_last_elem      = (idx_r == size_m1_r);
+    wire is_last_rope_pair = (idx_r == size_m2_r);
 
     // Beat counts
     wire [12:0] size_p1      = size_r + 13'd1;
-    wire [12:0] size_p3      = size_r + 13'd3;
     wire [11:0] nrm_rq_beats = size_p1[12:1];
-    wire [10:0] res_d_beats  = size_p3[12:2];
     wire [7:0]  hs_p7        = cfg_head_size_i + 8'd7;
     wire [4:0]  rope_beats   = hs_p7[7:3];
 
-    // RMSNorm partial-product combine & shift
-    wire signed [63:0] nrm_p_hi_ext  = {p_hi_r[31:0], 32'd0};
-    wire signed [63:0] nrm_p_mid_ext = {{14{p_mid_r[33]}}, p_mid_r, 16'd0};
-    wire signed [63:0] nrm_p_lo_ext  = {{30{p_lo_r[33]}}, p_lo_r};
-    wire signed [63:0] nrm_t64       = (nrm_prod_r + 64'sd2097152) >>> 22;
+    // RMSNorm partial-product combine & shift (pure registered inputs per stage)
+    wire signed [63:0] no_phi_ext  = {no_phi_r[31:0], 32'd0};
+    wire signed [63:0] no_pmid_ext = {{14{no_pmid_r[33]}}, no_pmid_r, 16'd0};
+    wire signed [63:0] no_plo_ext  = {{30{no_plo_r[33]}}, no_plo_r};
+    wire signed [63:0] no_t64      = (no_prod_r + 64'sd2097152) >>> 22;
 
-    wire [5:0]  nrm_clz      = clz32(max_abs_r);
-    wire [4:0]  nrm_sh_calc  = (max_abs_r > 32'd32767) ? (5'd17 - nrm_clz[4:0]) : 5'd0;
+    wire [4:0]  nrm_sh_calc  = (max_abs_r > 32'd32767) ? (5'd17 - clz_r[4:0]) : 5'd0;
     wire [5:0]  nrm_sh_x2    = {nrm_shift_r, 1'b0};
     wire [63:0] nrm_eps_term = (nrm_sh_x2 < 6'd32) ? ({32'd0, eps_or_shift_r} >> nrm_sh_x2[4:0]) : 64'd0;
 
     // SwiGLU8 LUT index: int8(h1) + 128 in [0..255]
     wire signed [8:0] sw8_idx_s = {cur_a_i8[7], cur_a_i8} + 9'sd128;
 
-    // SwiGLU16 PWL math
-    wire [16:0]        sw_u17        = {cur_a_i16[15], cur_a_i16} + 17'sd32768;
-    wire signed [16:0] sw_dy         = {sw_y1_r[15], sw_y1_r} - {sw_y0_r[15], sw_y0_r};
-    wire signed [25:0] sw_interp_num = $signed(sw_dy) * $signed({1'b0, sw_frac_r}) + 26'sd128;
-    wire signed [17:0] sw_silu_val   = $signed({{2{sw_y0_r[15]}}, sw_y0_r}) + $signed(sw_interp_num[25:8]);
+    // SwiGLU16 PWL math (registered between every operation)
+    wire [16:0]        sw_u17       = {cur_a_i16[15], cur_a_i16} + 17'sd32768;
+    wire signed [25:0] sw_interp_n  = sw16_imul_3 + 26'sd128;
+    wire signed [17:0] sw_silu_val  = $signed({{2{sw16_y0_3[15]}}, sw16_y0_3}) + $signed(sw_interp_n[25:8]);
 
-    wire [5:0]        sw_clz       = clz32(max_abs_r);
-    wire [5:0]        sw_sh_raw    = (max_abs_r > 32'd127) ? (6'd25 - sw_clz) : 6'd0;
-    wire [4:0]        sw_sh_clamp  = (sw_sh_raw > 6'd24) ? 5'd24 : sw_sh_raw[4:0];
-    wire signed [5:0] sw_hp_k_calc = 6'sd12 - $signed({1'b0, sw_sh_clamp});
+    wire [5:0]        sw_sh_raw     = (max_abs_r > 32'd127) ? (6'd25 - clz_r) : 6'd0;
+    wire [4:0]        sw_sh_clamp   = (sw_sh_raw > 6'd24) ? 5'd24 : sw_sh_raw[4:0];
+    wire signed [5:0] sw_hp_k_calc  = 6'sd12 - $signed({1'b0, sw_sh_clamp});
 
-    // SwiGLU16 Pass 2 rounding (matches C++ int32_t (tmp + half) >> shiftOut)
-    wire signed [31:0] sw16_sum32   = cur_a_i32 + sw16_half32_r;
-    wire signed [31:0] sw16_rounded = (sw_shift_out_r == 5'd0) ? cur_a_i32 : (sw16_sum32 >>> sw_shift_out_r);
-    wire [7:0]         sw16_out8    = sat8(sw16_rounded);
+    // SwiGLU16 Pass 2 rounding (stage 1)
+    wire signed [31:0] sp2_rounded  = (sw_shift_out_r == 5'd0) ? sp2_raw0 : (sp2_sum0 >>> sw_shift_out_r);
 
-    // Residual Add32 math (stage 1: shift/round, stage 2: add + sat32)
-    wire signed [63:0] res_x64 = {{32{cur_a_i32[31]}}, cur_a_i32};
-    wire signed [63:0] res_d64 = {{32{cur_b_i32[31]}}, cur_b_i32};
-    wire [4:0]         res_sh_neg = (~eps_or_shift_r[4:0]) + 5'd1;
+    // Residual Add32 math (stage 0 pre-round, stage 1 shift, stage 2 add, stage 3 sat32+wr)
+    wire signed [63:0] res_x64      = {{32{cur_a_i32[31]}}, cur_a_i32};
+    wire signed [63:0] res_d64      = {{32{cur_b_i32[31]}}, cur_b_i32};
+    wire [4:0]         res_sh_neg   = (~eps_or_shift_r[4:0]) + 5'd1;
     reg  signed [63:0] res_d_shifted;
-    wire signed [63:0] res_sum64 = res_x64_r + res_d_shifted_r;
-    wire [31:0]        res_out32 = sat32(res_sum64);
     always @(*) begin
-        if (eps_or_shift_r > 32'sd0) begin
-            res_d_shifted = (res_d64 + res_half_r) >>> eps_or_shift_r[4:0];
-        end else if (eps_or_shift_r == 32'sd0) begin
-            res_d_shifted = res_d64;
+        if (res_sh_pos_r) begin
+            res_d_shifted = rs_dpre0 >>> eps_or_shift_r[4:0];
+        end else if (res_sh_zero_r) begin
+            res_d_shifted = rs_dpre0;
         end else begin
-            res_d_shifted = res_d64 <<< res_sh_neg;
+            res_d_shifted = rs_dpre0 <<< res_sh_neg;
         end
     end
 
-    // Requant pipe output staging (combinational)
+    // Requant pipe output staging (combinational from registered rq_r_* stage)
     reg [127:0] nxt_wr_beat;
     reg [15:0]  nxt_wr_strb;
     reg         nxt_wr_flush;
@@ -390,20 +430,20 @@ module vec_dp #(
         nxt_wr_beat  = wr_beat_buf_r;
         nxt_wr_strb  = wr_strb_buf_r;
         nxt_wr_flush = 1'b0;
-        if (rq_valid_i) begin
+        if (rq_r_v) begin
             if (wr_mode_i32_r) begin
-                nxt_wr_beat[32*rq_meta_i[1:0] +: 32] = rq_out_i;
-                nxt_wr_strb[4*rq_meta_i[1:0] +: 4]   = 4'hF;
-                nxt_wr_flush = (rq_meta_i[1:0] == 2'd3) || rq_meta_i[4];
+                nxt_wr_beat[32*rq_r_meta[1:0] +: 32] = rq_r_out;
+                nxt_wr_strb[4*rq_r_meta[1:0] +: 4]   = 4'hF;
+                nxt_wr_flush = (rq_r_meta[1:0] == 2'd3) || rq_r_meta[4];
             end else begin
-                nxt_wr_beat[8*rq_meta_i[3:0] +: 8] = sat8(rq_out_i);
-                nxt_wr_strb[rq_meta_i[3:0]]        = 1'b1;
-                nxt_wr_flush = (rq_meta_i[3:0] == 4'd15) || rq_meta_i[4];
+                nxt_wr_beat[8*rq_r_meta[3:0] +: 8] = rq_r_s8;
+                nxt_wr_strb[rq_r_meta[3:0]]        = 1'b1;
+                nxt_wr_flush = (rq_r_meta[3:0] == 4'd15) || rq_r_meta[4];
             end
         end
     end
 
-    // Direct write staging (for RES_ADD32 & SWIGLU16 Pass 2)
+    // Direct write staging (for RES_ADD32 & SWIGLU16 Pass 2 pipeline outputs)
     reg [127:0] dir_wr_beat;
     reg [15:0]  dir_wr_strb;
     reg         dir_wr_flush;
@@ -411,14 +451,14 @@ module vec_dp #(
         dir_wr_beat  = wr_beat_buf_r;
         dir_wr_strb  = wr_strb_buf_r;
         dir_wr_flush = 1'b0;
-        if (state == S_RES_PROC) begin
-            dir_wr_beat[32*idx_r[1:0] +: 32] = res_out32;
-            dir_wr_strb[4*idx_r[1:0] +: 4]   = 4'hF;
-            dir_wr_flush = (idx_r[1:0] == 2'd3) || is_last_elem;
-        end else if (state == S_SW16_P2_PROC) begin
-            dir_wr_beat[8*idx_r[3:0] +: 8] = sw16_out8_r;
-            dir_wr_strb[idx_r[3:0]]        = 1'b1;
-            dir_wr_flush = (idx_r[3:0] == 4'd15) || is_last_elem;
+        if (rs_v3) begin
+            dir_wr_beat[32*rs_i3 +: 32] = rs_sat3;
+            dir_wr_strb[4*rs_i3 +: 4]   = 4'hF;
+            dir_wr_flush = (rs_i3 == 2'd3) || rs_l3;
+        end else if (sp2_v2) begin
+            dir_wr_beat[8*sp2_i2 +: 8] = sp2_out2;
+            dir_wr_strb[sp2_i2]        = 1'b1;
+            dir_wr_flush = (sp2_i2 == 4'd15) || sp2_l2;
         end
     end
 
@@ -427,14 +467,13 @@ module vec_dp #(
     wire [ACT_AW-1:0] idx_beat_i16 = {{(ACT_AW-10){1'b0}}, idx_r[12:3]};
     wire [ACT_AW-1:0] idx_beat_i8  = {{(ACT_AW-9){1'b0}},  idx_r[12:4]};
 
-    // LUT cache tag compare
+    // LUT cache tag compare (registered into lut_cache_hit_r in S_IDLE -> S_DISPATCH)
     wire lut_is257_req = (cfg_op_i == OP_SWIGLU16DYN);
-    wire lut_cache_hit = cache_valid_r &&
-                         (cache_ddr_addr_r == cfg_ddr_addr_i) &&
-                         (cache_is257_r == lut_is257_req);
+    reg  lut_cache_hit_r;
+    reg  lut_chk_pend_r;
 
     // ------------------------------------------------------------------------
-    // Sequential FSM
+    // Sequential FSM + streaming pipelines
     // ------------------------------------------------------------------------
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -467,12 +506,16 @@ module vec_dp #(
             cache_valid_r        <= 1'b0;
             cache_ddr_addr_r     <= 32'd0;
             cache_is257_r        <= 1'b0;
+            lut_cache_hit_r      <= 1'b0;
+            lut_chk_pend_r       <= 1'b0;
             op_r                 <= 3'd0;
             act0_base_r          <= {ACT_AW{1'b0}};
             act1_base_r          <= {ACT_AW{1'b0}};
             act2_base_r          <= {ACT_AW{1'b0}};
             tmp_base_r           <= {ACT_AW{1'b0}};
             size_r               <= 13'd0;
+            size_m1_r            <= 13'd0;
+            size_m2_r            <= 13'd0;
             head_size_r          <= 8'd0;
             half_head_r          <= 7'd0;
             flag_r               <= 1'b0;
@@ -492,17 +535,52 @@ module vec_dp #(
             tbl_is_rope          <= 1'b0;
             tbl_is_lut           <= 1'b0;
             max_abs_r            <= 32'd0;
+            clz_r                <= 6'd0;
+            rq_abs_v_r           <= 1'b0;
+            rq_abs_r             <= 32'd0;
             nrm_shift_r          <= 5'd0;
+            nrm_eps_term_r       <= 64'd0;
             ss_r                 <= 64'd0;
-            xi_s_r               <= 17'sd0;
-            xi_sq_r              <= 34'd0;
             inv_r                <= 47'd0;
-            p_hi_r               <= 33'sd0;
-            p_mid_r              <= 34'sd0;
-            p_lo_r               <= 34'sd0;
-            nrm_prod_r           <= 64'd0;
-            nrm_rq_m_r           <= 32'sd0;
-            nrm_rq_s_r           <= 32'd0;
+            nrm_max_v_r          <= 1'b0;
+            nrm_max_abs_r        <= 32'd0;
+            ss_v0                <= 1'b0;
+            ss_v1                <= 1'b0;
+            ss_xi_r              <= 17'sd0;
+            ss_sq_r              <= 34'd0;
+            no_v0                <= 1'b0;
+            no_v1                <= 1'b0;
+            no_v2                <= 1'b0;
+            no_v3                <= 1'b0;
+            no_v4                <= 1'b0;
+            no_i0                <= 4'd0;
+            no_i1                <= 4'd0;
+            no_i2                <= 4'd0;
+            no_i3                <= 4'd0;
+            no_i4                <= 4'd0;
+            no_l0                <= 1'b0;
+            no_l1                <= 1'b0;
+            no_l2                <= 1'b0;
+            no_l3                <= 1'b0;
+            no_l4                <= 1'b0;
+            no_m0                <= 32'sd0;
+            no_m1                <= 32'sd0;
+            no_m2                <= 32'sd0;
+            no_m3                <= 32'sd0;
+            no_m4                <= 32'sd0;
+            no_s0                <= 32'd0;
+            no_s1                <= 32'd0;
+            no_s2                <= 32'd0;
+            no_s3                <= 32'd0;
+            no_s4                <= 32'd0;
+            no_xi_r              <= 17'sd0;
+            no_phi_r             <= 33'sd0;
+            no_pmid_r            <= 34'sd0;
+            no_plo_r             <= 34'sd0;
+            no_pm_r              <= 64'sd0;
+            no_plo_ext_r         <= 64'sd0;
+            no_prod_r            <= 64'sd0;
+            no_t32_r             <= 32'sd0;
             rope_a_r             <= 16'sd0;
             rope_b_r             <= 16'sd0;
             rope_c_r             <= 16'sd0;
@@ -511,36 +589,148 @@ module vec_dp #(
             rope_bs_r            <= 32'sd0;
             rope_as_r            <= 32'sd0;
             rope_bc_r            <= 32'sd0;
-            sw_y0_r              <= 16'sd0;
-            sw_y1_r              <= 16'sd0;
-            sw_h3_r              <= 16'sd0;
+            sw8_v0               <= 1'b0;
+            sw8_v0b              <= 1'b0;
+            sw8_v1               <= 1'b0;
+            sw8_v2               <= 1'b0;
+            sw8_i0               <= 4'd0;
+            sw8_i0b              <= 4'd0;
+            sw8_i1               <= 4'd0;
+            sw8_i2               <= 4'd0;
+            sw8_l0               <= 1'b0;
+            sw8_l0b              <= 1'b0;
+            sw8_l1               <= 1'b0;
+            sw8_l2               <= 1'b0;
+            sw8_y_s0             <= 16'sd0;
+            sw8_y_r              <= 16'sd0;
+            sw8_h3_s0            <= 8'sd0;
             sw8_h3_r             <= 8'sd0;
-            sw_idx_r             <= 8'd0;
-            sw_frac_r            <= 8'd0;
-            sw_silu_r            <= 18'sd0;
-            sw_prod_r            <= 34'sd0;
+            sw8_prod_r           <= 24'sd0;
+            sw8_prod_s2          <= 24'sd0;
+            sw16_v0              <= 1'b0;
+            sw16_v1              <= 1'b0;
+            sw16_v2              <= 1'b0;
+            sw16_v3              <= 1'b0;
+            sw16_v4              <= 1'b0;
+            sw16_v5              <= 1'b0;
+            sw16_v6              <= 1'b0;
+            sw16_i0              <= 2'd0;
+            sw16_i1              <= 2'd0;
+            sw16_i2              <= 2'd0;
+            sw16_i3              <= 2'd0;
+            sw16_i4              <= 2'd0;
+            sw16_i5              <= 2'd0;
+            sw16_i6              <= 2'd0;
+            sw16_l0              <= 1'b0;
+            sw16_l1              <= 1'b0;
+            sw16_l2              <= 1'b0;
+            sw16_l3              <= 1'b0;
+            sw16_l4              <= 1'b0;
+            sw16_l5              <= 1'b0;
+            sw16_l6              <= 1'b0;
+            sw16_idx0            <= 8'd0;
+            sw16_f0              <= 8'd0;
+            sw16_f1              <= 8'd0;
+            sw16_f2              <= 8'd0;
+            sw16_h0              <= 16'sd0;
+            sw16_h1              <= 16'sd0;
+            sw16_h2              <= 16'sd0;
+            sw16_h3              <= 16'sd0;
+            sw16_h4              <= 16'sd0;
+            sw16_y0_1            <= 16'sd0;
+            sw16_y0_2            <= 16'sd0;
+            sw16_y0_3            <= 16'sd0;
+            sw16_y1_1            <= 16'sd0;
+            sw16_dy_2            <= 17'sd0;
+            sw16_imul_3          <= 26'sd0;
+            sw16_silu_4          <= 18'sd0;
+            sw16_prod_5          <= 34'sd0;
+            sw16_prod_s6         <= 32'sd0;
             sw_shift_out_r       <= 5'd0;
             sw16_half32_r        <= 32'sd0;
-            sw16_out8_r          <= 8'd0;
+            sp2_v0               <= 1'b0;
+            sp2_v1               <= 1'b0;
+            sp2_v2               <= 1'b0;
+            sp2_i0               <= 4'd0;
+            sp2_i1               <= 4'd0;
+            sp2_i2               <= 4'd0;
+            sp2_l0               <= 1'b0;
+            sp2_l1               <= 1'b0;
+            sp2_l2               <= 1'b0;
+            sp2_raw0             <= 32'sd0;
+            sp2_sum0             <= 32'sd0;
+            sp2_rnd1             <= 32'sd0;
+            sp2_out2             <= 8'd0;
             res_half_r           <= 64'sd0;
-            res_x64_r            <= 64'sd0;
-            res_d_shifted_r      <= 64'sd0;
+            res_sh_pos_r         <= 1'b0;
+            res_sh_zero_r        <= 1'b0;
+            rs_v0                <= 1'b0;
+            rs_v1                <= 1'b0;
+            rs_v2                <= 1'b0;
+            rs_v3                <= 1'b0;
+            rs_i0                <= 2'd0;
+            rs_i1                <= 2'd0;
+            rs_i2                <= 2'd0;
+            rs_i3                <= 2'd0;
+            rs_l0                <= 1'b0;
+            rs_l1                <= 1'b0;
+            rs_l2                <= 1'b0;
+            rs_l3                <= 1'b0;
+            rs_x0                <= 64'sd0;
+            rs_x1                <= 64'sd0;
+            rs_dpre0             <= 64'sd0;
+            rs_dsh1              <= 64'sd0;
+            rs_sum2              <= 64'sd0;
+            rs_sat3              <= 32'sd0;
             wr_mode_i32_r        <= 1'b0;
             wr_beat_addr_r       <= {ACT_AW{1'b0}};
             wr_beat_buf_r        <= 128'd0;
             wr_strb_buf_r        <= 16'd0;
             rq_drain_seen_last_r <= 1'b0;
-            sram_rd_wait_r       <= 1'b0;
+            rq_r_v               <= 1'b0;
+            rq_r_out             <= 32'sd0;
+            rq_r_s8              <= 8'd0;
+            rq_r_meta            <= 5'd0;
+            sram_rd_wait_r       <= 2'd0;
+            sram_rd_cap_r        <= 128'd0;
             err_r                <= 1'b0;
             val_r                <= 30'd0;
         end else begin
-            // Default 1-cycle strobes
-            done_o         <= 1'b0;
-            sqrt_start_o   <= 1'b0;
-            div_start_o    <= 1'b0;
-            rq_valid_o     <= 1'b0;
-            sram_wr_en_o   <= 1'b0;
-            sram_rd_en_o   <= 1'b0;
+            // Default 1-cycle strobes & pipeline valid shifts
+            done_o       <= 1'b0;
+            sqrt_start_o <= 1'b0;
+            div_start_o  <= 1'b0;
+            rq_valid_o   <= 1'b0;
+            sram_wr_en_o  <= 1'b0;
+            sram_rd_en_o  <= 1'b0;
+            sram_rd_cap_r <= sram_rd_data_i;
+            rq_abs_v_r   <= 1'b0;
+            nrm_max_v_r  <= 1'b0;
+            ss_v0        <= 1'b0;
+            ss_v1        <= ss_v0;
+            no_v0        <= 1'b0;
+            no_v1        <= no_v0;
+            no_v2        <= no_v1;
+            no_v3        <= no_v2;
+            no_v4        <= no_v3;
+            sw8_v0       <= 1'b0;
+            sw8_v0b      <= sw8_v0;
+            sw8_v1       <= sw8_v0b;
+            sw8_v2       <= sw8_v1;
+            sw16_v0      <= 1'b0;
+            sw16_v1      <= sw16_v0;
+            sw16_v2      <= sw16_v1;
+            sw16_v3      <= sw16_v2;
+            sw16_v4      <= sw16_v3;
+            sw16_v5      <= sw16_v4;
+            sw16_v6      <= sw16_v5;
+            sp2_v0       <= 1'b0;
+            sp2_v1       <= sp2_v0;
+            sp2_v2       <= sp2_v1;
+            rs_v0        <= 1'b0;
+            rs_v1        <= rs_v0;
+            rs_v2        <= rs_v1;
+            rs_v3        <= rs_v2;
 
             // Sticky AXI read error tracking
             if (rd_err_i && (state != S_IDLE) && (state != S_FINISH)) begin
@@ -550,13 +740,165 @@ module vec_dp #(
                 end
             end
 
-            // Concurrent requant_pipe output sink
-            if (rq_valid_i) begin
-                if (op_r == OP_SWIGLU16DYN) begin
-                    if (abs32(rq_out_i) > max_abs_r) begin
-                        max_abs_r <= abs32(rq_out_i);
-                    end
+            // ----------------------------------------------------------------
+            // Concurrent free-running inner pipelines (1 elem/cyc)
+            // ----------------------------------------------------------------
+            // RMSNorm MAX commit
+            if (nrm_max_v_r && (nrm_max_abs_r > max_abs_r)) begin
+                max_abs_r <= nrm_max_abs_r;
+            end
+
+            // RMSNorm SS: s0 -> s1 (square) -> s2 (acc)
+            if (ss_v0) begin
+                ss_sq_r <= $signed(ss_xi_r) * $signed(ss_xi_r);
+            end
+            if (ss_v1) begin
+                ss_r <= ss_r + {30'd0, ss_sq_r};
+            end
+
+            // RMSNorm OUT: s0 -> s1 (3xDSP) -> s2 (hi+mid) -> s3 (+lo) -> s4 (rnd>>22) -> rq
+            no_i1 <= no_i0; no_l1 <= no_l0; no_m1 <= no_m0; no_s1 <= no_s0;
+            no_i2 <= no_i1; no_l2 <= no_l1; no_m2 <= no_m1; no_s2 <= no_s1;
+            no_i3 <= no_i2; no_l3 <= no_l2; no_m3 <= no_m2; no_s3 <= no_s2;
+            no_i4 <= no_i3; no_l4 <= no_l3; no_m4 <= no_m3; no_s4 <= no_s3;
+            if (no_v0) begin
+                no_phi_r  <= $signed(no_xi_r) * $signed({1'b0, inv_r[46:32]});
+                no_pmid_r <= $signed(no_xi_r) * $signed({1'b0, inv_r[31:16]});
+                no_plo_r  <= $signed(no_xi_r) * $signed({1'b0, inv_r[15:0]});
+            end
+            if (no_v1) begin
+                no_pm_r      <= no_phi_ext + no_pmid_ext;
+                no_plo_ext_r <= no_plo_ext;
+            end
+            if (no_v2) begin
+                no_prod_r <= no_pm_r + no_plo_ext_r;
+            end
+            if (no_v3) begin
+                no_t32_r <= no_t64[31:0];
+            end
+            if (no_v4) begin
+                rq_valid_o <= 1'b1;
+                rq_x_o     <= no_t32_r;
+                rq_m_o     <= no_m4;
+                rq_s_o     <= no_s4;
+                rq_meta_o  <= {no_l4, no_i4};
+            end
+
+            // SwiGLU8: s0 (LUT cap) -> s0b (DSP A/B reg) -> s1 (DSP mul) -> s2 (fabric isolate) -> rq
+            sw8_i0b <= sw8_i0; sw8_l0b <= sw8_l0;
+            sw8_i1  <= sw8_i0b; sw8_l1 <= sw8_l0b;
+            sw8_i2  <= sw8_i1;  sw8_l2 <= sw8_l1;
+            sw8_y_r  <= sw8_y_s0;
+            sw8_h3_r <= sw8_h3_s0;
+            if (sw8_v0b) begin
+                sw8_prod_r <= $signed(sw8_y_r) * $signed(sw8_h3_r);
+            end
+            if (sw8_v1) begin
+                sw8_prod_s2 <= sw8_prod_r;
+            end
+            if (sw8_v2) begin
+                rq_valid_o <= 1'b1;
+                rq_x_o     <= {{8{sw8_prod_s2[23]}}, sw8_prod_s2};
+                rq_m_o     <= rq_m_r;
+                rq_s_o     <= rq_s_r;
+                rq_meta_o  <= {sw8_l2, sw8_i2};
+            end
+
+            // SwiGLU16 Pass 1: s0 (prep) -> s1 (LUT0/1) -> s2 (dy) -> s3 (imul) -> s4 (iadd) -> s5 (mul) -> s6 (isolate) -> rq
+            sw16_i1 <= sw16_i0; sw16_l1 <= sw16_l0; sw16_f1 <= sw16_f0; sw16_h1 <= sw16_h0;
+            sw16_i2 <= sw16_i1; sw16_l2 <= sw16_l1; sw16_f2 <= sw16_f1; sw16_h2 <= sw16_h1;
+            sw16_i3 <= sw16_i2; sw16_l3 <= sw16_l2; sw16_h3 <= sw16_h2;
+            sw16_i4 <= sw16_i3; sw16_l4 <= sw16_l3; sw16_h4 <= sw16_h3;
+            sw16_i5 <= sw16_i4; sw16_l5 <= sw16_l4;
+            sw16_i6 <= sw16_i5; sw16_l6 <= sw16_l5;
+            if (sw16_v0) begin
+                sw16_y0_1 <= lut_mem[{1'b0, sw16_idx0}];
+                sw16_y1_1 <= lut_mem2[{1'b0, sw16_idx0} + 9'd1];
+            end
+            if (sw16_v1) begin
+                sw16_y0_2 <= sw16_y0_1;
+                sw16_dy_2 <= {sw16_y1_1[15], sw16_y1_1} - {sw16_y0_1[15], sw16_y0_1};
+            end
+            if (sw16_v2) begin
+                sw16_y0_3   <= sw16_y0_2;
+                sw16_imul_3 <= $signed(sw16_dy_2) * $signed({1'b0, sw16_f2});
+            end
+            if (sw16_v3) begin
+                sw16_silu_4 <= sw_silu_val;
+            end
+            if (sw16_v4) begin
+                sw16_prod_5 <= $signed(sw16_silu_4) * $signed(sw16_h4);
+            end
+            if (sw16_v5) begin
+                sw16_prod_s6 <= sw16_prod_5[31:0];
+            end
+            if (sw16_v6) begin
+                rq_valid_o <= 1'b1;
+                rq_x_o     <= sw16_prod_s6;
+                rq_m_o     <= rq_m_r;
+                rq_s_o     <= rq_s_r;
+                rq_meta_o  <= {sw16_l6, 2'b00, sw16_i6};
+            end
+
+            // SwiGLU16 Pass 2: s0 (add half) -> s1 (shift) -> s2 (sat8) -> dir_wr
+            sp2_i1 <= sp2_i0; sp2_l1 <= sp2_l0;
+            sp2_i2 <= sp2_i1; sp2_l2 <= sp2_l1;
+            if (sp2_v0) begin
+                sp2_rnd1 <= sp2_rounded;
+            end
+            if (sp2_v1) begin
+                sp2_out2 <= sat8(sp2_rnd1);
+            end
+
+            // Residual Add32: s0 (pre-round) -> s1 (shift) -> s2 (add64) -> s3 (sat32) -> dir_wr
+            rs_i1 <= rs_i0; rs_l1 <= rs_l0; rs_x1 <= rs_x0;
+            rs_i2 <= rs_i1; rs_l2 <= rs_l1;
+            rs_i3 <= rs_i2; rs_l3 <= rs_l2;
+            if (rs_v0) begin
+                rs_dsh1 <= res_d_shifted;
+            end
+            if (rs_v1) begin
+                rs_sum2 <= rs_x1 + rs_dsh1;
+            end
+            if (rs_v2) begin
+                rs_sat3 <= sat32(rs_sum2);
+            end
+
+            // Direct write sink (RES_ADD32 & SWIGLU16 Pass 2 — mutually exclusive with rq_valid_i)
+            if (rs_v3 || sp2_v2) begin
+                if (dir_wr_flush) begin
+                    sram_wr_en_o   <= 1'b1;
+                    sram_wr_addr_o <= wr_beat_addr_r;
+                    sram_wr_data_o <= dir_wr_beat;
+                    sram_wr_strb_o <= dir_wr_strb;
+                    wr_beat_addr_r <= wr_beat_addr_r + {{(ACT_AW-1){1'b0}}, 1'b1};
+                    wr_beat_buf_r  <= 128'd0;
+                    wr_strb_buf_r  <= 16'd0;
+                end else begin
+                    wr_beat_buf_r <= dir_wr_beat;
+                    wr_strb_buf_r <= dir_wr_strb;
                 end
+            end
+
+            // Registered abs32 commit for SwiGLU16 Pass 1 max tracking
+            if (rq_abs_v_r && (rq_abs_r > max_abs_r)) begin
+                max_abs_r <= rq_abs_r;
+            end
+
+            // Register requant_pipe return (breaks out_o -> sat8 -> sram_wr_data_o)
+            rq_r_v <= rq_valid_i;
+            if (rq_valid_i) begin
+                rq_r_out  <= rq_out_i;
+                rq_r_s8   <= sat8(rq_out_i);
+                rq_r_meta <= rq_meta_i;
+                if (op_r == OP_SWIGLU16DYN) begin
+                    rq_abs_v_r <= 1'b1;
+                    rq_abs_r   <= abs32(rq_out_i);
+                end
+            end
+
+            // Concurrent requant_pipe output sink
+            if (rq_r_v) begin
                 if (nxt_wr_flush) begin
                     sram_wr_en_o   <= 1'b1;
                     sram_wr_addr_o <= wr_beat_addr_r;
@@ -569,21 +911,43 @@ module vec_dp #(
                     wr_beat_buf_r <= nxt_wr_beat;
                     wr_strb_buf_r <= nxt_wr_strb;
                 end
-                if (rq_meta_i[4]) begin
+                if (rq_r_meta[4]) begin
                     rq_drain_seen_last_r <= 1'b1;
                 end
             end
 
+            // ----------------------------------------------------------------
+            // Main FSM
+            // ----------------------------------------------------------------
             case (state)
                 // ------------------------------------------------------------
                 S_IDLE: begin
-                    if (start_i) begin
+                    if (lut_chk_pend_r) begin
+                        lut_chk_pend_r <= 1'b0;
+                        if (lut_cache_hit_r) begin
+                            state <= (op_r == OP_SWIGLU16DYN) ? S_SW16_P1_RD_H1 : S_SW8_RD_H1;
+                        end else begin
+                            tbl_is_lut          <= 1'b1;
+                            tbl_wr_idx          <= 9'd0;
+                            tbl_beats_rem       <= (op_r == OP_SWIGLU16DYN) ? 6'd33 : 6'd32;
+                            cache_valid_r       <= 1'b0;
+                            rd_cmd_valid_o      <= 1'b1;
+                            rd_cmd_addr_o       <= ddr_addr_r;
+                            rd_cmd_row_beats_o  <= (op_r == OP_SWIGLU16DYN) ? 24'd33 : 24'd32;
+                            rd_cmd_row_stride_o <= 32'd0;
+                            rd_cmd_num_rows_o   <= 16'd1;
+                            dma_next_state      <= S_TBL_RECV;
+                            state               <= S_DMA_CMD;
+                        end
+                    end else if (start_i) begin
                         op_r                 <= cfg_op_i;
                         act0_base_r          <= cfg_act0_i[ACT_AW+3:4];
                         act1_base_r          <= cfg_act1_i[ACT_AW+3:4];
                         act2_base_r          <= cfg_act2_i[ACT_AW+3:4];
                         tmp_base_r           <= cfg_tmp_act_i[ACT_AW+3:4];
                         size_r               <= cfg_size_i;
+                        size_m1_r            <= cfg_size_i - 13'd1;
+                        size_m2_r            <= cfg_size_i - 13'd2;
                         head_size_r          <= cfg_head_size_i;
                         half_head_r          <= cfg_head_size_i[7:1];
                         flag_r               <= cfg_flag_i;
@@ -600,6 +964,10 @@ module vec_dp #(
                         wr_beat_buf_r        <= 128'd0;
                         wr_strb_buf_r        <= 16'd0;
                         rq_drain_seen_last_r <= 1'b0;
+            rq_r_v               <= 1'b0;
+            rq_r_out             <= 32'sd0;
+            rq_r_s8              <= 8'd0;
+            rq_r_meta            <= 5'd0;
                         err_r                <= 1'b0;
                         val_r                <= 30'd0;
                         tbl_is_rope          <= 1'b0;
@@ -609,6 +977,7 @@ module vec_dp #(
                             OP_RMSNORM: begin
                                 wr_mode_i32_r  <= 1'b0;
                                 wr_beat_addr_r <= cfg_act1_i[ACT_AW+3:4];
+                                nrm_eps_term_r <= {32'd0, cfg_eps_or_shift_i};
                                 state          <= cfg_flag_i ? S_NRM_MAX_RD : S_NRM_SS_RD;
                             end
 
@@ -628,43 +997,17 @@ module vec_dp #(
                             end
 
                             OP_SWIGLU8: begin
-                                wr_mode_i32_r  <= 1'b0;
-                                wr_beat_addr_r <= cfg_act2_i[ACT_AW+3:4];
-                                if (lut_cache_hit) begin
-                                    state <= S_SW8_RD_H1;
-                                end else begin
-                                    tbl_is_lut          <= 1'b1;
-                                    tbl_wr_idx          <= 9'd0;
-                                    tbl_beats_rem       <= 6'd32;
-                                    cache_valid_r       <= 1'b0;
-                                    rd_cmd_valid_o      <= 1'b1;
-                                    rd_cmd_addr_o       <= cfg_ddr_addr_i;
-                                    rd_cmd_row_beats_o  <= 24'd32;
-                                    rd_cmd_row_stride_o <= 32'd0;
-                                    rd_cmd_num_rows_o   <= 16'd1;
-                                    dma_next_state      <= S_TBL_RECV;
-                                    state               <= S_DMA_CMD;
-                                end
+                                wr_mode_i32_r   <= 1'b0;
+                                wr_beat_addr_r  <= cfg_act2_i[ACT_AW+3:4];
+                                lut_cache_hit_r <= cache_valid_r && (cache_ddr_addr_r == cfg_ddr_addr_i) && (cache_is257_r == lut_is257_req);
+                                lut_chk_pend_r  <= 1'b1;
                             end
 
                             OP_SWIGLU16DYN: begin
-                                wr_mode_i32_r  <= 1'b1;
-                                wr_beat_addr_r <= cfg_tmp_act_i[ACT_AW+3:4];
-                                if (lut_cache_hit) begin
-                                    state <= S_SW16_P1_RD_H1;
-                                end else begin
-                                    tbl_is_lut          <= 1'b1;
-                                    tbl_wr_idx          <= 9'd0;
-                                    tbl_beats_rem       <= 6'd33;
-                                    cache_valid_r       <= 1'b0;
-                                    rd_cmd_valid_o      <= 1'b1;
-                                    rd_cmd_addr_o       <= cfg_ddr_addr_i;
-                                    rd_cmd_row_beats_o  <= 24'd33;
-                                    rd_cmd_row_stride_o <= 32'd0;
-                                    rd_cmd_num_rows_o   <= 16'd1;
-                                    dma_next_state      <= S_TBL_RECV;
-                                    state               <= S_DMA_CMD;
-                                end
+                                wr_mode_i32_r   <= 1'b1;
+                                wr_beat_addr_r  <= cfg_tmp_act_i[ACT_AW+3:4];
+                                lut_cache_hit_r <= cache_valid_r && (cache_ddr_addr_r == cfg_ddr_addr_i) && (cache_is257_r == lut_is257_req);
+                                lut_chk_pend_r  <= 1'b1;
                             end
 
                             OP_RES_ADD32: begin
@@ -672,6 +1015,8 @@ module vec_dp #(
                                 wr_beat_addr_r <= cfg_act0_i[ACT_AW+3:4];
                                 res_half_r     <= (cfg_eps_or_shift_i > 32'sd0) ?
                                                   (64'sd1 <<< (cfg_eps_or_shift_i[4:0] - 5'd1)) : 64'sd0;
+                                res_sh_pos_r   <= (cfg_eps_or_shift_i > 32'sd0);
+                                res_sh_zero_r  <= (cfg_eps_or_shift_i == 32'sd0);
                                 if (cfg_flag_i) begin
                                     rd_cmd_valid_o      <= 1'b1;
                                     rd_cmd_addr_o       <= cfg_ddr_addr_i;
@@ -729,7 +1074,8 @@ module vec_dp #(
                     if (tbl_is_rope) begin
                         cs_mem[tbl_wr_idx[6:0]] <= $signed(dma_beat_r[16*unpack_cnt +: 16]);
                     end else begin
-                        lut_mem[tbl_wr_idx] <= $signed(dma_beat_r[16*unpack_cnt +: 16]);
+                        lut_mem[tbl_wr_idx]  <= $signed(dma_beat_r[16*unpack_cnt +: 16]);
+                        lut_mem2[tbl_wr_idx] <= $signed(dma_beat_r[16*unpack_cnt +: 16]);
                     end
                     tbl_wr_idx <= tbl_wr_idx + 9'd1;
                     if (unpack_cnt == 3'd7) begin
@@ -760,7 +1106,7 @@ module vec_dp #(
                 end
 
                 // ------------------------------------------------------------
-                // op 0: VEC_RMSNORM
+                // op 0: VEC_RMSNORM (pipelined MAX / SS / OUT at 1 elem/cyc)
                 // ------------------------------------------------------------
                 S_NRM_MAX_RD: begin
                     sram_rd_en_o   <= 1'b1;
@@ -769,22 +1115,21 @@ module vec_dp #(
                 end
 
                 S_NRM_MAX_WAIT: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
-                        state          <= S_NRM_MAX_PROC;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
+                        state          <= S_NRM_MAX_ISS;
                     end
                 end
 
-                S_NRM_MAX_PROC: begin
-                    if (abs32(cur_a_i32) > max_abs_r) begin
-                        max_abs_r <= abs32(cur_a_i32);
-                    end
+                S_NRM_MAX_ISS: begin
+                    nrm_max_v_r   <= 1'b1;
+                    nrm_max_abs_r <= abs32(cur_a_i32);
                     if (is_last_elem) begin
                         idx_r <= 13'd0;
-                        state <= S_NRM_SHIFT;
+                        state <= S_NRM_MAX_DRAIN;
                     end else begin
                         idx_r <= idx_r + 13'd1;
                         if (idx_r[1:0] == 2'd3) begin
@@ -793,10 +1138,26 @@ module vec_dp #(
                     end
                 end
 
+                S_NRM_MAX_DRAIN: begin
+                    if (!nrm_max_v_r) begin
+                        state <= S_NRM_CLZ;
+                    end
+                end
+
+                S_NRM_CLZ: begin
+                    clz_r <= clz32(max_abs_r);
+                    state <= S_NRM_SHIFT;
+                end
+
                 S_NRM_SHIFT: begin
                     nrm_shift_r <= nrm_sh_calc;
-                    idx_r       <= 13'd0;
-                    state       <= S_NRM_SS_RD;
+                    state       <= S_NRM_EPS;
+                end
+
+                S_NRM_EPS: begin
+                    nrm_eps_term_r <= nrm_eps_term;
+                    idx_r          <= 13'd0;
+                    state          <= S_NRM_SS_RD;
                 end
 
                 S_NRM_SS_RD: begin
@@ -806,51 +1167,46 @@ module vec_dp #(
                 end
 
                 S_NRM_SS_WAIT: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
-                        state          <= S_NRM_SS_PROC;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
+                        state          <= S_NRM_SS_ISS;
                     end
                 end
 
-                S_NRM_SS_PROC: begin
+                S_NRM_SS_ISS: begin
+                    ss_v0 <= 1'b1;
                     if (flag_r) begin
-                        xi_s_r <= (nrm_shift_r > 5'd0) ? $signed(cur_a_i32 >>> nrm_shift_r) : cur_a_i32[16:0];
+                        ss_xi_r <= (nrm_shift_r > 5'd0) ? $signed(cur_a_i32 >>> nrm_shift_r) : cur_a_i32[16:0];
                     end else begin
-                        xi_s_r <= {cur_a_i16[15], cur_a_i16};
+                        ss_xi_r <= {cur_a_i16[15], cur_a_i16};
                     end
-                    state <= S_NRM_SS_MUL;
-                end
-
-                S_NRM_SS_MUL: begin
-                    xi_sq_r <= $signed(xi_s_r) * $signed(xi_s_r);
-                    state   <= S_NRM_SS_ACC;
-                end
-
-                S_NRM_SS_ACC: begin
-                    ss_r <= ss_r + {30'd0, xi_sq_r};
                     if (is_last_elem) begin
-                        idx_r       <= 13'd0;
-                        div_start_o <= 1'b1;
-                        div_num_o   <= (ss_r + {30'd0, xi_sq_r}) << 16;
-                        div_den_o   <= {19'd0, size_r};
-                        state       <= S_NRM_WAIT_MEAN;
+                        idx_r <= 13'd0;
+                        state <= S_NRM_SS_DRAIN;
                     end else begin
                         idx_r <= idx_r + 13'd1;
                         if (flag_r ? (idx_r[1:0] == 2'd3) : (idx_r[2:0] == 3'd7)) begin
                             state <= S_NRM_SS_RD;
-                        end else begin
-                            state <= S_NRM_SS_PROC;
                         end
+                    end
+                end
+
+                S_NRM_SS_DRAIN: begin
+                    if (!ss_v0 && !ss_v1) begin
+                        div_start_o <= 1'b1;
+                        div_num_o   <= ss_r << 16;
+                        div_den_o   <= {19'd0, size_r};
+                        state       <= S_NRM_WAIT_MEAN;
                     end
                 end
 
                 S_NRM_WAIT_MEAN: begin
                     if (div_done_i) begin
                         sqrt_start_o <= 1'b1;
-                        sqrt_x_o     <= div_q_i + nrm_eps_term;
+                        sqrt_x_o     <= div_q_i + nrm_eps_term_r;
                         state        <= S_NRM_WAIT_SQRT;
                     end
                 end
@@ -884,51 +1240,34 @@ module vec_dp #(
                 end
 
                 S_NRM_OUT_WAIT: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
-                        state          <= idx_r[0] ? S_NRM_OUT_SEL : S_NRM_OUT_DMA;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
+                        state          <= idx_r[0] ? S_NRM_OUT_ISS : S_NRM_OUT_DMA;
                     end
                 end
 
                 S_NRM_OUT_DMA: begin
                     if (rd_out_valid_i) begin
                         dma_beat_r <= rd_out_data_i;
-                        state      <= S_NRM_OUT_SEL;
+                        state      <= S_NRM_OUT_ISS;
                     end
                 end
 
-                S_NRM_OUT_SEL: begin
+                S_NRM_OUT_ISS: begin
+                    no_v0 <= 1'b1;
+                    no_i0 <= idx_r[3:0];
+                    no_l0 <= is_last_elem;
                     if (flag_r) begin
-                        xi_s_r <= (nrm_shift_r > 5'd0) ? $signed(cur_a_i32 >>> nrm_shift_r) : cur_a_i32[16:0];
+                        no_xi_r <= (nrm_shift_r > 5'd0) ? $signed(cur_a_i32 >>> nrm_shift_r) : cur_a_i32[16:0];
                     end else begin
-                        xi_s_r <= {cur_a_i16[15], cur_a_i16};
+                        no_xi_r <= {cur_a_i16[15], cur_a_i16};
                     end
-                    nrm_rq_m_r <= idx_r[0] ? $signed(dma_beat_r[95:64])  : $signed(dma_beat_r[31:0]);
-                    nrm_rq_s_r <= idx_r[0] ? dma_beat_r[127:96]          : dma_beat_r[63:32];
-                    state      <= S_NRM_OUT_MUL1;
-                end
+                    no_m0 <= idx_r[0] ? $signed(dma_beat_r[95:64])  : $signed(dma_beat_r[31:0]);
+                    no_s0 <= idx_r[0] ? dma_beat_r[127:96]          : dma_beat_r[63:32];
 
-                S_NRM_OUT_MUL1: begin
-                    p_hi_r  <= $signed(xi_s_r) * $signed({1'b0, inv_r[46:32]});
-                    p_mid_r <= $signed(xi_s_r) * $signed({1'b0, inv_r[31:16]});
-                    p_lo_r  <= $signed(xi_s_r) * $signed({1'b0, inv_r[15:0]});
-                    state   <= S_NRM_OUT_MUL2;
-                end
-
-                S_NRM_OUT_MUL2: begin
-                    nrm_prod_r <= nrm_p_hi_ext + nrm_p_mid_ext + nrm_p_lo_ext;
-                    state      <= S_NRM_OUT_PUSH;
-                end
-
-                S_NRM_OUT_PUSH: begin
-                    rq_valid_o <= 1'b1;
-                    rq_x_o     <= nrm_t64[31:0];
-                    rq_m_o     <= nrm_rq_m_r;
-                    rq_s_o     <= nrm_rq_s_r;
-                    rq_meta_o  <= {is_last_elem, idx_r[3:0]};
                     if (is_last_elem) begin
                         state <= S_WAIT_RQ_DRAIN;
                     end else begin
@@ -936,11 +1275,7 @@ module vec_dp #(
                         if (flag_r ? (idx_r[1:0] == 2'd3) : (idx_r[2:0] == 3'd7)) begin
                             state <= S_NRM_OUT_RD;
                         end else if (idx_r[0]) begin
-                            // Next element is even -> need next norm_rq DMA beat
                             state <= S_NRM_OUT_DMA;
-                        end else begin
-                            // Next element is odd -> reuse dma_beat_r & beat_a_r
-                            state <= S_NRM_OUT_SEL;
                         end
                     end
                 end
@@ -955,11 +1290,11 @@ module vec_dp #(
                 end
 
                 S_ROPE_WAIT: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
                         state          <= S_ROPE_LD_C;
                     end
                 end
@@ -1018,7 +1353,7 @@ module vec_dp #(
                 end
 
                 // ------------------------------------------------------------
-                // op 2: VEC_SWIGLU8
+                // op 2: VEC_SWIGLU8 (pipelined at 1 elem/cyc)
                 // ------------------------------------------------------------
                 S_SW8_RD_H1: begin
                     sram_rd_en_o   <= 1'b1;
@@ -1027,11 +1362,11 @@ module vec_dp #(
                 end
 
                 S_SW8_WAIT_H1: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
                         state          <= S_SW8_RD_H3;
                     end
                 end
@@ -1043,46 +1378,33 @@ module vec_dp #(
                 end
 
                 S_SW8_WAIT_H3: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_b_r       <= sram_rd_data_i;
-                        state          <= S_SW8_LUT;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_b_r       <= sram_rd_cap_r;
+                        state          <= S_SW8_ISS;
                     end
                 end
 
-                S_SW8_LUT: begin
-                    sw_y0_r  <= lut_mem[{1'b0, sw8_idx_s[7:0]}];
-                    sw8_h3_r <= cur_b_i8;
-                    state    <= S_SW8_MUL;
-                end
-
-                S_SW8_MUL: begin
-                    sw_prod_r <= $signed(sw_y0_r) * $signed(sw8_h3_r);
-                    state     <= S_SW8_PUSH;
-                end
-
-                S_SW8_PUSH: begin
-                    rq_valid_o <= 1'b1;
-                    rq_x_o     <= sw_prod_r[31:0];
-                    rq_m_o     <= rq_m_r;
-                    rq_s_o     <= rq_s_r;
-                    rq_meta_o  <= {is_last_elem, idx_r[3:0]};
+                S_SW8_ISS: begin
+                    sw8_v0   <= 1'b1;
+                    sw8_i0   <= idx_r[3:0];
+                    sw8_l0   <= is_last_elem;
+                    sw8_y_s0  <= lut_mem[{1'b0, sw8_idx_s[7:0]}];
+                    sw8_h3_s0 <= cur_b_i8;
                     if (is_last_elem) begin
                         state <= S_WAIT_RQ_DRAIN;
                     end else begin
                         idx_r <= idx_r + 13'd1;
                         if (idx_r[3:0] == 4'd15) begin
                             state <= S_SW8_RD_H1;
-                        end else begin
-                            state <= S_SW8_LUT;
                         end
                     end
                 end
 
                 // ------------------------------------------------------------
-                // op 3: VEC_SWIGLU16_DYN
+                // op 3: VEC_SWIGLU16_DYN (Pass 1 & 2 pipelined at 1 elem/cyc)
                 // ------------------------------------------------------------
                 S_SW16_P1_RD_H1: begin
                     sram_rd_en_o   <= 1'b1;
@@ -1091,11 +1413,11 @@ module vec_dp #(
                 end
 
                 S_SW16_P1_WAIT_H1: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
                         state          <= S_SW16_P1_RD_H3;
                     end
                 end
@@ -1107,65 +1429,46 @@ module vec_dp #(
                 end
 
                 S_SW16_P1_WAIT_H3: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_b_r       <= sram_rd_data_i;
-                        state          <= S_SW16_P1_PREP;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_b_r       <= sram_rd_cap_r;
+                        state          <= S_SW16_P1_ISS;
                     end
                 end
 
-                S_SW16_P1_PREP: begin
-                    sw_idx_r  <= sw_u17[15:8];
-                    sw_frac_r <= sw_u17[7:0];
-                    sw_h3_r   <= cur_b_i16;
-                    state     <= S_SW16_P1_LUT0;
-                end
-
-                S_SW16_P1_LUT0: begin
-                    sw_y0_r <= lut_mem[{1'b0, sw_idx_r}];
-                    state   <= S_SW16_P1_LUT1;
-                end
-
-                S_SW16_P1_LUT1: begin
-                    sw_y1_r <= lut_mem[{1'b0, sw_idx_r} + 9'd1];
-                    state   <= S_SW16_P1_INTERP;
-                end
-
-                S_SW16_P1_INTERP: begin
-                    sw_silu_r <= sw_silu_val;
-                    state     <= S_SW16_P1_MUL;
-                end
-
-                S_SW16_P1_MUL: begin
-                    sw_prod_r <= $signed(sw_silu_r) * $signed(sw_h3_r);
-                    state     <= S_SW16_P1_PUSH;
-                end
-
-                S_SW16_P1_PUSH: begin
-                    rq_valid_o <= 1'b1;
-                    rq_x_o     <= sw_prod_r[31:0];
-                    rq_m_o     <= rq_m_r;
-                    rq_s_o     <= rq_s_r;
-                    rq_meta_o  <= {is_last_elem, 2'b00, idx_r[1:0]};
+                S_SW16_P1_ISS: begin
+                    sw16_v0   <= 1'b1;
+                    sw16_i0   <= idx_r[1:0];
+                    sw16_l0   <= is_last_elem;
+                    sw16_idx0 <= sw_u17[15:8];
+                    sw16_f0   <= sw_u17[7:0];
+                    sw16_h0   <= cur_b_i16;
                     if (is_last_elem) begin
                         state <= S_SW16_DRAIN_P1;
                     end else begin
                         idx_r <= idx_r + 13'd1;
                         if (idx_r[2:0] == 3'd7) begin
                             state <= S_SW16_P1_RD_H1;
-                        end else begin
-                            state <= S_SW16_P1_PREP;
                         end
                     end
                 end
 
                 S_SW16_DRAIN_P1: begin
-                    if (rq_drain_seen_last_r) begin
+                    if (rq_drain_seen_last_r && !rq_abs_v_r) begin
                         rq_drain_seen_last_r <= 1'b0;
-                        state                <= S_SW16_CALC_SH;
+            rq_r_v               <= 1'b0;
+            rq_r_out             <= 32'sd0;
+            rq_r_s8              <= 8'd0;
+            rq_r_meta            <= 5'd0;
+                        state                <= S_SW16_CLZ;
                     end
+                end
+
+                S_SW16_CLZ: begin
+                    clz_r <= clz32(max_abs_r);
+                    state <= S_SW16_CALC_SH;
                 end
 
                 S_SW16_CALC_SH: begin
@@ -1187,48 +1490,39 @@ module vec_dp #(
                 end
 
                 S_SW16_P2_WAIT: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
-                        state          <= S_SW16_P2_RND;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
+                        state          <= S_SW16_P2_ISS;
                     end
                 end
 
-                S_SW16_P2_RND: begin
-                    sw16_out8_r <= sw16_out8;
-                    state       <= S_SW16_P2_PROC;
-                end
-
-                S_SW16_P2_PROC: begin
-                    if (dir_wr_flush) begin
-                        sram_wr_en_o   <= 1'b1;
-                        sram_wr_addr_o <= wr_beat_addr_r;
-                        sram_wr_data_o <= dir_wr_beat;
-                        sram_wr_strb_o <= dir_wr_strb;
-                        wr_beat_addr_r <= wr_beat_addr_r + {{(ACT_AW-1){1'b0}}, 1'b1};
-                        wr_beat_buf_r  <= 128'd0;
-                        wr_strb_buf_r  <= 16'd0;
-                    end else begin
-                        wr_beat_buf_r <= dir_wr_beat;
-                        wr_strb_buf_r <= dir_wr_strb;
-                    end
-
+                S_SW16_P2_ISS: begin
+                    sp2_v0   <= 1'b1;
+                    sp2_i0   <= idx_r[3:0];
+                    sp2_l0   <= is_last_elem;
+                    sp2_raw0 <= cur_a_i32;
+                    sp2_sum0 <= cur_a_i32 + sw16_half32_r;
                     if (is_last_elem) begin
-                        state <= S_FINISH;
+                        state <= S_SW16_P2_DRAIN;
                     end else begin
                         idx_r <= idx_r + 13'd1;
                         if (idx_r[1:0] == 2'd3) begin
                             state <= S_SW16_P2_RD;
-                        end else begin
-                            state <= S_SW16_P2_RND;
                         end
                     end
                 end
 
+                S_SW16_P2_DRAIN: begin
+                    if (!sp2_v0 && !sp2_v1 && !sp2_v2) begin
+                        state <= S_FINISH;
+                    end
+                end
+
                 // ------------------------------------------------------------
-                // op 4: VEC_RES_ADD32 (in-place x32 += shifted delta)
+                // op 4: VEC_RES_ADD32 (pipelined at 1 elem/cyc)
                 // ------------------------------------------------------------
                 S_RES_RD_X: begin
                     sram_rd_en_o   <= 1'b1;
@@ -1237,11 +1531,11 @@ module vec_dp #(
                 end
 
                 S_RES_WAIT_X: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
                         state          <= flag_r ? S_RES_DMA_D : S_RES_RD_D;
                     end
                 end
@@ -1253,56 +1547,46 @@ module vec_dp #(
                 end
 
                 S_RES_WAIT_D: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_b_r       <= sram_rd_data_i;
-                        state          <= S_RES_SHIFT;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_b_r       <= sram_rd_cap_r;
+                        state          <= S_RES_ISS;
                     end
                 end
 
                 S_RES_DMA_D: begin
                     if (rd_out_valid_i) begin
                         beat_b_r <= rd_out_data_i;
-                        state    <= S_RES_SHIFT;
+                        state    <= S_RES_ISS;
                     end
                 end
 
-                S_RES_SHIFT: begin
-                    res_x64_r       <= res_x64;
-                    res_d_shifted_r <= res_d_shifted;
-                    state           <= S_RES_PROC;
-                end
-
-                S_RES_PROC: begin
-                    if (dir_wr_flush) begin
-                        sram_wr_en_o   <= 1'b1;
-                        sram_wr_addr_o <= wr_beat_addr_r;
-                        sram_wr_data_o <= dir_wr_beat;
-                        sram_wr_strb_o <= dir_wr_strb;
-                        wr_beat_addr_r <= wr_beat_addr_r + {{(ACT_AW-1){1'b0}}, 1'b1};
-                        wr_beat_buf_r  <= 128'd0;
-                        wr_strb_buf_r  <= 16'd0;
-                    end else begin
-                        wr_beat_buf_r <= dir_wr_beat;
-                        wr_strb_buf_r <= dir_wr_strb;
-                    end
-
+                S_RES_ISS: begin
+                    rs_v0    <= 1'b1;
+                    rs_i0    <= idx_r[1:0];
+                    rs_l0    <= is_last_elem;
+                    rs_x0    <= res_x64;
+                    rs_dpre0 <= res_sh_pos_r ? (res_d64 + res_half_r) : res_d64;
                     if (is_last_elem) begin
-                        state <= flag_r ? S_DMA_DRAIN : S_FINISH;
+                        state <= S_RES_DRAIN;
                     end else begin
                         idx_r <= idx_r + 13'd1;
                         if (idx_r[1:0] == 2'd3) begin
                             state <= S_RES_RD_X;
-                        end else begin
-                            state <= S_RES_SHIFT;
                         end
                     end
                 end
 
+                S_RES_DRAIN: begin
+                    if (!rs_v0 && !rs_v1 && !rs_v2 && !rs_v3) begin
+                        state <= flag_r ? S_DMA_DRAIN : S_FINISH;
+                    end
+                end
+
                 // ------------------------------------------------------------
-                // op 5: VEC_REQUANT (int32 -> int8)
+                // op 5: VEC_REQUANT (int32 -> int8, 1 elem/cyc)
                 // ------------------------------------------------------------
                 S_RQ_RD: begin
                     sram_rd_en_o   <= 1'b1;
@@ -1311,11 +1595,11 @@ module vec_dp #(
                 end
 
                 S_RQ_WAIT: begin
-                    if (!sram_rd_wait_r) begin
-                        sram_rd_wait_r <= 1'b1;
+                    if (sram_rd_wait_r < 2'd2) begin
+                        sram_rd_wait_r <= sram_rd_wait_r + 2'd1;
                     end else begin
-                        sram_rd_wait_r <= 1'b0;
-                        beat_a_r       <= sram_rd_data_i;
+                        sram_rd_wait_r <= 2'd0;
+                        beat_a_r       <= sram_rd_cap_r;
                         state          <= S_RQ_PUSH;
                     end
                 end

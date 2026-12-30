@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Depth-8 synchronous command FIFO for non-blocking async NPU execution.
+// Depth-16 synchronous command FIFO for non-blocking async NPU execution.
 //
 // Each entry snapshots the full command context at enqueue time so subsequent
 // CPU writes to npu_regfile (arg0..arg2) never corrupt queued commands:
@@ -9,7 +9,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 module npu_cmd_fifo #(
-    parameter integer DEPTH = 8
+    parameter integer DEPTH = 16
 ) (
     input  wire        clk,
     input  wire        rst_n,

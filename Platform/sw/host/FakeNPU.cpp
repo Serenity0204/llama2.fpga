@@ -25,7 +25,7 @@ namespace
     constexpr uint32_t NVEC = 8u;
     constexpr uint32_t ACT_KB = 64u;
     constexpr uint32_t ACT_BYTES = ACT_KB * 1024u;
-    constexpr uint32_t INFO_WORD = (0x4E06u << 16u) | (NVEC << 8u) | ACT_KB;
+    constexpr uint32_t INFO_WORD = (0x4E07u << 16u) | (NVEC << 8u) | ACT_KB;
 
     // 64-entry rotating handle table mapping host pointers to 32-bit handles while
     // preserving the low 4 alignment bits so BadConfig alignment checks match RTL.
@@ -166,11 +166,12 @@ namespace
         const uint32_t epi = mode & 0x7u;
         const bool isInt4 = ((mode >> 3u) & 0x1u) != 0u;
         const uint32_t gshiftC = (mode >> 4u) & 0x3u;
+        const bool isInt6 = ((mode >> 6u) & 0x1u) != 0u;
         const uint32_t nvecM1 = (mode >> 8u) & 0xFu;
         const uint32_t nvec = nvecM1 + 1u;
 
-        if (epi > 4u || (isInt4 && gshiftC > 2u) || nvecM1 >= NVEC || rows < 1u || rows > 65535u || cols < 32u ||
-            cols > 2048u || (cols & 31u) != 0u || (wDdrHandle & 0xFu) != 0u || (xAct & 0xFu) != 0u ||
+        if (epi > 5u || (isInt4 && isInt6) || (isInt4 && gshiftC > 2u) || nvecM1 >= NVEC || rows < 1u || rows > 65535u ||
+            cols < 32u || cols > 2048u || (cols & 31u) != 0u || (wDdrHandle & 0xFu) != 0u || (xAct & 0xFu) != 0u ||
             (nvec > 1u && (xStride & 0xFu) != 0u) || (xAct + nvecM1 * xStride + cols > ACT_BYTES))
         {
             return STATUS_BAD;
@@ -219,10 +220,18 @@ namespace
                 return STATUS_BAD;
             }
         }
+        else if (epi == 5u) // Res32
+        {
+            if ((outAct & 0xFu) != 0u || (nvec > 1u && (outStride & 0xFu) != 0u) ||
+                (outAct + nvecM1 * outStride + rows * 4u > ACT_BYTES))
+            {
+                return STATUS_BAD;
+            }
+        }
 
         const uint32_t gshift = gshiftC + 5u;
         const uint32_t scaleBytes = isInt4 ? (((cols >> gshift) + 15u) & ~15u) : 0u;
-        const uint32_t weightBytes = isInt4 ? (cols / 2u) : cols;
+        const uint32_t weightBytes = isInt4 ? (cols / 2u) : (isInt6 ? (((cols * 6u) / 8u + 15u) & ~15u) : cols);
         const uint32_t recordBytes = 16u + scaleBytes + weightBytes;
 
         int32_t bestVal[NVEC] = {};
@@ -241,7 +250,25 @@ namespace
                 const size_t xOff = static_cast<size_t>(xAct) + static_cast<size_t>(j) * static_cast<size_t>(xStride);
                 int32_t acc = 0;
 
-                if (!isInt4)
+                if (isInt6)
+                {
+                    for (uint32_t c = 0u; c < cols; c += 4u)
+                    {
+                        const size_t bIdx = static_cast<size_t>((c / 4u) * 3u);
+                        const uint32_t v = static_cast<uint32_t>(weights[bIdx]) |
+                                           (static_cast<uint32_t>(weights[bIdx + 1u]) << 8u) |
+                                           (static_cast<uint32_t>(weights[bIdx + 2u]) << 16u);
+                        const int32_t w0 = static_cast<int32_t>(v << 26u) >> 26;
+                        const int32_t w1 = static_cast<int32_t>(v << 20u) >> 26;
+                        const int32_t w2 = static_cast<int32_t>(v << 14u) >> 26;
+                        const int32_t w3 = static_cast<int32_t>(v << 8u) >> 26;
+                        acc += w0 * static_cast<int32_t>(readActI8(xOff + c)) +
+                               w1 * static_cast<int32_t>(readActI8(xOff + c + 1u)) +
+                               w2 * static_cast<int32_t>(readActI8(xOff + c + 2u)) +
+                               w3 * static_cast<int32_t>(readActI8(xOff + c + 3u));
+                    }
+                }
+                else if (!isInt4)
                 {
                     for (uint32_t c = 0u; c < cols; ++c)
                     {
@@ -296,6 +323,15 @@ namespace
                         bestIdx[j] = r;
                     }
                     break;
+                case 5u: // Res32 (saturating signed int32 RMW)
+                {
+                    const int64_t prev = static_cast<int64_t>(readActI32(outOff + static_cast<size_t>(r) * 4u));
+                    int64_t sum = prev + static_cast<int64_t>(v);
+                    if (sum > 2147483647ll) sum = 2147483647ll;
+                    if (sum < -2147483648ll) sum = -2147483648ll;
+                    writeActI32(outOff + static_cast<size_t>(r) * 4u, static_cast<int32_t>(sum));
+                    break;
+                }
                 default:
                     break;
                 }

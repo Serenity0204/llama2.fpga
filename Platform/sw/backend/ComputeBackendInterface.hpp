@@ -38,6 +38,7 @@ public:
     virtual void gemvOut8(const QuantMatrix& w, Span<const int8_t> x, Span<int8_t> out) = 0;
     virtual void gemvOut16(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> out) = 0;
     virtual void gemvResidual(const QuantMatrix& w, Span<const int8_t> x, Span<int16_t> accOut) = 0;
+    virtual void gemvResidual32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> accOut) = 0;
     virtual void gemvOut32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> out) = 0;
     virtual int gemvArgmax(const QuantMatrix& w, Span<const int8_t> x) = 0;
 
@@ -45,5 +46,6 @@ public:
     virtual void gemmOut8(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int8_t> out) = 0;
     virtual void gemmOut16(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int16_t> out) = 0;
     virtual void gemmResidual(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int16_t> accOut) = 0;
+    virtual void gemmResidual32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut) = 0;
     virtual void gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> out) = 0;
 };

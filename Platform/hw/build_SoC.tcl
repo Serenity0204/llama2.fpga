@@ -48,24 +48,32 @@ if {[llength $locked_ips] > 0} {
     save_bd_design
 }
 
-source "$origin_dir/bd_unify_clk.tcl"
-
-# Read PLATFORM_CLOCK_HZ for logging (SoC runs directly off MIG ui_clk = 81.25 MHz)
+# Read PLATFORM_CLOCK_HZ and optional MIG_PRJ before configuring MMIO.bd
 set config_file [file normalize "$root_dir/sw/common/PlatformConfig.hpp"]
 if {[file exists $config_file]} {
     set fp [open $config_file r]
     while {[gets $fp line] >= 0} {
         if {[regexp {^\s*#define\s+PLATFORM_CLOCK_HZ\s+([0-9]+)u?} $line match val]} {
-            puts ">> \[TCL\] PLATFORM_CLOCK_HZ = $val Hz (MIG ui_clk single-domain build)"
+            set cpu_freq_hz $val
+            set cpu_freq_mhz [format "%.3f" [expr {$cpu_freq_hz / 1000000.0}]]
+            puts ">> \[TCL\] Parsed PLATFORM_CLOCK_HZ = $cpu_freq_hz Hz ($cpu_freq_mhz MHz) from PlatformConfig.hpp"
             break
         }
     }
     close $fp
 }
+if {![info exists cpu_freq_hz]} {
+    error ">> \[TCL\] Failed to parse PLATFORM_CLOCK_HZ from $config_file"
+}
 
-set_property -dict [list \
-    CONFIG.CLKOUT1_REQUESTED_OUT_FREQ 200.000 \
-] [get_bd_cells clk_wiz_0]
+if {[info exists ::env(MIG_PRJ)] && $::env(MIG_PRJ) ne ""} {
+    set mig_prj $::env(MIG_PRJ)
+} else {
+    set mig_prj "mig_a.prj"
+}
+puts ">> \[TCL\] Selected MIG_PRJ = $mig_prj"
+
+source "$origin_dir/bd_unify_clk.tcl"
 
 set elf_obj [get_files -quiet "*/bootloader.elf"]
 if {$elf_obj != ""} {

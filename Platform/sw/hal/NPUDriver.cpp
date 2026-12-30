@@ -70,6 +70,17 @@ namespace
 
         const QuantMatrix& w = *cmd.matrix;
         const uint32_t isInt4 = (w.wbits == 4) ? 1u : 0u;
+        const uint32_t isInt6 = (w.wbits == 6) ? 1u : 0u;
+        if (w.wbits != 8 && w.wbits != 6 && w.wbits != 4)
+        {
+            validOut = false;
+            return 0u;
+        }
+        if (isInt6 != 0u && !NPUDriver::isV7())
+        {
+            validOut = false;
+            return 0u;
+        }
         if (isInt4 != 0u && (w.gshift < 5 || w.gshift > 7))
         {
             validOut = false;
@@ -79,7 +90,7 @@ namespace
         const uint32_t gshiftCode = isInt4 != 0u ? static_cast<uint32_t>(w.gshift - 5) : 0u;
         const uint32_t epiCode = static_cast<uint32_t>(cmd.epilogue);
         const uint32_t nvecM1 = static_cast<uint32_t>(cmd.numVecs - 1);
-        const uint32_t mode = epiCode | (isInt4 << 3u) | (gshiftCode << 4u) | (nvecM1 << 8u);
+        const uint32_t mode = epiCode | (isInt4 << 3u) | (gshiftCode << 4u) | (isInt6 << 6u) | (nvecM1 << 8u);
 
         const uint32_t wDdr = addrToU32(w.data.data());
         const uint32_t ddrOut = addrToU32(cmd.ddrOut);
@@ -222,7 +233,7 @@ bool NPUDriver::isPresent()
     const uint32_t info = queryInfo();
     const uint32_t magic = (info >> 16u) & 0xFFFFu;
     const uint32_t nvec = (info >> 8u) & 0xFFu;
-    return ((magic == NPU_MAGIC_V5) || (magic == NPU_MAGIC_V6)) && (nvec > 0u);
+    return ((magic == NPU_MAGIC_V5) || (magic == NPU_MAGIC_V6) || (magic == NPU_MAGIC_V7)) && (nvec > 0u);
 #endif
 }
 
@@ -233,7 +244,18 @@ bool NPUDriver::isV6()
 #else
     const uint32_t info = queryInfo();
     const uint32_t magic = (info >> 16u) & 0xFFFFu;
-    return magic == NPU_MAGIC_V6;
+    return (magic == NPU_MAGIC_V6) || (magic == NPU_MAGIC_V7);
+#endif
+}
+
+bool NPUDriver::isV7()
+{
+#if defined(__riscv) && defined(CFU_SOFTWARE_DEFINED)
+    return false;
+#else
+    const uint32_t info = queryInfo();
+    const uint32_t magic = (info >> 16u) & 0xFFFFu;
+    return magic == NPU_MAGIC_V7;
 #endif
 }
 

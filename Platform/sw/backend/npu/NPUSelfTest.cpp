@@ -771,12 +771,13 @@ bool NPUSelfTest::run()
     }
 
     const bool v6 = NPUDriver::isV6();
+    const bool v7 = NPUDriver::isV7();
     if (v6 && (!testV6Nvec8AndAsync(npu) || !testV6VecUnit(npu) || !testV6AttnFlash()))
     {
         return false;
     }
 
-    printf("[NPU] self-test passed (%s, NVEC=%d, ACT=%d KiB)\n", v6 ? "v6" : "v5", NPUDriver::maxVectors(),
-           NPUDriver::actBytes() / 1024);
+    printf("[NPU] self-test passed (%s, NVEC=%d, ACT=%d KiB)\n", v7 ? "v7" : (v6 ? "v6" : "v5"),
+           NPUDriver::maxVectors(), NPUDriver::actBytes() / 1024);
     return true;
 }

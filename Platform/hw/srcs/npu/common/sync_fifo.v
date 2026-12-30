@@ -28,21 +28,25 @@ module sync_fifo #(
     localparam integer AW = $clog2(DEPTH);
 
     reg [WIDTH-1:0] mem [0:DEPTH-1];
-    reg [AW-1:0]    wr_ptr;
-    reg [AW-1:0]    rd_ptr;
+    (* max_fanout = 16 *) reg [AW-1:0] wr_ptr;
+    (* max_fanout = 16 *) reg [AW-1:0] rd_ptr;
+    reg             empty_r;
+    reg             full_r;
 
-    wire do_wr = wr_en && !full;
-    wire do_rd = rd_en && !empty;
+    wire do_wr = wr_en && !full_r;
+    wire do_rd = rd_en && !empty_r;
 
-    assign full    = (count == DEPTH[AW:0]);
-    assign empty   = (count == {AW+1{1'b0}});
+    assign full    = full_r;
+    assign empty   = empty_r;
     assign rd_data = mem[rd_ptr];
 
     always @(posedge clk) begin
         if (!rst_n || clear) begin
-            wr_ptr <= {AW{1'b0}};
-            rd_ptr <= {AW{1'b0}};
-            count  <= {(AW+1){1'b0}};
+            wr_ptr  <= {AW{1'b0}};
+            rd_ptr  <= {AW{1'b0}};
+            count   <= {(AW+1){1'b0}};
+            empty_r <= 1'b1;
+            full_r  <= 1'b0;
         end else begin
             if (do_wr) begin
                 mem[wr_ptr] <= wr_data;
@@ -52,9 +56,19 @@ module sync_fifo #(
                 rd_ptr <= rd_ptr + {{(AW-1){1'b0}}, 1'b1};
             end
             case ({do_wr, do_rd})
-                2'b10:   count <= count + {{AW{1'b0}}, 1'b1};
-                2'b01:   count <= count - {{AW{1'b0}}, 1'b1};
-                default: count <= count;
+                2'b10: begin
+                    count   <= count + {{AW{1'b0}}, 1'b1};
+                    empty_r <= 1'b0;
+                    full_r  <= (count == (DEPTH[AW:0] - {{AW{1'b0}}, 1'b1}));
+                end
+                2'b01: begin
+                    count   <= count - {{AW{1'b0}}, 1'b1};
+                    full_r  <= 1'b0;
+                    empty_r <= (count == {{AW{1'b0}}, 1'b1});
+                end
+                default: begin
+                    count <= count;
+                end
             endcase
         end
     end

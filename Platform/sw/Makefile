@@ -112,7 +112,7 @@ help:
 	@printf "  PROJECT_CONFIG=project.mk\n"
 	@printf "  LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M\n"
 	@printf "  CHAT_TEMPLATE=none|alpaca|chatml\n"
-	@printf "  WBITS=8|4 CLS_BITS=8|4   weight bits (layers, classifier)\n"
+	@printf "  WBITS=8|6|4 CLS_BITS=8|6|4 weight bits (layers, classifier)\n"
 	@printf "  PROFILE=0|1              show per-op prefill/decode profiling tables\n"
 	@printf "\n"
 	@printf "See ../../README.md for Llama2 assets and menu usage.\n"

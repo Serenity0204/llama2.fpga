@@ -108,7 +108,7 @@ module npu_dispatcher (
 
     localparam [31:0] STATUS_BAD = {2'd1, 30'd0};
 
-    reg [2:0]  active_unit_r;
+    (* max_fanout = 8 *) reg [2:0]  active_unit_r;
     reg        sync_active_r;
     reg        wait_pending_r;
     reg        imm_done_r;

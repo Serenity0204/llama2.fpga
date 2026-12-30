@@ -525,6 +525,23 @@ def quantize_rows(w):
     return q, scale
 
 
+def quantize_int6(w):
+    """Per-row symmetric 6-bit quantization in [-31, 31], packed 4 per 3 bytes (LE)."""
+    d, cols = w.shape
+    scale = np.maximum(np.abs(w).max(axis=1), 1e-12) / 31.0
+    q = np.clip(np.round(w / scale[:, None]), -31, 31).astype(np.int8)
+    u6 = (q.astype(np.uint8) & 0x3F).astype(np.uint32).reshape(d, cols // 4, 4)
+    packed = u6[..., 0] | (u6[..., 1] << 6) | (u6[..., 2] << 12) | (u6[..., 3] << 18)
+    body = np.empty((d, (cols // 4) * 3), dtype=np.uint8)
+    body[:, 0::3] = (packed & 0xFF).astype(np.uint8)
+    body[:, 1::3] = ((packed >> 8) & 0xFF).astype(np.uint8)
+    body[:, 2::3] = ((packed >> 16) & 0xFF).astype(np.uint8)
+    pad = -body.shape[1] % 16
+    if pad:
+        body = np.pad(body, ((0, 0), (0, pad)))
+    return body, scale
+
+
 class Writer:
     """Little-endian blob builder; arrays start on ALIGN-byte boundaries."""
 
@@ -590,6 +607,9 @@ def matrix_records(weight, s_in, s_out, bits, gshift):
     if bits == 8:
         q, row = quantize_rows(wpad)
         body = q.view(np.uint8)
+        scales = np.zeros((d, 0), dtype=np.uint8)
+    elif bits == 6:
+        body, row = quantize_int6(wpad)
         scales = np.zeros((d, 0), dtype=np.uint8)
     elif bits == 4:
         q, scales, row = quantize_int4(wpad, gshift)
@@ -723,9 +743,9 @@ def main():
     ap.add_argument("--ref", type=Path, help="FP32 reference tokens (default: next to --out)")
     ap.add_argument("--stats", type=Path,
                     help="calibration cache (default: next to --out); reused when present")
-    ap.add_argument("--wbits", type=int, default=8, choices=[4, 8],
+    ap.add_argument("--wbits", type=int, default=8, choices=[4, 6, 8],
                     help="weight bits of the layer matrices (default: %(default)s)")
-    ap.add_argument("--cls-bits", type=int, choices=[4, 8],
+    ap.add_argument("--cls-bits", type=int, choices=[4, 6, 8],
                     help="weight bits of the classifier (default: --wbits)")
     ap.add_argument("--group", type=int, default=32, choices=[32, 64, 128],
                     help="int4 weights per group scale (default: %(default)s)")

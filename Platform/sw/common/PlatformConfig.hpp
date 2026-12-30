@@ -10,7 +10,7 @@
 //   ^\s*#define\s+PLATFORM_CLOCK_HZ\s+([0-9]+)u?
 // can parse it directly.
 #ifndef PLATFORM_CLOCK_HZ
-#define PLATFORM_CLOCK_HZ 81250000u
+#define PLATFORM_CLOCK_HZ 150000000u
 #endif
 
 // ============================================================================

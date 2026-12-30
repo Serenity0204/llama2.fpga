@@ -19,6 +19,25 @@ namespace CPUGemv
             return sum;
         }
 
+        if (w.wbits == 6)
+        {
+            int32_t sum = 0;
+            for (int k = 0; k < w.cols; k += 4)
+            {
+                const size_t bIdx = static_cast<size_t>((k / 4) * 3);
+                const uint32_t v = static_cast<uint32_t>(q[bIdx]) | (static_cast<uint32_t>(q[bIdx + 1u]) << 8u) |
+                                   (static_cast<uint32_t>(q[bIdx + 2u]) << 16u);
+                const int32_t w0 = static_cast<int32_t>(v << 26u) >> 26;
+                const int32_t w1 = static_cast<int32_t>(v << 20u) >> 26;
+                const int32_t w2 = static_cast<int32_t>(v << 14u) >> 26;
+                const int32_t w3 = static_cast<int32_t>(v << 8u) >> 26;
+                const size_t xk = static_cast<size_t>(k);
+                sum += w0 * static_cast<int32_t>(x[xk]) + w1 * static_cast<int32_t>(x[xk + 1u]) +
+                       w2 * static_cast<int32_t>(x[xk + 2u]) + w3 * static_cast<int32_t>(x[xk + 3u]);
+            }
+            return sum;
+        }
+
         const Span<const uint8_t> scales = w.rowScales(row);
         const int group = 1 << w.gshift;
         const int numGroups = w.cols >> w.gshift;
@@ -66,6 +85,16 @@ namespace CPUGemv
             const size_t idx = static_cast<size_t>(r);
             const int32_t v = requantize(rowDot(w, r, x), w.rowRequant(r));
             accOut[idx] = sat16(static_cast<int32_t>(accOut[idx]) + v);
+        }
+    }
+
+    void gemvResidual32(const QuantMatrix& w, Span<const int8_t> x, Span<int32_t> accOut)
+    {
+        for (int r = 0; r < w.rows; ++r)
+        {
+            const size_t idx = static_cast<size_t>(r);
+            const int32_t v = requantize(rowDot(w, r, x), w.rowRequant(r));
+            accOut[idx] = sat32(static_cast<int64_t>(accOut[idx]) + static_cast<int64_t>(v));
         }
     }
 

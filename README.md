@@ -20,7 +20,7 @@ This repository runs quantized Llama-family inference (`stories260K`, `stories15
 ### RISC-V CPU & SoC Structure
 
 - **ISA**: RV32IM with M-mode `mcycle`/`mcycleh` counters, `fence.i`, and the `Zicbom` cache-block management extension (`clean` / `invalidate` for explicit DMA coherency).
-- **CPU & SoC RTL (`Platform/hw/srcs/sources_1/imports/`)**: Contains the CPU pipeline, instruction/data caches, AXI bridges, and SoC top-level in a flat layout. Extending the accelerator does not require modifying CPU RTL.
+- **CPU & SoC RTL (`Platform/hw/srcs/sources_1/imports/`)**: Lean **150 MHz** single-in-flight RV32IM CPU pipeline (`CPU.v`), caches, AXI bridges, and SoC top-level in a flat layout, connected to **100 MHz / 800 MT/s DDR3** (`mig_a.prj`) via a 2-clock AXI SmartConnect. Extending the accelerator does not require modifying CPU RTL.
 - **Constraints (`Platform/hw/srcs/constrs_1/new/`)**: `Arty-A7-100T-Master.xdc` and `mig.xdc`.
 - **Accelerator (`Platform/hw/srcs/NPU.v` + `Platform/hw/srcs/npu/`)**: Top-level structural wrapper `NPU.v` connecting the CPU `CUSTOM-0` interface and a 128-bit AXI4 master to modular submodules under `Platform/hw/srcs/npu/` (`top/`, `dma/`, `memory/`, `common/`, `sys/`, `compute/linear/`, `compute/vec/`, `compute/attn/`).
 
@@ -134,7 +134,7 @@ make -C Platform prog
 ### Build & Run Firmware on FPGA
 
 ```bash
-make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|4] [CLS_BITS=8|4] [CHAT_TEMPLATE=none|alpaca|chatml] [USE_SOFTWARE_CFU=1] [PROFILE=1]
+make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|6|4] [CLS_BITS=8|6|4] [CHAT_TEMPLATE=none|alpaca|chatml] [USE_SOFTWARE_CFU=1] [PROFILE=1]
 ```
 
 #### Make Flags Reference
@@ -142,8 +142,8 @@ make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|4
 | Flag | Default | Description |
 |---|---|---|
 | `LLAMA2` | `260K` | Model preset to build/upload/run (`260K`, `15M`, `42M`, `110M`, `supra50M`, `smollm2-135M`). Automatically selects the `.lmdl` path, tokenizer, and default chat template. |
-| `WBITS` | `8` | Weight quantization bit-width (`8` = `int8`, `4` = group-wise `int4`) for Transformer layer matrices (`wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`). |
-| `CLS_BITS` | `$(WBITS)` | Weight quantization bit-width (`8` or `4`) for the final classifier (`lm_head`). Setting `WBITS=4 CLS_BITS=8` (`w4c8`) compresses layer weights to 4-bit while keeping the vocabulary projection at 8-bit. |
+| `WBITS` | `8` | Weight quantization bit-width (`8` = `int8`, `6` = packed `int6`, `4` = group-wise `int4`) for Transformer layer matrices (`wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`). Hardware 6-bit unpacking requires NPU v7 (`0x4E07_0840`). |
+| `CLS_BITS` | `$(WBITS)` | Weight quantization bit-width (`8`, `6`, or `4`) for the final classifier (`lm_head`). For example, `WBITS=4 CLS_BITS=8` (`w4c8`), `WBITS=4 CLS_BITS=6` (`w4c6`), or `WBITS=6 CLS_BITS=6` (`w6c6`). |
 | `CHAT_TEMPLATE` | Auto per model | Prompt template applied by the host console (`none` for TinyStories, `alpaca` for `supra50M`, `chatml` for `smollm2-135M`). |
 | `PROFILE` | `0` | Set `PROFILE=1` (or pass `--profile` to `upload.py`) to display detailed per-op Prefill/Decode cycle tables and NPU counters after generation. Default (`0`) shows only the generated text and compact summary table. |
 | `USE_SOFTWARE_CFU` | `0` | Set `USE_SOFTWARE_CFU=1` to disable `CUSTOM-0` hardware instructions and run strictly on the CPU integer backend. |
@@ -154,9 +154,9 @@ make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|4
 | `LLAMA2` Preset | Source Checkpoint | Tokenizer | Default `CHAT_TEMPLATE` | How to Obtain After Cloning |
 |---|---|---|---|---|
 | `260K` | `karpathy/tinyllamas` (bundled) | `tok512.model` (SentencePiece) | `none` | Included in repo (`stories260K.lmdl`) |
-| `15M` / `42M` / `110M` | `karpathy/tinyllamas` | `tokenizer.model` (SentencePiece, 32K) | `none` | `./setup_env.sh --models`, then `make -C Platform run LLAMA2=<size>` |
+| `15M` / `42M` / `110M` | `karpathy/tinyllamas` | `tokenizer.model` (SentencePiece, 32K) | `none` | `./setup_env.sh --models`, then `make -C Platform run LLAMA2=<size>` (supports `w4c4`, `w4c6`, `w4c8`, `w6c6`, `int8`) |
 | `supra50M` | `SupraLabs/Supra-50M-Instruct` | `tokenizer.json` (HF BPE, 32K) | `alpaca` | `./setup_env.sh --hf-models`, then `make -C Platform run LLAMA2=supra50M` |
-| `smollm2-135M` | `HuggingFaceTB/SmolLM2-135M-Instruct` | `tokenizer.json` (HF BPE, 49K) | `chatml` | `./setup_env.sh --hf-models`, then `make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=8` |
+| `smollm2-135M` | `HuggingFaceTB/SmolLM2-135M-Instruct` | `tokenizer.json` (HF BPE, 49K) | `chatml` | `./setup_env.sh --hf-models`, then `make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=6` (or `w4c8`, `w6c6`, `int8`) |
 
 Common invocations:
 
@@ -165,10 +165,15 @@ make -C Platform run                                          # stories260K (int
 make -C Platform run LLAMA2=15M                               # stories15M (int8)
 make -C Platform run LLAMA2=15M WBITS=4                       # stories15M (int4 layers & classifier)
 make -C Platform run LLAMA2=42M                               # stories42M (int8)
+make -C Platform run LLAMA2=42M WBITS=6                       # stories42M (int6 layers & classifier, w6c6)
 make -C Platform run LLAMA2=110M                              # stories110M (int8)
-make -C Platform run LLAMA2=110M WBITS=4 CLS_BITS=8           # stories110M (int4 layers + int8 classifier)
+make -C Platform run LLAMA2=110M WBITS=4 CLS_BITS=8           # stories110M (int4 layers + int8 classifier, w4c8)
+make -C Platform run LLAMA2=110M WBITS=4 CLS_BITS=6           # stories110M (int4 layers + int6 classifier, w4c6)
+make -C Platform run LLAMA2=110M WBITS=6                      # stories110M (int6 layers & classifier, w6c6)
 make -C Platform run LLAMA2=supra50M                          # Supra-50M-Instruct (int8, Alpaca)
-make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=8   # SmolLM2-135M-Instruct (int4 layers + int8 classifier, ChatML)
+make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=6   # SmolLM2-135M-Instruct (w4c6, ChatML)
+make -C Platform run LLAMA2=smollm2-135M WBITS=4 CLS_BITS=8   # SmolLM2-135M-Instruct (w4c8, ChatML)
+make -C Platform run LLAMA2=smollm2-135M WBITS=6              # SmolLM2-135M-Instruct (w6c6, ChatML)
 make -C Platform run LLAMA2=smollm2-135M                      # SmolLM2-135M-Instruct (int8, ChatML)
 make -C Platform run USE_SOFTWARE_CFU=1                       # CPU integer backend fallback
 make -C Platform run LLAMA2=15M PROFILE=1                     # Print detailed per-op profiling tables
@@ -220,8 +225,8 @@ The host terminal supports both SentencePiece (`.model` for TinyStories `260K`/`
 
 `quantize_llama2.py` converts both FP32 `llama2.c` `.bin` checkpoints (`LQI8 v4`) and HuggingFace `LlamaForCausalLM` safetensors directories (`LQI8 v5`) into full-integer `.lmdl` images (no floating point on the FPGA):
 
-- Layer matmul weights are quantized to `int8` (`WBITS=8`) or group-wise packed `int4` (`WBITS=4`) with per-row scales.
-- The token embedding table is quantized per row; the classifier supports `CLS_BITS=8|4` independently of `WBITS`.
+- Layer matmul weights are quantized to `int8` (`WBITS=8`), packed `int6` (`WBITS=6`, unpacked in hardware by NPU v7), or group-wise packed `int4` (`WBITS=4`) with per-row scales.
+- The token embedding table is quantized per row; the classifier supports `CLS_BITS=8|6|4` independently of `WBITS` (e.g., `w4c6`, `w6c6`, `w4c8`).
 - Softmax `exp`, SiLU, and RoPE `cos`/`sin` are stored as lookup tables in the model image; `rmsnorm` uses integer square root.
 - `LQI8 v5` stores per-model `bos`/`eos`/`alt_eos` token IDs and supports arbitrary `rms_norm_eps` and `rope_theta` directly from `config.json`.
 - To quantize any custom HuggingFace `LlamaForCausalLM` directory (fitting within the 188 MiB DDR3 model region):
@@ -230,12 +235,12 @@ The host terminal supports both SentencePiece (`.model` for TinyStories `260K`/`
 python3 Platform/tools/quantize_llama2.py \
     --hf-dir /path/to/hf-model-dir \
     --name mymodel --max-seq 1024 \
-    --prompt-style chatml --wbits 4 --cls-bits 8
+    --prompt-style chatml --wbits 4 --cls-bits 6
 ```
 
 ## Optimizations & Performance
 
-For SoC clock unification, CPU/NPU v6 microarchitecture design, profiling analysis, post-route timing, FPGA resource utilization, and real-board benchmark results across TinyStories (`260K`–`110M`) and HuggingFace Instruct models (`Supra-50M`, `SmolLM2-135M`), see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
+For the 150 MHz CPU/NPU v7 (`0x4E07_0840`) + 100 MHz MIG DDR3-800 (`mig_a.prj`) architecture, hardware `W6/W4C6` unpacking, `EPI_RES32`, profiling analysis, post-route timing, FPGA resource utilization, and verified real-board benchmark results across TinyStories (`260K`–`110M`) and HuggingFace Instruct models (`Supra-50M`, `SmolLM2-135M`), see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
 
 ## Upstream Attribution & Optional Host Tools
 

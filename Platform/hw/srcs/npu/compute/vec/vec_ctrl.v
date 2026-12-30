@@ -72,8 +72,9 @@ module vec_ctrl #(
     localparam [2:0] ST_IDLE      = 3'd0;
     localparam [2:0] ST_CHECK1    = 3'd1;
     localparam [2:0] ST_CHECK2    = 3'd2;
-    localparam [2:0] ST_CHECK_MOD = 3'd3;
-    localparam [2:0] ST_RUN       = 3'd4;
+    localparam [2:0] ST_CHECK3    = 3'd3;
+    localparam [2:0] ST_CHECK_MOD = 3'd4;
+    localparam [2:0] ST_RUN       = 3'd5;
 
     reg [2:0]  state;
 
@@ -153,6 +154,13 @@ module vec_ctrl #(
                       a0_al_r && a1_al_r &&
                       (end_a0_sz4 <= act_lim) && (end_a1_sz1 <= act_lim);
 
+    reg        ok_rmsnorm_r;
+    reg        ok_rope_pre_r;
+    reg        ok_swiglu8_r;
+    reg        ok_swiglu16_r;
+    reg        ok_res_add32_r;
+    reg        ok_requant_r;
+
     wire [15:0] sz_for_len = (op_r == OP_SWIGLU8 || op_r == OP_SWIGLU16DYN) ? f_a3 : f_a2;
 
     always @(posedge clk) begin
@@ -177,6 +185,12 @@ module vec_ctrl #(
             a2_al_r            <= 1'b0;
             tmp_al_r           <= 1'b0;
             ddr_al_r           <= 1'b0;
+            ok_rmsnorm_r       <= 1'b0;
+            ok_rope_pre_r      <= 1'b0;
+            ok_swiglu8_r       <= 1'b0;
+            ok_swiglu16_r      <= 1'b0;
+            ok_res_add32_r     <= 1'b0;
+            ok_requant_r       <= 1'b0;
             done_o             <= 1'b0;
             result_o           <= 32'd0;
             chk_div_start_o    <= 1'b0;
@@ -247,10 +261,20 @@ module vec_ctrl #(
                 end
 
                 ST_CHECK2: begin
-                    if (ok_rmsnorm || ok_swiglu8 || ok_swiglu16 || ok_res_add32 || ok_requant) begin
+                    ok_rmsnorm_r   <= ok_rmsnorm;
+                    ok_rope_pre_r  <= ok_rope_pre;
+                    ok_swiglu8_r   <= ok_swiglu8;
+                    ok_swiglu16_r  <= ok_swiglu16;
+                    ok_res_add32_r <= ok_res_add32;
+                    ok_requant_r   <= ok_requant;
+                    state          <= ST_CHECK3;
+                end
+
+                ST_CHECK3: begin
+                    if (ok_rmsnorm_r || ok_swiglu8_r || ok_swiglu16_r || ok_res_add32_r || ok_requant_r) begin
                         dp_start_o <= 1'b1;
                         state      <= ST_RUN;
-                    end else if (ok_rope_pre) begin
+                    end else if (ok_rope_pre_r) begin
                         chk_div_start_o <= 1'b1;
                         chk_div_num_o   <= {48'd0, f_a2};
                         chk_div_den_o   <= {16'd0, f_a3};

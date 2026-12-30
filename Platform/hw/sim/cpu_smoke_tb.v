@@ -3,7 +3,7 @@
 module cpu_smoke_tb;
     reg clk = 1'b0;
     reg rst_n = 1'b0;
-    always #6.154 clk = ~clk; // 81.25 MHz
+    always #3.333 clk = ~clk; // ~150 MHz
 
     // I-cache bus
     reg          ibus_rm_rdy = 1'b1;
@@ -121,32 +121,63 @@ module cpu_smoke_tb;
     );
 
     // 256 KB DDR backing store starting at 0x6000_0000 (8192 x 256-bit lines)
-    localparam DDR_LINES = 8192;
-    reg [255:0] ddr [0:DDR_LINES-1];
+    // plus two small windows at 0x6800_0000 and 0x6C00_0000 (512 B each) to
+    // verify full 256 MiB I-cache tag coverage (pc[27:26]).
+    localparam DDR_LINES    = 8192;
+    localparam HI_DDR_LINES = 32;
+    reg [255:0] ddr    [0:DDR_LINES-1];
+    reg [255:0] hi_ddr [0:HI_DDR_LINES-1];
 
-    function integer ddr_idx(input [31:0] addr);
-        ddr_idx = (addr - 32'h6000_0000) >> 5;
+    function [255:0] mem_read_line(input [31:0] addr);
+        begin
+            if (addr[31:20] == 12'h680)
+                mem_read_line = hi_ddr[{1'b0, addr[8:5]}];
+            else if (addr[31:20] == 12'h6C0)
+                mem_read_line = hi_ddr[{1'b1, addr[8:5]}];
+            else
+                mem_read_line = ddr[addr[17:5]];
+        end
     endfunction
 
-    task put_word(input [31:0] addr, input [31:0] val);
-        integer li, wi;
+    task mem_write_line(input [31:0] addr, input [255:0] data);
         begin
-            li = ddr_idx(addr);
-            wi = addr[4:2];
-            ddr[li][wi*32 +: 32] = val;
+            if (addr[31:20] == 12'h680)
+                hi_ddr[{1'b0, addr[8:5]}] <= data;
+            else if (addr[31:20] == 12'h6C0)
+                hi_ddr[{1'b1, addr[8:5]}] <= data;
+            else
+                ddr[addr[17:5]] <= data;
+        end
+    endtask
+
+    task put_word(input [31:0] addr, input [31:0] val);
+        begin
+            if (addr[31:20] == 12'h680)
+                hi_ddr[{1'b0, addr[8:5]}][addr[4:2]*32 +: 32] = val;
+            else if (addr[31:20] == 12'h6C0)
+                hi_ddr[{1'b1, addr[8:5]}][addr[4:2]*32 +: 32] = val;
+            else
+                ddr[addr[17:5]][addr[4:2]*32 +: 32] = val;
         end
     endtask
 
     function [31:0] get_word(input [31:0] addr);
-        integer li, wi;
         begin
-            li = ddr_idx(addr);
-            wi = addr[4:2];
-            get_word = ddr[li][wi*32 +: 32];
+            if (addr[31:20] == 12'h680)
+                get_word = hi_ddr[{1'b0, addr[8:5]}][addr[4:2]*32 +: 32];
+            else if (addr[31:20] == 12'h6C0)
+                get_word = hi_ddr[{1'b1, addr[8:5]}][addr[4:2]*32 +: 32];
+            else
+                get_word = ddr[addr[17:5]][addr[4:2]*32 +: 32];
         end
     endfunction
 
-    // RV32IM + Zicbom + CUSTOM-0 instruction encoders
+    // Mirror CPU's D-cache set hashing for Phase A coherency check
+    function [8:0] data_set(input [8:0] index, input [8:0] region);
+        data_set = index ^ {region[1:0], region[8:2]};
+    endfunction
+
+    // RV32IM + Zicbom + Zifencei + CUSTOM-0 instruction encoders
     function [31:0] R_TYPE(input [6:0] f7, input [4:0] rs2, input [4:0] rs1, input [2:0] f3, input [4:0] rd, input [6:0] op);
         R_TYPE = {f7, rs2, rs1, f3, rd, op};
     endfunction
@@ -169,6 +200,15 @@ module cpu_smoke_tb;
     function [31:0] ADDI(input [4:0] rd, input [4:0] rs1, input signed [11:0] imm);
         ADDI = I_TYPE(imm, rs1, 3'b000, rd, 7'b0010011);
     endfunction
+    function [31:0] SLLI(input [4:0] rd, input [4:0] rs1, input [4:0] shamt);
+        SLLI = {7'b0000000, shamt, rs1, 3'b001, rd, 7'b0010011};
+    endfunction
+    function [31:0] SRLI(input [4:0] rd, input [4:0] rs1, input [4:0] shamt);
+        SRLI = {7'b0000000, shamt, rs1, 3'b101, rd, 7'b0010011};
+    endfunction
+    function [31:0] SRAI(input [4:0] rd, input [4:0] rs1, input [4:0] shamt);
+        SRAI = {7'b0100000, shamt, rs1, 3'b101, rd, 7'b0010011};
+    endfunction
     function [31:0] LUI(input [4:0] rd, input [19:0] imm20);
         LUI = U_TYPE(imm20, rd, 7'b0110111);
     endfunction
@@ -181,17 +221,35 @@ module cpu_smoke_tb;
     function [31:0] MUL(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
         MUL = R_TYPE(7'b0000001, rs2, rs1, 3'b000, rd, 7'b0110011);
     endfunction
+    function [31:0] MULH(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
+        MULH = R_TYPE(7'b0000001, rs2, rs1, 3'b001, rd, 7'b0110011);
+    endfunction
+    function [31:0] MULHSU(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
+        MULHSU = R_TYPE(7'b0000001, rs2, rs1, 3'b010, rd, 7'b0110011);
+    endfunction
+    function [31:0] MULHU(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
+        MULHU = R_TYPE(7'b0000001, rs2, rs1, 3'b011, rd, 7'b0110011);
+    endfunction
     function [31:0] DIV(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
         DIV = R_TYPE(7'b0000001, rs2, rs1, 3'b100, rd, 7'b0110011);
     endfunction
+    function [31:0] DIVU(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
+        DIVU = R_TYPE(7'b0000001, rs2, rs1, 3'b101, rd, 7'b0110011);
+    endfunction
     function [31:0] REM(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
         REM = R_TYPE(7'b0000001, rs2, rs1, 3'b110, rd, 7'b0110011);
+    endfunction
+    function [31:0] REMU(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
+        REMU = R_TYPE(7'b0000001, rs2, rs1, 3'b111, rd, 7'b0110011);
     endfunction
     function [31:0] LW(input [4:0] rd, input signed [11:0] imm, input [4:0] rs1);
         LW = I_TYPE(imm, rs1, 3'b010, rd, 7'b0000011);
     endfunction
     function [31:0] LH(input [4:0] rd, input signed [11:0] imm, input [4:0] rs1);
         LH = I_TYPE(imm, rs1, 3'b001, rd, 7'b0000011);
+    endfunction
+    function [31:0] LHU(input [4:0] rd, input signed [11:0] imm, input [4:0] rs1);
+        LHU = I_TYPE(imm, rs1, 3'b101, rd, 7'b0000011);
     endfunction
     function [31:0] LBU(input [4:0] rd, input signed [11:0] imm, input [4:0] rs1);
         LBU = I_TYPE(imm, rs1, 3'b100, rd, 7'b0000011);
@@ -211,9 +269,6 @@ module cpu_smoke_tb;
     function [31:0] BEQ(input [4:0] rs1, input [4:0] rs2, input signed [12:0] imm);
         BEQ = B_TYPE(imm, rs2, rs1, 3'b000);
     endfunction
-    function [31:0] BNE(input [4:0] rs1, input [4:0] rs2, input signed [12:0] imm);
-        BNE = B_TYPE(imm, rs2, rs1, 3'b001);
-    endfunction
     function [31:0] BLT(input [4:0] rs1, input [4:0] rs2, input signed [12:0] imm);
         BLT = B_TYPE(imm, rs2, rs1, 3'b100);
     endfunction
@@ -229,25 +284,45 @@ module cpu_smoke_tb;
     function [31:0] CSRRS(input [4:0] rd, input [11:0] csr, input [4:0] rs1);
         CSRRS = {csr, rs1, 3'b010, rd, 7'b1110011};
     endfunction
-    function [31:0] CBO_CLEAN(input [4:0] rs1);
-        CBO_CLEAN = {12'h001, rs1, 3'b010, 5'd0, 7'b0001111};
-    endfunction
     function [31:0] CBO_INVAL(input [4:0] rs1);
         CBO_INVAL = {12'h000, rs1, 3'b010, 5'd0, 7'b0001111};
     endfunction
-    function [31:0] FENCE_I(input dummy);
-        FENCE_I = 32'h0000100F;
+    function [31:0] CBO_CLEAN(input [4:0] rs1);
+        CBO_CLEAN = {12'h001, rs1, 3'b010, 5'd0, 7'b0001111};
+    endfunction
+    function [31:0] CBO_FLUSH(input [4:0] rs1);
+        CBO_FLUSH = {12'h002, rs1, 3'b010, 5'd0, 7'b0001111};
+    endfunction
+    function [31:0] CBO_ZERO(input [4:0] rs1);
+        CBO_ZERO = {12'h004, rs1, 3'b010, 5'd0, 7'b0001111};
+    endfunction
+    function [31:0] FENCE_RW(input [31:0] dummy);
+        FENCE_RW = (dummy & 32'd0) | 32'h0330_000F;
+    endfunction
+    function [31:0] FENCE_I(input [31:0] dummy);
+        FENCE_I = (dummy & 32'd0) | 32'h0000_100F;
     endfunction
     function [31:0] CUSTOM0(input [6:0] f7, input [4:0] rs2, input [4:0] rs1, input [2:0] f3, input [4:0] rd);
         CUSTOM0 = R_TYPE(f7, rs2, rs1, f3, rd, 7'b0001011);
     endfunction
 
-    // Emit program into DDR starting at 0x6000_0000
+    // Emit program into DDR
     reg [31:0] pc_emit;
     task emit(input [31:0] insn);
         begin
             put_word(pc_emit, insn);
             pc_emit = pc_emit + 4;
+        end
+    endtask
+
+    task emit_li(input [4:0] rd, input [31:0] val);
+        reg [19:0] hi;
+        reg signed [11:0] lo;
+        begin
+            lo = val[11:0];
+            hi = val[31:12] + {19'd0, val[11]};
+            emit(LUI(rd, hi));
+            if (lo != 12'sd0) emit(ADDI(rd, rd, lo));
         end
     endtask
 
@@ -267,7 +342,6 @@ module cpu_smoke_tb;
             uart_tx_cnt       <= 0;
             send_D            <= 1'b1;
         end else begin
-            // Write channel
             if (m_axi_lite_bvalid && m_axi_lite_bready)
                 m_axi_lite_bvalid <= 1'b0;
             if (m_axi_lite_awvalid && m_axi_lite_wvalid && !m_axi_lite_bvalid) begin
@@ -278,13 +352,11 @@ module cpu_smoke_tb;
                 end
             end
 
-            // Read channel
             if (m_axi_lite_rvalid && m_axi_lite_rready)
                 m_axi_lite_rvalid <= 1'b0;
             if (m_axi_lite_arvalid && !m_axi_lite_rvalid) begin
                 m_axi_lite_rvalid <= 1'b1;
                 if (m_axi_lite_araddr == 32'h4000_5008) begin
-                    // STATUS: TX not full (0), RX valid once SYNC has been sent
                     m_axi_lite_rdata <= (uart_tx_cnt >= 4 && send_D) ? 32'h0000_0001 : 32'h0000_0000;
                 end else if (m_axi_lite_araddr == 32'h4000_5000) begin
                     m_axi_lite_rdata <= 32'h0000_0044; // 'D'
@@ -315,7 +387,7 @@ module cpu_smoke_tb;
             end else if (ibus_cnt > 0) begin
                 ibus_cnt <= ibus_cnt - 1'b1;
                 if (ibus_cnt == 2'd1) begin
-                    ibus_rm_data     <= ddr[ddr_idx(ibus_addr_q)];
+                    ibus_rm_data     <= mem_read_line(ibus_addr_q);
                     ibus_rm_complete <= 1'b1;
                     ibus_rm_success  <= 1'b1;
                     ibus_rm_rdy      <= 1'b1;
@@ -328,7 +400,6 @@ module cpu_smoke_tb;
     reg [1:0]   dbus_rcnt = 0, dbus_wcnt = 0;
     reg [31:0]  dbus_addr_q = 0;
     reg [255:0] dbus_wdata_q = 0;
-    integer     cbo_clean_seen = 0;
     integer     wb_count = 0;
     reg         in_phase_c = 1'b0;
     integer     coh_wb_during_phase_c = 0;
@@ -347,7 +418,7 @@ module cpu_smoke_tb;
             end else if (dbus_rcnt > 0) begin
                 dbus_rcnt <= dbus_rcnt - 1'b1;
                 if (dbus_rcnt == 2'd1) begin
-                    dbus_rm_data     <= ddr[ddr_idx(dbus_addr_q)];
+                    dbus_rm_data     <= mem_read_line(dbus_addr_q);
                     dbus_rm_complete <= 1'b1;
                     dbus_rm_success  <= 1'b1;
                     dbus_rm_rdy      <= 1'b1;
@@ -362,7 +433,7 @@ module cpu_smoke_tb;
             end else if (dbus_wcnt > 0) begin
                 dbus_wcnt <= dbus_wcnt - 1'b1;
                 if (dbus_wcnt == 2'd1) begin
-                    ddr[ddr_idx(dbus_addr_q)] <= dbus_wdata_q;
+                    mem_write_line(dbus_addr_q, dbus_wdata_q);
                     dbus_wm_complete <= 1'b1;
                     dbus_wm_success  <= 1'b1;
                     dbus_wm_rdy      <= 1'b1;
@@ -382,30 +453,60 @@ module cpu_smoke_tb;
 
     // Base addresses for results & data
     localparam [31:0] RES_BASE     = 32'h6000_1000;
+    localparam [31:0] RES2_BASE    = 32'h6000_1400; // Extended RV32M/unaligned/Zicbom/256MiB results
     localparam [31:0] COH_RES_BASE = 32'h6000_1800; // Phase C readback results
-    localparam [31:0] DATA_A       = 32'h6000_2000; // set index = 0x100
-    localparam [31:0] DATA_B       = 32'h6000_6000; // aliases DATA_A (16 KB stride: 512*32=0x4000)
-    localparam [31:0] DATA_C       = 32'h6000_A000; // aliases DATA_A & DATA_B (forces eviction!)
+    // Under CPU's XOR data_set(addr[13:5], addr[22:14]):
+    //   0x6000_2000 -> 0x100 ^ 0x000 = 0x100
+    //   0x6001_2020 -> 0x101 ^ 0x001 = 0x100 (true conflict!)
+    //   0x6002_2040 -> 0x102 ^ 0x002 = 0x100 (true conflict!)
+    localparam [31:0] DATA_A       = 32'h6000_2000;
+    localparam [31:0] DATA_B       = 32'h6001_2020;
+    localparam [31:0] DATA_C       = 32'h6002_2040;
     localparam [31:0] SMC_ADDR     = 32'h6000_3000; // self-modifying code target
-    localparam [31:0] COH_ADDR     = 32'h6000_5000; // index = 0x280 (unaliased with all above)
+    localparam [31:0] FLUSH_ADDR   = 32'h6000_4400; // cbo.flush target
+    localparam [31:0] ZERO_ADDR    = 32'h6000_4800; // cbo.zero target
+    localparam [31:0] FENCE_ADDR   = 32'h6000_4C00; // fence rw,rw target
+    localparam [31:0] UNALIGN_ADDR = 32'h6000_7000; // unaligned & cross-line load/store target
+    localparam [31:0] COH_ADDR     = 32'h6000_5000; // mid-run reset coherency line
+    localparam [31:0] HI_CODE_68   = 32'h6800_0000; // upper 128 MiB (bit 27 = 1, bit 26 = 0)
+    localparam [31:0] HI_CODE_6C   = 32'h6C00_0000; // upper 128 MiB (bit 27 = 1, bit 26 = 1)
+
+    reg [8:0] coh_set;
 
     initial begin
         for (i = 0; i < DDR_LINES; i = i + 1) ddr[i] = 256'd0;
+        for (i = 0; i < HI_DDR_LINES; i = i + 1) hi_ddr[i] = 256'd0;
+        // Pre-populate ZERO_ADDR with non-zero pattern to verify cbo.zero clears all 8 words
+        for (i = 0; i < 8; i = i + 1) put_word(ZERO_ADDR + i*4, 32'hA5A5_0000 + i);
         // Load BootROM image
         $readmemh("/home/efs98010/fpga/llama2.fpga/Platform/build/boot/boot.hex",
-                  dut.u_Frontend.m_ibus.m_bootrom.u_spbrom.mem);
+                  dut.rom.u_spbrom.mem);
 
-        // Build self-checking RV32IM + Zicbom + fence.i + CUSTOM-0 program at 0x6000_0000
+        // Build upper-half 256 MiB I-cache test routines
+        // 0x6C00_0000: x29 = 0x567; ret
+        pc_emit = HI_CODE_6C;
+        emit(ADDI(29, 0, 12'h567));
+        emit(JALR(0, 1, 12'd0));
+
+        // 0x6800_0000: save ra in x30; x28 = 0x123; call 0x6C00_0000; ret to x30
+        pc_emit = HI_CODE_68;
+        emit(ADDI(30, 1, 12'd0));
+        emit(ADDI(28, 0, 12'h123));
+        emit_li(1, HI_CODE_6C);
+        emit(JALR(1, 1, 12'd0));
+        emit(JALR(0, 30, 12'd0));
+
+        // Build main self-checking program at 0x6000_0000
         pc_emit = 32'h6000_0000;
 
         // x20 = RES_BASE (0x6000_1000)
-        emit(LUI(20, 20'h60001));
+        emit_li(20, RES_BASE);
 
-        // 1. ALU + back-to-back RAW/WAW forwarding
+        // 1. ALU + back-to-back RAW/WAW
         emit(ADDI(1, 0, 12'd10));
-        emit(ADDI(2, 1, 12'd25));   // RAW x1 -> x2 = 35
-        emit(ADD (3, 1, 2));        // RAW x1,x2 -> x3 = 45
-        emit(SUB (3, 3, 1));        // WAW x3 -> x3 = 35
+        emit(ADDI(2, 1, 12'd25));   // x2 = 35
+        emit(ADD (3, 1, 2));        // x3 = 45
+        emit(SUB (3, 3, 1));        // x3 = 35
         emit(ADDI(4, 3, 12'd7));    // x4 = 42
         emit(SW  (4, 12'd0, 20));   // RES[0] = 42
 
@@ -423,132 +524,222 @@ module cpu_smoke_tb;
         emit(ADDI(10, 0, 12'd0));   // sum = 0
         emit(ADDI(11, 0, 12'd1));   // i = 1
         emit(ADDI(12, 0, 12'd6));   // limit = 6
-        // loop: (pc_emit)
         emit(ADD (10, 10, 11));     // sum += i
         emit(ADDI(11, 11, 12'd1));  // i++
         emit(BLT (11, 12, -13'd8)); // if i < 6 goto loop
-        // Verify not-taken branch
         emit(BEQ (10, 0, 13'd8));   // NOT taken
         emit(ADDI(10, 10, 12'd100));// sum = 115
         emit(BGE (10, 12, 13'd8));  // TAKEN
-        emit(ADDI(10, 10, 12'd999));// skipped!
+        emit(ADDI(10, 10, 12'd999));// skipped
         emit(SW  (10, 12'd16, 20)); // RES[4] = 115
 
-        // 4. Nested JAL / RET (exercises RAS push/pop & jalr redirect!)
-        emit(JAL (1, 21'd12));      // call func_outer (+12 bytes)
-        emit(SW  (13, 12'd20, 20)); // RES[5] = 77 (return lands here)
-        emit(JAL (0, 21'd28));      // skip functions (+28 bytes -> after func_inner)
-        // func_outer: (+12)
-        emit(ADDI(19, 1, 12'd0));   // save outer ra in x19
+        // 4. Nested JAL / RET
+        emit(JAL (1, 21'd12));      // call func_outer
+        emit(SW  (13, 12'd20, 20)); // RES[5] = 77
+        emit(JAL (0, 21'd28));      // skip functions
+        emit(ADDI(19, 1, 12'd0));   // func_outer
         emit(JAL (1, 21'd12));      // call func_inner
-        emit(ADDI(1, 19, 12'd0));   // restore ra (WAW + forwarding to jalr!)
-        emit(JALR(0, 1, 12'd0));    // ret to main
-        // func_inner:
-        emit(ADDI(13, 0, 12'd77));
-        emit(JALR(0, 1, 12'd0));    // ret to outer
+        emit(ADDI(1, 19, 12'd0));
+        emit(JALR(0, 1, 12'd0));
+        emit(ADDI(13, 0, 12'd77));  // func_inner
+        emit(JALR(0, 1, 12'd0));
 
-        // 5. D-cache hit, miss, load-use hazard, independent ALU, byte/half, misaligned
-        emit(LUI (21, 20'h60002));  // DATA_A
+        // 5. D-cache hit, miss, load-use, byte sign/zero extension
+        emit_li(21, DATA_A);
         emit(ADDI(14, 0, 12'd55));
-        emit(SW  (14, 12'd0, 21));  // miss store
-        emit(LW  (15, 12'd0, 21));  // hit load
-        emit(ADDI(16, 15, 12'd5));  // load-use hazard -> x16 = 60
+        emit(SW  (14, 12'd0, 21));
+        emit(LW  (15, 12'd0, 21));
+        emit(ADDI(16, 15, 12'd5));
         emit(SW  (16, 12'd24, 20)); // RES[6] = 60
 
-        // Back-to-back stores + byte/half sign extension
-        emit(ADDI(14, 0, -12'd5));  // 0xFFFF_FFFB
+        emit(ADDI(14, 0, -12'd5));
         emit(SB  (14, 12'd4, 21));
         emit(LB  (15, 12'd4, 21));  // -5
         emit(LBU (16, 12'd4, 21));  // 251
-        emit(SW  (15, 12'd28, 20)); // RES[7] = -5 (0xFFFFFFFB)
+        emit(SW  (15, 12'd28, 20)); // RES[7] = 0xFFFF_FFFB
         emit(SW  (16, 12'd32, 20)); // RES[8] = 251
 
-        // 6. Conflicting-set dirty evictions (DATA_A, DATA_B, DATA_C share index 0x100)
-        emit(LUI (22, 20'h60006));  // DATA_B
-        emit(LUI (23, 20'h6000A));  // DATA_C
+        // 6. Conflicting-set dirty evictions (DATA_A, DATA_B, DATA_C all hash to dset 0x100)
+        emit_li(22, DATA_B);
+        emit_li(23, DATA_C);
         emit(ADDI(14, 0, 12'h111));
         emit(ADDI(15, 0, 12'h222));
         emit(ADDI(16, 0, 12'h333));
         emit(SW  (14, 12'd0, 21));  // A = 0x111
-        emit(SW  (15, 12'd0, 22));  // B = 0x222
-        emit(SW  (16, 12'd0, 23));  // C = 0x333 (evicts A or B dirty!)
+        emit(SW  (15, 12'd0, 22));  // B = 0x222 (evicts A dirty!)
+        emit(SW  (16, 12'd0, 23));  // C = 0x333 (evicts B dirty!)
         emit(LW  (17, 12'd0, 21));  // reload A
         emit(LW  (18, 12'd0, 22));  // reload B
         emit(ADD (17, 17, 18));     // 0x111 + 0x222 = 0x333
         emit(SW  (17, 12'd36, 20)); // RES[9] = 0x333
 
-        // 7. mcycle monotonicity
-        emit(CSRRS(14, 12'hb00, 0)); // t0 = mcycle
+        // 7. mcycle monotonicity + mcycleh read
+        emit(CSRRS(14, 12'hb00, 0));
         emit(ADDI(0, 0, 0));
         emit(ADDI(0, 0, 0));
         emit(ADDI(0, 0, 0));
-        emit(CSRRS(15, 12'hb00, 0)); // t1 = mcycle
-        emit(SUB (16, 15, 14));      // delta > 0
-        emit(SW  (16, 12'd40, 20));  // RES[10] = delta (> 0)
+        emit(CSRRS(15, 12'hb00, 0));
+        emit(SUB (16, 15, 14));
+        emit(SW  (16, 12'd40, 20)); // RES[10] = delta (> 0)
 
         // 8. Zicbom cbo.clean + cbo.inval
-        emit(LUI (24, 20'h60004));
+        emit_li(24, 32'h6000_4000);
         emit(ADDI(14, 0, 12'h5A5));
-        emit(SW  (14, 12'd0, 24));   // dirty in D-cache
-        emit(CBO_CLEAN(24));         // writes 0x5A5 out to DDR
-        emit(CBO_INVAL(24));         // invalidates line in D-cache
-        emit(LW  (15, 12'd0, 24));   // reloads 0x5A5 from DDR!
-        emit(SW  (15, 12'd44, 20));  // RES[11] = 0x5A5
+        emit(SW  (14, 12'd0, 24));
+        emit(CBO_CLEAN(24));
+        emit(CBO_INVAL(24));
+        emit(LW  (15, 12'd0, 24));
+        emit(SW  (15, 12'd44, 20)); // RES[11] = 0x5A5
 
         // 9. CUSTOM-0 NPU calls
         emit(ADDI(14, 0, 12'd100));
         emit(ADDI(15, 0, 12'd23));
-        emit(CUSTOM0(7'd5, 15, 14, 3'd0, 16)); // x16 = 100 + 23 + 5 = 128
-        emit(SW  (16, 12'd48, 20));            // RES[12] = 128
-        emit(CUSTOM0(7'd64, 0, 0, 3'd7, 17));  // x17 = 0x4E05_0000
-        emit(SW  (17, 12'd52, 20));            // RES[13] = 0x4E05_0000
+        emit(CUSTOM0(7'd5, 15, 14, 3'd0, 16));
+        emit(SW  (16, 12'd48, 20)); // RES[12] = 128
+        emit(CUSTOM0(7'd64, 0, 0, 3'd7, 17));
+        emit(SW  (17, 12'd52, 20)); // RES[13] = 0x4E07_0840
 
         // 10. Self-modifying code + fence.i
-        // Write `ADDI x25, x0, 0x321; JALR x0, x1, 0` at SMC_ADDR (0x6000_3000)
-        emit(LUI (26, 20'h60003));
-        emit(LUI (14, 20'h32101));
-        emit(ADDI(14, 14, -12'd877));          // 0x3210_0C93 = addi x25, x0, 0x321
+        emit_li(26, SMC_ADDR);
+        emit_li(14, 32'h3210_0C93); // addi x25, x0, 0x321
         emit(SW  (14, 12'd0, 26));
-        emit(LUI (14, 20'h00008));
-        emit(ADDI(14, 14, 12'h067));           // 0x0000_8067 = jalr x0, x1, 0
+        emit_li(14, 32'h0000_8067); // jalr x0, x1, 0
         emit(SW  (14, 12'd4, 26));
         emit(FENCE_I(0));
-        emit(JALR(1, 26, 12'd0));              // call SMC_ADDR!
-        emit(SW  (25, 12'd56, 20));            // RES[14] = 0x321
+        emit(JALR(1, 26, 12'd0));
+        emit(SW  (25, 12'd56, 20)); // RES[14] = 0x321
 
-        // 11. Dirty writes for Mid-Run CPU Reset D-Cache Coherency Test (Phase A)
-        // Leave 0xDEAD_BEEF / 0x1122_3344 dirty in D-cache at COH_ADDR (never cleaned/evicted!)
-        emit(LUI (28, 20'h60005));              // COH_ADDR = 0x6000_5000
-        emit(LUI (14, 20'hDEADC));
-        emit(ADDI(14, 14, -12'd273));           // 0xDEADC000 - 0x111 = 0xDEAD_BEEF
-        emit(SW  (14, 12'd0, 28));
-        emit(LUI (14, 20'h11223));
-        emit(ADDI(14, 14, 12'h344));            // 0x1122_3344
-        emit(SW  (14, 12'd4, 28));
+        // ---------------------------------------------------------------------
+        // Extended checks written to RES2_BASE (0x6000_1400)
+        // ---------------------------------------------------------------------
+        emit_li(20, RES2_BASE);
 
-        // 12. Done sentinel: RES[15] = 0xCAFE_BABE, then spin
-        emit(LUI (14, 20'hCAFE0 + 20'h0000C)); // 0xCAFE_C000
-        emit(ADDI(14, 14, -12'd1346));         // 0xCAFE_C000 - 0x542 = 0xCAFE_BABE
-        emit(SW  (14, 12'd60, 20));            // RES[15] = 0xCAFE_BABE
-        emit(CBO_CLEAN(20));                   // flush RES[0..7] line
-        emit(ADDI(27, 20, 12'd32));
-        emit(CBO_CLEAN(27));                   // flush RES[8..15] line
-        // Spin forever
-        emit(JAL (0, 21'd0));
+        // 11. Full RV32M edge cases
+        emit(ADDI  (14, 0, -12'd2));
+        emit(ADDI  (15, 0, 12'd3));
+        emit(MULH  (16, 14, 15));          // -1
+        emit(SW    (16, 12'd0, 20));       // RES2[0] = 0xFFFF_FFFF
+
+        emit_li(14, 32'h8000_0000);        // INT_MIN
+        emit(ADDI  (15, 0, -12'd1));       // 0xFFFF_FFFF
+        emit(MULHSU(16, 14, 15));          // 0x8000_0000
+        emit(SW    (16, 12'd4, 20));       // RES2[1] = 0x8000_0000
+
+        emit(MULHU (16, 15, 15));          // (2^32-1)^2 high = 0xFFFF_FFFE
+        emit(SW    (16, 12'd8, 20));       // RES2[2] = 0xFFFF_FFFE
+
+        emit(DIV   (16, 14, 15));          // INT_MIN / -1 = INT_MIN
+        emit(SW    (16, 12'd12, 20));      // RES2[3] = 0x8000_0000
+
+        emit(REM   (16, 14, 15));          // INT_MIN % -1 = 0
+        emit(SW    (16, 12'd16, 20));      // RES2[4] = 0
+
+        emit(DIV   (16, 14, 0));           // div by 0 = -1
+        emit(SW    (16, 12'd20, 20));      // RES2[5] = 0xFFFF_FFFF
+
+        emit(REM   (16, 14, 0));           // rem by 0 = INT_MIN
+        emit(SW    (16, 12'd24, 20));      // RES2[6] = 0x8000_0000
+
+        emit(DIVU  (16, 14, 0));           // divu by 0 = -1
+        emit(SW    (16, 12'd28, 20));      // RES2[7] = 0xFFFF_FFFF
+
+        emit(REMU  (16, 14, 0));           // remu by 0 = INT_MIN
+        emit(SW    (16, 12'd32, 20));      // RES2[8] = 0x8000_0000
+
+        emit(MULH  (16, 0, 15));           // 0 * -1 high = 0
+        emit(SW    (16, 12'd36, 20));      // RES2[9] = 0
+
+        emit(ADDI  (15, 0, 12'd2));
+        emit(MULH  (16, 14, 15));          // INT_MIN * 2 high = -1
+        emit(SW    (16, 12'd40, 20));      // RES2[10] = 0xFFFF_FFFF
+
+        // 12. High-bit barrel shifts (upper shift stage in RETIRE)
+        emit_li(14, 32'h8000_0003);
+        emit(SLLI  (16, 14, 5'd19));       // 0x0018_0000
+        emit(SW    (16, 12'd44, 20));      // RES2[11] = 0x0018_0000
+        emit(SRLI  (16, 14, 5'd21));       // 0x0000_0400
+        emit(SW    (16, 12'd48, 20));      // RES2[12] = 0x0000_0400
+        emit(SRAI  (16, 14, 5'd23));       // 0xFFFF_FF00
+        emit(SW    (16, 12'd52, 20));      // RES2[13] = 0xFFFF_FF00
+
+        // 13. Unaligned loads/stores INCLUDING cross-cache-line boundary (offset 0x1E / 0x1F)
+        emit_li(21, UNALIGN_ADDR);
+        emit_li(14, 32'h1234_5678);
+        emit(SW    (14, 12'd30, 21));      // spans bytes 30,31 of line 0 and 0,1 of line 1!
+        emit(LW    (16, 12'd30, 21));      // 0x1234_5678
+        emit(SW    (16, 12'd56, 20));      // RES2[14] = 0x1234_5678
+        emit(LH    (16, 12'd31, 21));      // bytes {0x34, 0x56} = 0x3456
+        emit(SW    (16, 12'd60, 20));      // RES2[15] = 0x0000_3456
+        emit_li(14, 32'h0000_FEDC);
+        emit(SH    (14, 12'd1, 21));       // word-internal unaligned halfword
+        emit(LH    (16, 12'd1, 21));       // sign-ext 0xFFFF_FEDC
+        emit(LHU   (17, 12'd1, 21));       // zero-ext 0x0000_FEDC
+        emit(SW    (16, 12'd64, 20));      // RES2[16] = 0xFFFF_FEDC
+        emit(SW    (17, 12'd68, 20));      // RES2[17] = 0x0000_FEDC
+
+        // 14. cbo.flush writes dirty back & invalidates
+        emit_li(24, FLUSH_ADDR);
+        emit_li(14, 32'hF1A5_0011);
+        emit(SW    (14, 12'd0, 24));
+        emit(CBO_FLUSH(24));
+
+        // 15. cbo.zero zeroes entire 32-byte line (pre-filled with 0xA5A5_000x)
+        emit_li(24, ZERO_ADDR);
+        emit(CBO_ZERO(24));
+        emit(CBO_CLEAN(24));
+
+        // 16. fence rw,rw writes dirty D-cache line to DDR without cbo.clean
+        emit_li(24, FENCE_ADDR);
+        emit_li(14, 32'hFE4C_E001);
+        emit(SW    (14, 12'd0, 24));
+        emit(FENCE_RW(0));
+
+        // 17. mcycleh read
+        emit(CSRRS (16, 12'hb80, 0));
+        emit(SW    (16, 12'd72, 20));      // RES2[18] = 0
+
+        // 18. Full 256 MiB I-cache execution: call 0x6800_0000 -> calls 0x6C00_0000
+        emit_li(1, HI_CODE_68);
+        emit(JALR  (1, 1, 12'd0));
+        emit(ADD   (16, 28, 29));          // 0x123 + 0x567 = 0x68A
+        emit(SW    (16, 12'd76, 20));      // RES2[19] = 0x68A
+        emit(CBO_CLEAN(20));
+        emit(ADDI  (27, 20, 12'd32));
+        emit(CBO_CLEAN(27));
+        emit(ADDI  (27, 20, 12'd64));
+        emit(CBO_CLEAN(27));
+
+        // Restore x20 = RES_BASE for final sentinel
+        emit_li(20, RES_BASE);
+
+        // 19. Dirty writes for Mid-Run CPU Reset D-Cache Coherency Test (Phase A)
+        emit_li(28, COH_ADDR);
+        emit_li(14, 32'hDEAD_BEEF);
+        emit(SW    (14, 12'd0, 28));
+        emit_li(14, 32'h1122_3344);
+        emit(SW    (14, 12'd4, 28));
+
+        // 20. Done sentinel: RES[15] = 0xCAFE_BABE, flush RES[0..15], spin
+        emit_li(14, 32'hCAFE_BABE);
+        emit(SW    (14, 12'd60, 20));
+        emit(CBO_CLEAN(20));
+        emit(ADDI  (27, 20, 12'd32));
+        emit(CBO_CLEAN(27));
+        emit(JAL   (0, 21'd0));
 
         // Reset sequence
         rst_n = 1'b0;
         repeat (10) @(posedge clk);
         rst_n = 1'b1;
 
-        // Wait up to 5,000 cycles for sentinel RES[15] == 0xCAFE_BABE
+        // Wait up to 25,000 cycles for sentinel RES[15] == 0xCAFE_BABE
         begin : wait_done
             integer cyc;
-            for (cyc = 0; cyc < 5000; cyc = cyc + 1) begin
+            for (cyc = 0; cyc < 25000; cyc = cyc + 1) begin
                 @(posedge clk);
-                if (cyc % 500 == 0)
-                    $display("  [cyc %0d] fetch_pc=0x%08x ibus_req=%b ibus_addr=0x%08x dbus_rm=%b dbus_wm=%b dbus_addr=0x%08x uart_tx=%0d",
-                             cyc, dut.u_Frontend.m_fetch_ctrl.pc_reg, ibus_req_rm, ibus_rm_addr,
+                if (cyc % 2000 == 0)
+                    $display("  [cyc %0d] pc=0x%08x ibus_req=%b ibus_addr=0x%08x dbus_rm=%b dbus_wm=%b dbus_addr=0x%08x uart_tx=%0d",
+                             cyc, dut.pc, ibus_req_rm, ibus_rm_addr,
                              dbus_rm_vld, dbus_wm_vld, dbus_rm_addr, uart_tx_cnt);
                 if (get_word(RES_BASE + 60) == 32'hCAFE_BABE) begin
                     $display(">> [TB] Sentinel observed at cycle %0d!", cyc);
@@ -560,7 +751,6 @@ module cpu_smoke_tb;
             errors = errors + 1;
         end
 
-        // Give a few cycles for second CBO_CLEAN to settle
         repeat (50) @(posedge clk);
 
         // Verify BootROM SYNC UART output
@@ -574,7 +764,7 @@ module cpu_smoke_tb;
             $display("PASS: BootROM printed SYNC and jumped to DDR after 'D'");
         end
 
-        // Verify all results
+        // Verify core results
         check_eq("RES[0]  ALU+RAW/WAW",     get_word(RES_BASE +  0), 32'd42);
         check_eq("RES[1]  MUL",             get_word(RES_BASE +  4), 32'd91);
         check_eq("RES[2]  DIV",             get_word(RES_BASE +  8), 32'd13);
@@ -593,9 +783,36 @@ module cpu_smoke_tb;
         end
         check_eq("RES[11] cbo.clean+inval", get_word(RES_BASE + 44), 32'h0000_05A5);
         check_eq("RES[12] CUSTOM-0 add",    get_word(RES_BASE + 48), 32'd128);
-        check_eq("RES[13] CUSTOM-0 ver",    get_word(RES_BASE + 52), 32'h4E05_0420);
+        check_eq("RES[13] CUSTOM-0 ver",    get_word(RES_BASE + 52), 32'h4E07_0840);
         check_eq("RES[14] SMC+fence.i",     get_word(RES_BASE + 56), 32'h0000_0321);
         check_eq("DDR[0x60004000] cleaned", get_word(32'h6000_4000), 32'h0000_05A5);
+
+        // Verify extended results
+        check_eq("RES2[0]  MULH(-2,3)",          get_word(RES2_BASE +  0), 32'hFFFF_FFFF);
+        check_eq("RES2[1]  MULHSU(MIN,-1)",      get_word(RES2_BASE +  4), 32'h8000_0000);
+        check_eq("RES2[2]  MULHU(-1,-1)",        get_word(RES2_BASE +  8), 32'hFFFF_FFFE);
+        check_eq("RES2[3]  DIV(MIN,-1)",         get_word(RES2_BASE + 12), 32'h8000_0000);
+        check_eq("RES2[4]  REM(MIN,-1)",         get_word(RES2_BASE + 16), 32'h0000_0000);
+        check_eq("RES2[5]  DIV(MIN,0)",          get_word(RES2_BASE + 20), 32'hFFFF_FFFF);
+        check_eq("RES2[6]  REM(MIN,0)",          get_word(RES2_BASE + 24), 32'h8000_0000);
+        check_eq("RES2[7]  DIVU(MIN,0)",         get_word(RES2_BASE + 28), 32'hFFFF_FFFF);
+        check_eq("RES2[8]  REMU(MIN,0)",         get_word(RES2_BASE + 32), 32'h8000_0000);
+        check_eq("RES2[9]  MULH(0,-1)",          get_word(RES2_BASE + 36), 32'h0000_0000);
+        check_eq("RES2[10] MULH(MIN,2)",         get_word(RES2_BASE + 40), 32'hFFFF_FFFF);
+        check_eq("RES2[11] SLLI 19",             get_word(RES2_BASE + 44), 32'h0018_0000);
+        check_eq("RES2[12] SRLI 21",             get_word(RES2_BASE + 48), 32'h0000_0400);
+        check_eq("RES2[13] SRAI 23",             get_word(RES2_BASE + 52), 32'hFFFF_FF00);
+        check_eq("RES2[14] Unaligned X-line LW", get_word(RES2_BASE + 56), 32'h1234_5678);
+        check_eq("RES2[15] Unaligned X-line LH", get_word(RES2_BASE + 60), 32'h0000_3456);
+        check_eq("RES2[16] Unaligned LH s-ext",  get_word(RES2_BASE + 64), 32'hFFFF_FEDC);
+        check_eq("RES2[17] Unaligned LHU z-ext", get_word(RES2_BASE + 68), 32'h0000_FEDC);
+        check_eq("RES2[18] mcycleh",             get_word(RES2_BASE + 72), 32'h0000_0000);
+        check_eq("RES2[19] 256MiB I-cache",      get_word(RES2_BASE + 76), 32'h0000_068A);
+        check_eq("DDR[FLUSH_ADDR] cbo.flush",    get_word(FLUSH_ADDR),     32'hF1A5_0011);
+        check_eq("DDR[FENCE_ADDR] fence rw,rw",  get_word(FENCE_ADDR),     32'hFE4C_E001);
+        for (i = 0; i < 8; i = i + 1) begin
+            check_eq("DDR[ZERO_ADDR] cbo.zero",  get_word(ZERO_ADDR + i*4), 32'h0000_0000);
+        end
 
         if (!npu_seen) begin
             $display("FAIL: NPU start was never asserted");
@@ -608,7 +825,6 @@ module cpu_smoke_tb;
         // =====================================================================
         $display(">> [TB] Starting Mid-Run CPU Reset D-Cache Coherency Test...");
 
-        // Confirm Phase A left COH_ADDR dirty in D-cache and NOT written back to DDR
         if (get_word(COH_ADDR + 0) === 32'hDEAD_BEEF || get_word(COH_ADDR + 4) === 32'h1122_3344) begin
             $display("FAIL: Phase A COH_ADDR was unexpectedly evicted to DDR before reset (got %08x, %08x)",
                      get_word(COH_ADDR + 0), get_word(COH_ADDR + 4));
@@ -617,62 +833,55 @@ module cpu_smoke_tb;
             $display("PASS: Phase A DDR[COH_ADDR] does not yet have dirty data (0x%08x, 0x%08x)",
                      get_word(COH_ADDR + 0), get_word(COH_ADDR + 4));
         end
-        if (!((dut.u_Backend.m_dcache.way0.vld_arr.ram[COH_ADDR[13:5]] &&
-               dut.u_Backend.m_dcache.way0.dty_arr.ram[COH_ADDR[13:5]]) ||
-              (dut.u_Backend.m_dcache.way1.vld_arr.ram[COH_ADDR[13:5]] &&
-               dut.u_Backend.m_dcache.way1.dty_arr.ram[COH_ADDR[13:5]]))) begin
-            $display("FAIL: Phase A COH_ADDR line (idx=0x%03x) is not valid+dirty in dcache_pro!",
-                     COH_ADDR[13:5]);
+
+        coh_set = data_set(COH_ADDR[13:5], COH_ADDR[22:14]);
+        if (!(dut.dtags[coh_set][19] && dut.dtags[coh_set][18] &&
+              dut.dtags[coh_set][17:0] == COH_ADDR[31:14])) begin
+            $display("FAIL: Phase A COH_ADDR line (set=0x%03x) is not valid+dirty in dtags (got=0x%05x)!",
+                     coh_set, dut.dtags[coh_set]);
             errors = errors + 1;
         end else begin
-            $display("PASS: Phase A COH_ADDR line (idx=0x%03x) is valid+dirty in dcache_pro",
-                     COH_ADDR[13:5]);
+            $display("PASS: Phase A COH_ADDR line (set=0x%03x) is valid+dirty in dtags", coh_set);
         end
 
-        // Phase B: Assert rst_n = 0, overwrite DDR[COH_ADDR] (simulating JTAG-AXI upload),
-        // load Phase C program at 0x6000_0000, release rst_n; RST_CLEAR walks all 512 sets.
+        // Phase B: Assert rst_n = 0, overwrite DDR[COH_ADDR], load Phase C program
         rst_n = 1'b0;
         repeat (10) @(posedge clk);
 
-        if (dut.u_Backend.m_dcache.cs !== dut.u_Backend.m_dcache.RST_CLEAR) begin
-            $display("FAIL: dcache_pro did not enter RST_CLEAR on !rst_n!");
+        if (dut.state !== 6'd0) begin
+            $display("FAIL: CPU did not enter INIT state on !rst_n! (state=%0d)", dut.state);
             errors = errors + 1;
         end else begin
-            $display("PASS: Phase B dcache_pro entered RST_CLEAR on !rst_n");
+            $display("PASS: Phase B CPU entered INIT state on !rst_n");
         end
 
-        // Directly overwrite COH_ADDR in DDR while CPU is in reset
         put_word(COH_ADDR + 0, 32'hCAFE_BABE);
         put_word(COH_ADDR + 4, 32'h5566_7788);
         put_word(COH_RES_BASE + 0, 32'd0);
         put_word(COH_RES_BASE + 4, 32'd0);
         put_word(COH_RES_BASE + 8, 32'd0);
 
-        // Emit Phase C program at 0x6000_0000
         pc_emit = 32'h6000_0000;
-        emit(FENCE_I(0));                   // identical to crt0.s!
-        emit(LUI (28, 20'h60005));          // COH_ADDR = 0x6000_5000
-        emit(LUI (20, 20'h60002));
-        emit(ADDI(20, 20, -12'd2048));      // COH_RES_BASE = 0x6000_1800
-        emit(LW  (14, 12'd0, 28));          // read COH_ADDR[0] (expect 0xCAFE_BABE)
-        emit(LW  (15, 12'd4, 28));          // read COH_ADDR[1] (expect 0x5566_7788)
-        emit(SW  (14, 12'd0, 20));          // COH_RES[0]
-        emit(SW  (15, 12'd4, 20));          // COH_RES[1]
-        emit(LUI (16, 20'h600DF));
-        emit(ADDI(16, 16, 12'h00D));        // 0x600D_F00D
-        emit(SW  (16, 12'd8, 20));          // COH_RES[2] = done sentinel
-        emit(CBO_CLEAN(20));                // flush COH_RES line
-        emit(JAL (0, 21'd0));               // spin forever
+        emit(FENCE_I(0));
+        emit_li(28, COH_ADDR);
+        emit_li(20, COH_RES_BASE);
+        emit(LW  (14, 12'd0, 28));
+        emit(LW  (15, 12'd4, 28));
+        emit(SW  (14, 12'd0, 20));
+        emit(SW  (15, 12'd4, 20));
+        emit_li(16, 32'h600D_F00D);
+        emit(SW  (16, 12'd8, 20));
+        emit(CBO_CLEAN(20));
+        emit(JAL (0, 21'd0));
 
         in_phase_c = 1'b1;
         coh_wb_during_phase_c = 0;
         @(posedge clk);
         rst_n = 1'b1;
 
-        // Phase C: wait for sentinel COH_RES[2] == 0x600D_F00D
         begin : wait_phase_c
             integer cyc;
-            for (cyc = 0; cyc < 5000; cyc = cyc + 1) begin
+            for (cyc = 0; cyc < 15000; cyc = cyc + 1) begin
                 @(posedge clk);
                 if (get_word(COH_RES_BASE + 8) == 32'h600D_F00D) begin
                     $display(">> [TB] Phase C sentinel observed at cycle %0d!", cyc);
@@ -692,10 +901,10 @@ module cpu_smoke_tb;
         end else begin
             $display("PASS: Phase C fence.i did NOT write back stale COH_ADDR line");
         end
-        check_eq("Phase C DDR[COH_ADDR+0]",   get_word(COH_ADDR + 0),     32'hCAFE_BABE);
-        check_eq("Phase C DDR[COH_ADDR+4]",   get_word(COH_ADDR + 4),     32'h5566_7788);
-        check_eq("Phase C CPU read[0]",       get_word(COH_RES_BASE + 0), 32'hCAFE_BABE);
-        check_eq("Phase C CPU read[1]",       get_word(COH_RES_BASE + 4), 32'h5566_7788);
+        check_eq("Phase C DDR[COH_ADDR+0]", get_word(COH_ADDR + 0),     32'hCAFE_BABE);
+        check_eq("Phase C DDR[COH_ADDR+4]", get_word(COH_ADDR + 4),     32'h5566_7788);
+        check_eq("Phase C CPU read[0]",     get_word(COH_RES_BASE + 0), 32'hCAFE_BABE);
+        check_eq("Phase C CPU read[1]",     get_word(COH_RES_BASE + 4), 32'h5566_7788);
 
         if (errors == 0)
             $display("ALL CPU SMOKE TESTS PASSED!");
