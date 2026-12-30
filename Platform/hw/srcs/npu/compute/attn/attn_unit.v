@@ -6,7 +6,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 module attn_unit #(
-    parameter integer ACT_AW = 12
+    parameter integer ACT_AW = 13
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -19,6 +19,7 @@ module attn_unit #(
     input  wire [63:0]       arg0_i,
     input  wire [63:0]       arg1_i,
     input  wire [63:0]       arg2_i,
+    input  wire [63:0]       arg3_i,
     output wire              done_o,
     output wire [31:0]       result_o,
 
@@ -61,8 +62,8 @@ module attn_unit #(
     wire [31:0]       cfg_ddr_addr;
     wire [31:0]       cfg_scores_ddr;
     wire [31:0]       cfg_exp_ddr;
-    wire [15:0]       cfg_act_base;
-    wire [15:0]       cfg_acc_act;
+    wire [16:0]       cfg_act_base;
+    wire [16:0]       cfg_acc_act;
     wire              cfg_first_block;
     wire              cfg_last_block;
     wire [12:0]       cfg_block_len;
@@ -81,9 +82,20 @@ module attn_unit #(
     wire signed [31:0] cfg_attend_rq_m;
     wire [5:0]         cfg_attend_rq_s;
 
+    // H5c MQ / Tree / Paged KV config
+    wire               cfg_is_mq;
+    wire [2:0]         cfg_nq_m1;
+    wire               cfg_causal_tail;
+    wire               cfg_paged_mode;
+    wire [1:0]         cfg_page_len_code;
+    wire               cfg_use_tree_mask;
+    wire [27:0]        cfg_tree_mask;
+    wire [16:0]        cfg_k_ptab_act;
+    wire [16:0]        cfg_v_ptab_act;
+
     wire score_start, score_done, score_err;
     wire value_start, value_done, value_err;
-    wire flash_start, flash_done, flash_err;
+    wire flash_start, flash_done, flash_err, flash_bad;
 
     // Score DP ports
     wire              sc_sram_rd_en;
@@ -134,10 +146,32 @@ module attn_unit #(
     assign sram_rd_en_o        = (op_mode == 2'd2) ? fl_sram_rd_en        : (op_mode == 2'd1) ? vl_sram_rd_en        : sc_sram_rd_en;
     assign sram_rd_addr_o      = (op_mode == 2'd2) ? fl_sram_rd_addr      : (op_mode == 2'd1) ? vl_sram_rd_addr      : sc_sram_rd_addr;
 
-    assign sram_wr_en_o        = (op_mode == 2'd2) ? fl_sram_wr_en        : vl_sram_wr_en;
-    assign sram_wr_addr_o      = (op_mode == 2'd2) ? fl_sram_wr_addr      : vl_sram_wr_addr;
-    assign sram_wr_data_o      = (op_mode == 2'd2) ? fl_sram_wr_data      : vl_sram_wr_data;
-    assign sram_wr_strb_o      = (op_mode == 2'd2) ? fl_sram_wr_strb      : vl_sram_wr_strb;
+    // Register act_sram write mux to break op_mode_o -> attn_unit -> act_sram_arbiter -> BRAM DIADI path.
+    // Both value_dp and flash_dp assert done_o >= 1 cycle after final sram_wr_en, and attn_ctrl
+    // registers done_o by another cycle, so every write lands well before active_unit changes.
+    reg              sram_wr_en_q;
+    reg [ACT_AW-1:0] sram_wr_addr_q;
+    reg [127:0]      sram_wr_data_q;
+    reg [15:0]       sram_wr_strb_q;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            sram_wr_en_q   <= 1'b0;
+            sram_wr_addr_q <= {ACT_AW{1'b0}};
+            sram_wr_data_q <= 128'd0;
+            sram_wr_strb_q <= 16'd0;
+        end else begin
+            sram_wr_en_q   <= (op_mode == 2'd2) ? fl_sram_wr_en   : vl_sram_wr_en;
+            sram_wr_addr_q <= (op_mode == 2'd2) ? fl_sram_wr_addr : vl_sram_wr_addr;
+            sram_wr_data_q <= (op_mode == 2'd2) ? fl_sram_wr_data : vl_sram_wr_data;
+            sram_wr_strb_q <= (op_mode == 2'd2) ? fl_sram_wr_strb : vl_sram_wr_strb;
+        end
+    end
+
+    assign sram_wr_en_o        = sram_wr_en_q;
+    assign sram_wr_addr_o      = sram_wr_addr_q;
+    assign sram_wr_data_o      = sram_wr_data_q;
+    assign sram_wr_strb_o      = sram_wr_strb_q;
 
     attn_ctrl #(
         .ACT_AW(ACT_AW)
@@ -151,6 +185,7 @@ module attn_unit #(
         .arg0_i               (arg0_i),
         .arg1_i               (arg1_i),
         .arg2_i               (arg2_i),
+        .arg3_i               (arg3_i),
         .done_o               (done_o),
         .result_o             (result_o),
         .op_mode_o            (op_mode),
@@ -176,6 +211,15 @@ module attn_unit #(
         .cfg_score_rq_s_o     (cfg_score_rq_s),
         .cfg_attend_rq_m_o    (cfg_attend_rq_m),
         .cfg_attend_rq_s_o    (cfg_attend_rq_s),
+        .cfg_is_mq_o          (cfg_is_mq),
+        .cfg_nq_m1_o          (cfg_nq_m1),
+        .cfg_causal_tail_o    (cfg_causal_tail),
+        .cfg_paged_mode_o     (cfg_paged_mode),
+        .cfg_page_len_code_o  (cfg_page_len_code),
+        .cfg_use_tree_mask_o  (cfg_use_tree_mask),
+        .cfg_tree_mask_o      (cfg_tree_mask),
+        .cfg_k_ptab_act_o     (cfg_k_ptab_act),
+        .cfg_v_ptab_act_o     (cfg_v_ptab_act),
         .score_start_o        (score_start),
         .score_done_i         (score_done),
         .score_err_i          (score_err),
@@ -184,7 +228,8 @@ module attn_unit #(
         .value_err_i          (value_err),
         .flash_start_o        (flash_start),
         .flash_done_i         (flash_done),
-        .flash_err_i          (flash_err)
+        .flash_err_i          (flash_err),
+        .flash_bad_i          (flash_bad)
     );
 
     attn_score_dp #(
@@ -299,8 +344,18 @@ module attn_unit #(
         .score_rq_s_i      (cfg_score_rq_s),
         .attend_rq_m_i     (cfg_attend_rq_m),
         .attend_rq_s_i     (cfg_attend_rq_s),
+        .is_mq_i           (cfg_is_mq),
+        .nq_m1_i           (cfg_nq_m1),
+        .causal_tail_i     (cfg_causal_tail),
+        .paged_mode_i      (cfg_paged_mode),
+        .page_len_code_i   (cfg_page_len_code),
+        .use_tree_mask_i   (cfg_use_tree_mask),
+        .tree_mask_i       (cfg_tree_mask),
+        .k_ptab_act_i      (cfg_k_ptab_act),
+        .v_ptab_act_i      (cfg_v_ptab_act),
         .done_o            (flash_done),
         .err_o             (flash_err),
+        .bad_o             (flash_bad),
         .sram_wr_en_o      (fl_sram_wr_en),
         .sram_wr_addr_o    (fl_sram_wr_addr),
         .sram_wr_data_o    (fl_sram_wr_data),

@@ -38,6 +38,8 @@ public:
     void gemmOut16(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int16_t> out) override;
     void gemmResidual(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int16_t> accOut) override;
     void gemmResidual32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut) override;
+    void gemmResidual32Shifted(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut,
+                               const int* shifts);
     void gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> out) override;
 
 private:
@@ -47,10 +49,11 @@ private:
     bool ensureInt32Scratch(AlignedBuffer<int32_t>& buf, size_t count);
 
     bool runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> x, size_t t0, int n, Epilogue epi,
-                         size_t elemSize, uint8_t* outBase, size_t outRowStrideBytes);
+                         size_t elemSize, uint8_t* outBase, size_t outRowStrideBytes, uint32_t res32Shifts = 0u,
+                         uint8_t res32ShiftDirs = 0u);
 
-    bool stageToAct(uint16_t actOffset, const void* src, size_t rawBytes, size_t alignedBytes);
-    bool storeFromAct(void* dst, uint16_t actOffset, size_t rawBytes, size_t alignedBytes);
+    bool stageToAct(uint32_t actOffset, const void* src, size_t rawBytes, size_t alignedBytes);
+    bool storeFromAct(void* dst, uint32_t actOffset, size_t rawBytes, size_t alignedBytes);
 
     AlignedBuffer<uint8_t> inScratch;
     AlignedBuffer<uint8_t> outScratch;

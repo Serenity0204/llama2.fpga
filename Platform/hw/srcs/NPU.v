@@ -1,16 +1,16 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Single-clock synchronous NPU top-level (NPU v7).
+// Single-clock synchronous NPU top-level (NPU v8).
 //
 // Pure structural wiring connecting:
 //   - npu_cmd_decode, npu_regfile, npu_cmd_fifo (depth 16), npu_dispatcher, npu_perf_cnt
 //   - axi_rd_dma (MAX_BURST=256, OUTSTANDING=16, FIFO=32)
 //   - axi_wr_dma (MAX_BURST=32, OUTSTANDING=8, FIFO=32)
 //   - axi_dma_arbiter
-//   - act_sram (64 KiB), act_sram_arbiter
-//   - sys_unit (funct3 = 7, INFO = 0x4E07_0840)
-//   - linear_unit (funct3 = 4, NVEC = 8, DSP48E1 dual-lane SIMD, EPI_RES32)
-//   - vec_unit (funct3 = 5, elementwise / LUT VPU)
+//   - act_sram (128 KiB), act_sram_arbiter
+//   - sys_unit (funct3 = 7, INFO = 0x4E08_0880)
+//   - linear_unit (funct3 = 4, NVEC = 8, DSP48E1 dual-lane SIMD, EPI_RES32 w/ per-vec shift)
+//   - vec_unit (funct3 = 5, batched nvec=1..8 VPU + VEC_EMBED)
 //   - attn_unit (funct3 = 6)
 //
 // Preserves the exact top-level port list & Xilinx interface attributes.
@@ -110,8 +110,8 @@ module NPU (
 );
 
     localparam integer NVEC   = 8;
-    localparam integer ACT_KB = 64;
-    localparam integer ACT_AW = 12;
+    localparam integer ACT_KB = 128;
+    localparam integer ACT_AW = 13;
 
     // ------------------------------------------------------------------------
     // Command decode, regfile, async command FIFO, dispatcher, perf counters
@@ -121,21 +121,21 @@ module NPU (
     wire [2:0]  dec_unit_sel;
     wire [5:0]  dec_op;
 
-    wire [63:0] live_arg0, live_arg1, live_arg2;
+    wire [63:0] live_arg0, live_arg1, live_arg2, live_arg3;
     wire        arg_wr_en;
 
     wire        fifo_wr_en, fifo_full, fifo_rd_en, fifo_empty;
     wire [2:0]  fifo_wr_unit, fifo_unit;
     wire [4:0]  fifo_wr_op, fifo_op;
     wire [31:0] fifo_wr_rs1, fifo_wr_rs2, fifo_rs1, fifo_rs2;
-    wire [63:0] fifo_wr_arg0, fifo_wr_arg1, fifo_wr_arg2;
-    wire [63:0] fifo_arg0, fifo_arg1, fifo_arg2;
+    wire [63:0] fifo_wr_arg0, fifo_wr_arg1, fifo_wr_arg2, fifo_wr_arg3;
+    wire [63:0] fifo_arg0, fifo_arg1, fifo_arg2, fifo_arg3;
     wire [4:0]  fifo_count;
 
     wire        sys_start, lin_start, vec_start, attn_start;
     wire [5:0]  cmd_op;
     wire [31:0] cmd_rs1, cmd_rs2;
-    wire [63:0] exec_arg0, exec_arg1, exec_arg2;
+    wire [63:0] exec_arg0, exec_arg1, exec_arg2, exec_arg3;
     wire [2:0]  active_unit;
     wire        unit_busy;
 
@@ -144,6 +144,8 @@ module NPU (
 
     wire        cnt_clear;
     wire [31:0] cnt_busy, cnt_rd_beats, cnt_rd_stalls, cnt_wr_beats;
+    wire [31:0] vec_shifts;
+    wire [7:0]  vec_shift_dirs;
 
     npu_cmd_decode u_cmd_decode (
         .funct3_i    (funct3_i),
@@ -166,7 +168,8 @@ module NPU (
         .wr_data({rs2_i, rs1_i}),
         .arg0_o (live_arg0),
         .arg1_o (live_arg1),
-        .arg2_o (live_arg2)
+        .arg2_o (live_arg2),
+        .arg3_o (live_arg3)
     );
 
     npu_cmd_fifo #(
@@ -182,6 +185,7 @@ module NPU (
         .wr_arg0_i(fifo_wr_arg0),
         .wr_arg1_i(fifo_wr_arg1),
         .wr_arg2_i(fifo_wr_arg2),
+        .wr_arg3_i(fifo_wr_arg3),
         .full_o   (fifo_full),
         .rd_en_i  (fifo_rd_en),
         .rd_unit_o(fifo_unit),
@@ -191,6 +195,7 @@ module NPU (
         .rd_arg0_o(fifo_arg0),
         .rd_arg1_o(fifo_arg1),
         .rd_arg2_o(fifo_arg2),
+        .rd_arg3_o(fifo_arg3),
         .empty_o  (fifo_empty),
         .count_o  (fifo_count)
     );
@@ -214,6 +219,7 @@ module NPU (
         .live_arg0_i   (live_arg0),
         .live_arg1_i   (live_arg1),
         .live_arg2_i   (live_arg2),
+        .live_arg3_i   (live_arg3),
         .arg_wr_en_o   (arg_wr_en),
         .fifo_wr_en_o  (fifo_wr_en),
         .fifo_wr_unit_o(fifo_wr_unit),
@@ -223,6 +229,7 @@ module NPU (
         .fifo_wr_arg0_o(fifo_wr_arg0),
         .fifo_wr_arg1_o(fifo_wr_arg1),
         .fifo_wr_arg2_o(fifo_wr_arg2),
+        .fifo_wr_arg3_o(fifo_wr_arg3),
         .fifo_full_i   (fifo_full),
         .fifo_rd_en_o  (fifo_rd_en),
         .fifo_empty_i  (fifo_empty),
@@ -233,6 +240,7 @@ module NPU (
         .fifo_arg0_i   (fifo_arg0),
         .fifo_arg1_i   (fifo_arg1),
         .fifo_arg2_i   (fifo_arg2),
+        .fifo_arg3_i   (fifo_arg3),
         .sys_start_o  (sys_start),
         .lin_start_o  (lin_start),
         .vec_start_o  (vec_start),
@@ -243,6 +251,7 @@ module NPU (
         .exec_arg0_o  (exec_arg0),
         .exec_arg1_o  (exec_arg1),
         .exec_arg2_o  (exec_arg2),
+        .exec_arg3_o  (exec_arg3),
         .sys_done_i   (sys_done),
         .sys_result_i (sys_result),
         .lin_done_i   (lin_done),
@@ -260,19 +269,19 @@ module NPU (
     // ------------------------------------------------------------------------
     // DMA engines & arbiter
     // ------------------------------------------------------------------------
-    wire         rd_cmd_valid, rd_cmd_ready, rd_out_valid, rd_out_ready;
+    wire         rd_cmd_valid, rd_cmd_ready, rd_cmd_ready_u, rd_out_valid, rd_out_ready;
     wire [31:0]  rd_cmd_addr, rd_cmd_row_stride;
     wire [23:0]  rd_cmd_row_beats;
     wire [15:0]  rd_cmd_num_rows;
     wire [127:0] rd_out_data;
-    wire         rd_busy, rd_axi_active, rd_err;
+    wire         rd_busy, rd_busy_u, rd_axi_active, rd_err;
 
-    wire         wr_cmd_valid, wr_cmd_ready, wr_in_valid, wr_in_ready;
+    wire         wr_cmd_valid, wr_cmd_ready, wr_cmd_ready_u, wr_in_valid, wr_in_ready;
     wire [31:0]  wr_cmd_addr;
     wire [23:0]  wr_cmd_total_beats;
     wire [127:0] wr_in_data;
     wire [15:0]  wr_in_strb;
-    wire         wr_busy, wr_err;
+    wire         wr_busy, wr_busy_u, wr_err;
 
     // Unit DMA client wires
     wire         sys_rd_cmd_valid, sys_rd_out_ready;
@@ -325,7 +334,17 @@ module NPU (
     );
 
     axi_dma_arbiter u_dma_arb (
+        .clk                   (clk),
+        .rst_n                 (rst_n),
         .active_unit           (active_unit),
+        .rd_cmd_ready_in       (rd_cmd_ready),
+        .rd_cmd_ready_out      (rd_cmd_ready_u),
+        .rd_busy_in            (rd_busy),
+        .rd_busy_out           (rd_busy_u),
+        .wr_cmd_ready_in       (wr_cmd_ready),
+        .wr_cmd_ready_out      (wr_cmd_ready_u),
+        .wr_busy_in            (wr_busy),
+        .wr_busy_out           (wr_busy_u),
         .sys_rd_cmd_valid      (sys_rd_cmd_valid),
         .sys_rd_cmd_addr       (sys_rd_cmd_addr),
         .sys_rd_cmd_row_beats  (sys_rd_cmd_row_beats),
@@ -459,7 +478,7 @@ module NPU (
     );
 
     // ------------------------------------------------------------------------
-    // Activation SRAM (64 KiB) & arbiter
+    // Activation SRAM (128 KiB) & arbiter
     // ------------------------------------------------------------------------
     wire              sram_wr_en, sram_rd_en;
     wire [ACT_AW-1:0] sram_wr_addr, sram_rd_addr;
@@ -556,8 +575,10 @@ module NPU (
         .cnt_rd_beats_i      (cnt_rd_beats),
         .cnt_rd_stalls_i     (cnt_rd_stalls),
         .cnt_wr_beats_i      (cnt_wr_beats),
+        .vec_shifts_i        (vec_shifts),
+        .vec_shift_dirs_i    (vec_shift_dirs),
         .rd_cmd_valid_o      (sys_rd_cmd_valid),
-        .rd_cmd_ready_i      (rd_cmd_ready),
+        .rd_cmd_ready_i      (rd_cmd_ready_u),
         .rd_cmd_addr_o       (sys_rd_cmd_addr),
         .rd_cmd_row_beats_o  (sys_rd_cmd_row_beats),
         .rd_cmd_row_stride_o (sys_rd_cmd_row_stride),
@@ -565,17 +586,17 @@ module NPU (
         .rd_out_valid_i      (rd_out_valid),
         .rd_out_data_i       (rd_out_data),
         .rd_out_ready_o      (sys_rd_out_ready),
-        .rd_busy_i           (rd_busy),
+        .rd_busy_i           (rd_busy_u),
         .rd_err_i            (rd_err),
         .wr_cmd_valid_o      (sys_wr_cmd_valid),
-        .wr_cmd_ready_i      (wr_cmd_ready),
+        .wr_cmd_ready_i      (wr_cmd_ready_u),
         .wr_cmd_addr_o       (sys_wr_cmd_addr),
         .wr_cmd_total_beats_o(sys_wr_cmd_total_beats),
         .wr_in_valid_o       (sys_wr_in_valid),
         .wr_in_ready_i       (wr_in_ready),
         .wr_in_data_o        (sys_wr_in_data),
         .wr_in_strb_o        (sys_wr_in_strb),
-        .wr_busy_i           (wr_busy),
+        .wr_busy_i           (wr_busy_u),
         .wr_err_i            (wr_err),
         .sram_wr_en_o        (sys_sram_wr_en),
         .sram_wr_addr_o      (sys_sram_wr_addr),
@@ -595,13 +616,14 @@ module NPU (
         .start_i             (lin_start),
         .op_i                (cmd_op),
         .mode_i              (cmd_rs1),
+        .res32_shifts_i      (cmd_rs2),
         .arg0_i              (exec_arg0),
         .arg1_i              (exec_arg1),
         .arg2_i              (exec_arg2),
         .done_o              (lin_done),
         .result_o            (lin_result),
         .rd_cmd_valid_o      (lin_rd_cmd_valid),
-        .rd_cmd_ready_i      (rd_cmd_ready),
+        .rd_cmd_ready_i      (rd_cmd_ready_u),
         .rd_cmd_addr_o       (lin_rd_cmd_addr),
         .rd_cmd_row_beats_o  (lin_rd_cmd_row_beats),
         .rd_cmd_row_stride_o (lin_rd_cmd_row_stride),
@@ -609,17 +631,17 @@ module NPU (
         .rd_out_valid_i      (rd_out_valid),
         .rd_out_data_i       (rd_out_data),
         .rd_out_ready_o      (lin_rd_out_ready),
-        .rd_busy_i           (rd_busy),
+        .rd_busy_i           (rd_busy_u),
         .rd_err_i            (rd_err),
         .wr_cmd_valid_o      (lin_wr_cmd_valid),
-        .wr_cmd_ready_i      (wr_cmd_ready),
+        .wr_cmd_ready_i      (wr_cmd_ready_u),
         .wr_cmd_addr_o       (lin_wr_cmd_addr),
         .wr_cmd_total_beats_o(lin_wr_cmd_total_beats),
         .wr_in_valid_o       (lin_wr_in_valid),
         .wr_in_ready_i       (wr_in_ready),
         .wr_in_data_o        (lin_wr_in_data),
         .wr_in_strb_o        (lin_wr_in_strb),
-        .wr_busy_i           (wr_busy),
+        .wr_busy_i           (wr_busy_u),
         .wr_err_i            (wr_err),
         .sram_wr_en_o        (lin_sram_wr_en),
         .sram_wr_addr_o      (lin_sram_wr_addr),
@@ -637,13 +659,17 @@ module NPU (
         .rst_n               (rst_n),
         .start_i             (vec_start),
         .op_i                (cmd_op),
+        .rs1_i               (cmd_rs1),
+        .rs2_i               (cmd_rs2),
         .arg0_i              (exec_arg0),
         .arg1_i              (exec_arg1),
         .arg2_i              (exec_arg2),
+        .vec_shifts_o        (vec_shifts),
+        .vec_shift_dirs_o    (vec_shift_dirs),
         .done_o              (vec_done),
         .result_o            (vec_result),
         .rd_cmd_valid_o      (vec_rd_cmd_valid),
-        .rd_cmd_ready_i      (rd_cmd_ready),
+        .rd_cmd_ready_i      (rd_cmd_ready_u),
         .rd_cmd_addr_o       (vec_rd_cmd_addr),
         .rd_cmd_row_beats_o  (vec_rd_cmd_row_beats),
         .rd_cmd_row_stride_o (vec_rd_cmd_row_stride),
@@ -651,7 +677,7 @@ module NPU (
         .rd_out_valid_i      (rd_out_valid),
         .rd_out_data_i       (rd_out_data),
         .rd_out_ready_o      (vec_rd_out_ready),
-        .rd_busy_i           (rd_busy),
+        .rd_busy_i           (rd_busy_u),
         .rd_err_i            (rd_err),
         .sram_wr_en_o        (vec_sram_wr_en),
         .sram_wr_addr_o      (vec_sram_wr_addr),
@@ -674,10 +700,11 @@ module NPU (
         .arg0_i              (exec_arg0),
         .arg1_i              (exec_arg1),
         .arg2_i              (exec_arg2),
+        .arg3_i              (exec_arg3),
         .done_o              (attn_done),
         .result_o            (attn_result),
         .rd_cmd_valid_o      (attn_rd_cmd_valid),
-        .rd_cmd_ready_i      (rd_cmd_ready),
+        .rd_cmd_ready_i      (rd_cmd_ready_u),
         .rd_cmd_addr_o       (attn_rd_cmd_addr),
         .rd_cmd_row_beats_o  (attn_rd_cmd_row_beats),
         .rd_cmd_row_stride_o (attn_rd_cmd_row_stride),
@@ -685,17 +712,17 @@ module NPU (
         .rd_out_valid_i      (rd_out_valid),
         .rd_out_data_i       (rd_out_data),
         .rd_out_ready_o      (attn_rd_out_ready),
-        .rd_busy_i           (rd_busy),
+        .rd_busy_i           (rd_busy_u),
         .rd_err_i            (rd_err),
         .wr_cmd_valid_o      (attn_wr_cmd_valid),
-        .wr_cmd_ready_i      (wr_cmd_ready),
+        .wr_cmd_ready_i      (wr_cmd_ready_u),
         .wr_cmd_addr_o       (attn_wr_cmd_addr),
         .wr_cmd_total_beats_o(attn_wr_cmd_total_beats),
         .wr_in_valid_o       (attn_wr_in_valid),
         .wr_in_ready_i       (wr_in_ready),
         .wr_in_data_o        (attn_wr_in_data),
         .wr_in_strb_o        (attn_wr_in_strb),
-        .wr_busy_i           (wr_busy),
+        .wr_busy_i           (wr_busy_u),
         .wr_err_i            (wr_err),
         .sram_wr_en_o        (attn_sram_wr_en),
         .sram_wr_addr_o      (attn_sram_wr_addr),

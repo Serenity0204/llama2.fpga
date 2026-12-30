@@ -17,8 +17,8 @@ module attn_value_dp #(
     input  wire              start_i,
     input  wire [31:0]       values_ddr_i,
     input  wire              accumulate_i,
-    input  wire [15:0]       probs_act_i,
-    input  wire [15:0]       acc_act_i,
+    input  wire [16:0]       probs_act_i,
+    input  wire [16:0]       acc_act_i,
     input  wire [12:0]       block_len_i,
     input  wire [4:0]        kv_mul_i,
     input  wire [4:0]        num_kv_heads_i,
@@ -106,6 +106,8 @@ module attn_value_dp #(
 
     reg [23:0]       tot_v_beats;
     reg [12:0]       cur_pos;
+    reg [12:0]       block_len_m1_r;
+    reg              cur_pos_last_r;
     reg [6:0]        cur_v_beat;
     reg [127:0]      v_beat_r;
     reg [1:0]        sub_r;
@@ -116,7 +118,7 @@ module attn_value_dp #(
     reg [6:0]        kh_q_base;
     reg [6:0]        cur_q_base;
     reg              row_last_beat;
-    reg [1:0]        drain_cnt;
+    reg [2:0]        drain_cnt;
 
     assign sram_wr_strb_o      = 16'hFFFF;
     assign rd_cmd_row_stride_o = 32'd0;
@@ -135,11 +137,13 @@ module attn_value_dp #(
     wire [7:0]  proc_addr = {q_idx, sub_r[0]};
     wire [31:0] cur_v4    = v_beat_r[32*sub_r +: 32];
 
-    // 4-stage RMW pipeline (s0b isolates 16:1 p_reg mux from DSP AREG):
+    // 5-stage RMW pipeline (s0b isolates 16:1 p_reg mux from DSP AREG;
+    // s3 registers acc_s2 + prod_s2 before acc_mem BRAM DIADI):
     //   s0  (issue acc_mem read in ST_PROC_V, capture p_reg[cur_h] -> prob_s0b)
     //   s0b (register prob_s0b/v4_s0b/waddr_s0b before DSP inputs)
     //   s1  (acc_rd_q valid, compute 4 x 32x8 signed products)
-    //   s2  (write acc_rd_q + prod into acc_mem)
+    //   s2  (add acc_s2 + prod_s2 -> sum_s3)
+    //   s3  (write sum_s3 directly into acc_mem)
     reg               v_s0b;
     reg [7:0]         waddr_s0b;
     reg signed [31:0] prob_s0b;
@@ -155,6 +159,10 @@ module attn_value_dp #(
     reg [7:0]         waddr_s2;
     reg [127:0]       acc_s2;
     reg [127:0]       prod_s2;
+
+    reg               v_s3;
+    reg [7:0]         waddr_s3;
+    reg [127:0]       sum_s3;
 
     // Flush pipeline registers
     reg [8:0] fl_cnt;
@@ -186,15 +194,10 @@ module attn_value_dp #(
         end
 
         // Writeback stage has priority during ST_PROC_V / ST_V_DRAIN
-        if (v_s2) begin
+        if (v_s3) begin
             acc_wr_en   = 1'b1;
-            acc_wr_addr = waddr_s2;
-            acc_wr_data = {
-                $signed(acc_s2[127:96]) + $signed(prod_s2[127:96]),
-                $signed(acc_s2[95:64])  + $signed(prod_s2[95:64]),
-                $signed(acc_s2[63:32])  + $signed(prod_s2[63:32]),
-                $signed(acc_s2[31:0])   + $signed(prod_s2[31:0])
-            };
+            acc_wr_addr = waddr_s3;
+            acc_wr_data = sum_s3;
         end
     end
 
@@ -228,6 +231,8 @@ module attn_value_dp #(
             pr_pending2        <= 1'b0;
             tot_v_beats        <= 24'd0;
             cur_pos            <= 13'd0;
+            block_len_m1_r     <= 13'd0;
+            cur_pos_last_r     <= 1'b0;
             cur_v_beat         <= 7'd0;
             v_beat_r           <= 128'd0;
             sub_r              <= 2'd0;
@@ -238,7 +243,7 @@ module attn_value_dp #(
             kh_q_base          <= 7'd0;
             cur_q_base         <= 7'd0;
             row_last_beat      <= 1'b0;
-            drain_cnt          <= 2'd0;
+            drain_cnt          <= 3'd0;
             v_s0b              <= 1'b0;
             waddr_s0b          <= 8'd0;
             prob_s0b           <= 32'sd0;
@@ -251,6 +256,9 @@ module attn_value_dp #(
             v_s2               <= 1'b0;
             waddr_s2           <= 8'd0;
             acc_s2             <= 128'd0;
+            v_s3               <= 1'b0;
+            waddr_s3           <= 8'd0;
+            sum_s3             <= 128'd0;
             fl_cnt             <= 9'd0;
             fl_rd_active_r     <= 1'b0;
             fl_pending         <= 1'b0;
@@ -269,6 +277,7 @@ module attn_value_dp #(
             v4_s1           <= v4_s0b;
             acc_s0b         <= acc_rd_q;
             v_s2            <= 1'b0;
+            v_s3            <= 1'b0;
 
             // Advance pipeline s1 -> s2 (4 x 32x8 signed multiplies)
             if (v_s1) begin
@@ -280,6 +289,18 @@ module attn_value_dp #(
                     mul_tmp                = prob_s1 * v_byte_s;
                     prod_s2[32*i +: 32]   <= mul_tmp[31:0];
                 end
+            end
+
+            // Advance pipeline s2 -> s3 (registered 32b accumulate before BRAM write)
+            if (v_s2) begin
+                v_s3     <= 1'b1;
+                waddr_s3 <= waddr_s2;
+                sum_s3   <= {
+                    $signed(acc_s2[127:96]) + $signed(prod_s2[127:96]),
+                    $signed(acc_s2[95:64])  + $signed(prod_s2[95:64]),
+                    $signed(acc_s2[63:32])  + $signed(prod_s2[63:32]),
+                    $signed(acc_s2[31:0])   + $signed(prod_s2[31:0])
+                };
             end
 
             case (state)
@@ -296,6 +317,8 @@ module attn_value_dp #(
                         probs_base_r     <= probs_act_i[ACT_AW+3:4];
                         tot_v_beats      <= block_len_i * kv_row_beats_i;
                         cur_pos          <= 13'd0;
+                        block_len_m1_r   <= block_len_i - 13'd1;
+                        cur_pos_last_r   <= (block_len_i <= 13'd1);
                         cur_v_beat       <= 7'd0;
                         cur_kh           <= 5'd0;
                         cur_c            <= 5'd0;
@@ -421,7 +444,7 @@ module attn_value_dp #(
                             sub_r <= 2'd0;
                             if (row_last_beat) begin
                                 cur_v_beat <= 7'd0;
-                                drain_cnt  <= 2'd3;
+                                drain_cnt  <= 3'd4;
                                 state      <= ST_V_DRAIN;
                             end else begin
                                 cur_v_beat <= cur_v_beat + 7'd1;
@@ -434,16 +457,17 @@ module attn_value_dp #(
                 end
 
                 ST_V_DRAIN: begin
-                    if (drain_cnt == 2'd0) begin
-                        if (cur_pos + 13'd1 >= block_len_i) begin
+                    if (drain_cnt == 3'd0) begin
+                        if (cur_pos_last_r) begin
                             fl_cnt         <= 9'd0;
                             fl_rd_active_r <= (dim_words_i != 9'd0);
                             fl_pending     <= 1'b0;
                             act_wr_addr_r  <= acc_act_i[ACT_AW+3:4];
                             state          <= ST_FLUSH;
                         end else begin
-                            cur_pos       <= cur_pos + 13'd1;
-                            pr_cnt        <= 3'd0;
+                            cur_pos        <= cur_pos + 13'd1;
+                            cur_pos_last_r <= (cur_pos + 13'd1 >= block_len_m1_r);
+                            pr_cnt         <= 3'd0;
                             pr_wr_idx     <= 2'd0;
                             pr_pending    <= 1'b0;
                             pr_pending2   <= 1'b0;
@@ -451,7 +475,7 @@ module attn_value_dp #(
                             state         <= ST_LOAD_PROBS;
                         end
                     end else begin
-                        drain_cnt <= drain_cnt - 2'd1;
+                        drain_cnt <= drain_cnt - 3'd1;
                     end
                 end
 

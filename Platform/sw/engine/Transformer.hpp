@@ -57,7 +57,7 @@ private:
     void runTileLayers(Span<const int> tileTokens, int startPos, int seqId);
     void runSingleTokenLayers(int token, int pos, int seqId);
     bool canUseResidentDecode() const;
-    bool runResidentDecodeLayers(int token, int pos, int seqId, uint16_t& xbActOut, uint16_t& argmaxScratchOut);
+    bool runResidentDecodeLayers(int token, int pos, int seqId, uint32_t& xbActOut, uint32_t& argmaxScratchOut);
     AttentionParams makeAttentionParams(const LayerWeights& layer) const;
 
     ModelConfig config;

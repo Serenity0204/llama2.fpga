@@ -212,6 +212,9 @@ module cpu_smoke_tb;
     function [31:0] LUI(input [4:0] rd, input [19:0] imm20);
         LUI = U_TYPE(imm20, rd, 7'b0110111);
     endfunction
+    function [31:0] AUIPC(input [4:0] rd, input [19:0] imm20);
+        AUIPC = U_TYPE(imm20, rd, 7'b0010111);
+    endfunction
     function [31:0] ADD(input [4:0] rd, input [4:0] rs1, input [4:0] rs2);
         ADD = R_TYPE(7'b0000000, rs2, rs1, 3'b000, rd, 7'b0110011);
     endfunction
@@ -597,7 +600,7 @@ module cpu_smoke_tb;
         emit(CUSTOM0(7'd5, 15, 14, 3'd0, 16));
         emit(SW  (16, 12'd48, 20)); // RES[12] = 128
         emit(CUSTOM0(7'd64, 0, 0, 3'd7, 17));
-        emit(SW  (17, 12'd52, 20)); // RES[13] = 0x4E07_0840
+        emit(SW  (17, 12'd52, 20)); // RES[13] = 0x4E08_0880
 
         // 10. Self-modifying code + fence.i
         emit_li(26, SMC_ADDR);
@@ -703,10 +706,157 @@ module cpu_smoke_tb;
         emit(JALR  (1, 1, 12'd0));
         emit(ADD   (16, 28, 29));          // 0x123 + 0x567 = 0x68A
         emit(SW    (16, 12'd76, 20));      // RES2[19] = 0x68A
+
+        // ---------------------------------------------------------------------
+        // 18b. Phase 2 tests: DSP MUL corners, RAW forwarding hazards,
+        //      I-cache miss after RETIRE writeback, and aligned CPI probes.
+        //      Stored at RES2[20..41] (offsets 80..164).
+        // ---------------------------------------------------------------------
+        // DSP multiply corner cases
+        emit(ADDI  (14, 0, -12'd1));       // 0xFFFF_FFFF (-1)
+        emit(MUL   (16, 14, 14));          // (-1)*(-1) low = 1
+        emit(MULH  (17, 14, 14));          // (-1)*(-1) high = 0
+        emit(MULHSU(18, 14, 14));          // (-1)*(2^32-1) high = -1
+        emit(SW    (16, 12'd80, 20));      // RES2[20] = 1
+        emit(SW    (17, 12'd84, 20));      // RES2[21] = 0
+        emit(SW    (18, 12'd88, 20));      // RES2[22] = 0xFFFF_FFFF
+
+        emit_li(14, 32'h8000_0000);        // INT_MIN
+        emit(MUL   (16, 14, 14));          // INT_MIN^2 low = 0
+        emit(MULH  (17, 14, 14));          // INT_MIN^2 high = 0x4000_0000
+        emit(MULHU (18, 14, 14));          // (2^31)^2 high = 0x4000_0000
+        emit(SW    (16, 12'd92, 20));      // RES2[23] = 0
+        emit(SW    (17, 12'd96, 20));      // RES2[24] = 0x4000_0000
+        emit(SW    (18, 12'd100, 20));     // RES2[25] = 0x4000_0000
+
+        emit_li(15, 32'h7FFF_FFFF);        // INT_MAX
+        emit(MULH  (16, 14, 15));          // INT_MIN * INT_MAX high = 0xC000_0000
+        emit(MULHSU(17, 14, 15));          // INT_MIN * INT_MAX high = 0xC000_0000
+        emit(SW    (16, 12'd104, 20));     // RES2[26] = 0xC000_0000
+        emit(SW    (17, 12'd108, 20));     // RES2[27] = 0xC000_0000
+
+        emit(ADDI  (14, 0, -12'd2));       // -2
+        emit_li(15, 32'h8000_0001);        // 2^31 + 1 (MSB set unsigned)
+        emit(MULHSU(16, 14, 15));          // -2 * (2^31+1) = -2^32 - 2 -> high = 0xFFFF_FFFE
+        emit(SW    (16, 12'd112, 20));     // RES2[28] = 0xFFFF_FFFE
+
+        emit_li(14, 32'h1234_5678);
+        emit_li(15, 32'h9ABC_DEF1);
+        emit(MUL   (16, 14, 15));          // low
+        emit(MULH  (17, 14, 15));          // signed high
+        emit(MULHU (18, 14, 15));          // unsigned high
+        emit(MUL   (19, 0, 15));           // 0 * x low = 0
+        emit(SW    (16, 12'd116, 20));     // RES2[29]
+        emit(SW    (17, 12'd120, 20));     // RES2[30]
+        emit(SW    (18, 12'd124, 20));     // RES2[31]
+        emit(SW    (19, 12'd128, 20));     // RES2[32] = 0
+
+        // Back-to-back RAW forwarding hazards (all single-cycle adjacent)
+        // x0 write must never forward
+        emit(ADDI  (0, 0, 12'h555));
+        emit(ADD   (16, 0, 0));            // 0
+        emit(SW    (16, 12'd132, 20));     // RES2[33] = 0
+
+        // LUI -> ADDI, AUIPC -> ADDI -> SUB (rs1 & rs2 forward)
+        emit(LUI   (14, 20'h12345));
+        emit(ADDI  (16, 14, 12'h678));     // 0x1234_5678
+        emit(SW    (16, 12'd136, 20));     // RES2[34] = 0x1234_5678
+        emit(AUIPC (14, 20'h00001));
+        emit(ADDI  (15, 14, 12'd9));
+        emit(SUB   (16, 15, 14));          // 9
+        emit(SW    (16, 12'd140, 20));     // RES2[35] = 9
+
+        // Aligned LW -> ADD (both rs1 & rs2), unaligned LW/LH/LHU/LB -> ADDI
+        emit_li(21, UNALIGN_ADDR);
+        emit(LW    (14, 12'd30, 21));      // 0x1234_5678 (cross-line unaligned)
+        emit(ADD   (16, 14, 14));          // 0x2468_ACF0
+        emit(SW    (16, 12'd144, 20));     // RES2[36] = 0x2468_ACF0
+        emit(LH    (14, 12'd1, 21));       // 0xFFFF_FEDC
+        emit(ADDI  (16, 14, 12'd4));       // 0xFFFF_FEE0
+        emit(LHU   (14, 12'd1, 21));       // 0x0000_FEDC
+        emit(ADDI  (17, 14, 12'd4));       // 0x0000_FEE0
+        emit(SW    (16, 12'd148, 20));     // RES2[37] = 0xFFFF_FEE0
+        emit(SW    (17, 12'd152, 20));     // RES2[38] = 0x0000_FEE0
+
+        // Aligned LW hit -> ADD, MUL/MULH/DIV/REM/CUSTOM-0 -> ADD (back-to-back)
+        emit(SW    (17, 12'd8, 21));       // 0x0000_FEE0
+        emit(LW    (14, 12'd8, 21));       // aligned word hit
+        emit(ADD   (16, 14, 14));          // 0x0001_FDC0
+        emit(ADDI  (14, 0, 12'd11));
+        emit(ADDI  (15, 0, 12'd7));
+        emit(MUL   (17, 14, 15));          // 77
+        emit(ADDI  (17, 17, 12'd3));       // 80 (forward from M_MUL3)
+        emit(DIV   (18, 17, 15));          // 80 / 7 = 11 (forward from M_SIGN)
+        emit(ADDI  (18, 18, 12'd1));       // 12
+        emit(REM   (19, 17, 15));          // 80 % 7 = 3
+        emit(ADDI  (19, 19, 12'd10));      // 13
+        emit(CUSTOM0(7'd5, 18, 19, 3'd0, 14)); // 12 + 13 + 5 = 30
+        emit(ADDI  (14, 14, 12'd2));       // 32 (forward from CFU_WAIT)
+        emit(ADD   (16, 16, 14));          // 0x0001_FDE0
+        emit(SW    (16, 12'd156, 20));     // RES2[39] = 0x0001_FDE0
+
+        // I-cache miss right after RETIRE writeback:
+        // Pad to 0x6000_051C (last word of a fresh uncached line), write x14,
+        // cross into uncached 0x6000_0520, verify x14 committed cleanly.
+        emit_li(1, 32'h6000_051C);
+        emit(JALR  (0, 1, 12'd0));
+        // Save return point right after; place stub at 0x6000_051C
+        begin : emit_icache_miss_wb
+            reg [31:0] ret_pc;
+            ret_pc = pc_emit;
+            pc_emit = 32'h6000_051C;
+            emit(ADDI(14, 0, 12'h3AB));    // at 0x6000_051C (line 0x500) -> RETIRE wb_en=1
+            emit(ADD (16, 14, 14));        // at 0x6000_0520 (line 0x520) -> I-cache miss!
+            emit(SW  (16, 12'd160, 20));   // RES2[40] = 0x756
+            emit_li(1, ret_pc);
+            emit(JALR(0, 1, 12'd0));
+            pc_emit = ret_pc;
+        end
+
+        // Aligned single-line CPI benchmarks (zero I-cache misses inside probe)
+        // Line 0x6000_0600: CSRRS; ADDI x 4; CSRRS; SW; ret
+        emit_li(1, 32'h6000_0600);
+        emit(JALR(1, 1, 12'd0));
+        emit_li(1, 32'h6000_0620);
+        emit(JALR(1, 1, 12'd0));
+        emit(SW  (26, 12'd164, 20));       // RES2[41] = 4x ADDI mcycle delta
+        emit(SW  (27, 12'd168, 20));       // RES2[42] = 4x MUL mcycle delta
+        begin : emit_cpi_probes
+            reg [31:0] saved_pc;
+            saved_pc = pc_emit;
+            pc_emit = 32'h6000_0600;
+            emit(CSRRS(14, 12'hb00, 0));
+            emit(ADDI (16, 0, 12'd1));
+            emit(ADDI (16, 16, 12'd2));
+            emit(ADDI (16, 16, 12'd3));
+            emit(ADDI (16, 16, 12'd4));
+            emit(CSRRS(15, 12'hb00, 0));
+            emit(SUB  (26, 15, 14));
+            emit(JALR (0, 1, 12'd0));
+
+            pc_emit = 32'h6000_0620;
+            emit(CSRRS(14, 12'hb00, 0));
+            emit(MUL  (16, 15, 14));
+            emit(MUL  (16, 16, 15));
+            emit(MUL  (16, 16, 14));
+            emit(MUL  (16, 16, 15));
+            emit(CSRRS(15, 12'hb00, 0));
+            emit(SUB  (27, 15, 14));
+            emit(JALR (0, 1, 12'd0));
+            pc_emit = saved_pc;
+        end
+
+        // Clean RES2 lines (0..176 bytes = 6 x 32-byte cache lines)
         emit(CBO_CLEAN(20));
         emit(ADDI  (27, 20, 12'd32));
         emit(CBO_CLEAN(27));
         emit(ADDI  (27, 20, 12'd64));
+        emit(CBO_CLEAN(27));
+        emit(ADDI  (27, 20, 12'd96));
+        emit(CBO_CLEAN(27));
+        emit(ADDI  (27, 20, 12'd128));
+        emit(CBO_CLEAN(27));
+        emit(ADDI  (27, 20, 12'd160));
         emit(CBO_CLEAN(27));
 
         // Restore x20 = RES_BASE for final sentinel
@@ -783,7 +933,7 @@ module cpu_smoke_tb;
         end
         check_eq("RES[11] cbo.clean+inval", get_word(RES_BASE + 44), 32'h0000_05A5);
         check_eq("RES[12] CUSTOM-0 add",    get_word(RES_BASE + 48), 32'd128);
-        check_eq("RES[13] CUSTOM-0 ver",    get_word(RES_BASE + 52), 32'h4E07_0840);
+        check_eq("RES[13] CUSTOM-0 ver",    get_word(RES_BASE + 52), 32'h4E08_0880);
         check_eq("RES[14] SMC+fence.i",     get_word(RES_BASE + 56), 32'h0000_0321);
         check_eq("DDR[0x60004000] cleaned", get_word(32'h6000_4000), 32'h0000_05A5);
 
@@ -808,6 +958,36 @@ module cpu_smoke_tb;
         check_eq("RES2[17] Unaligned LHU z-ext", get_word(RES2_BASE + 68), 32'h0000_FEDC);
         check_eq("RES2[18] mcycleh",             get_word(RES2_BASE + 72), 32'h0000_0000);
         check_eq("RES2[19] 256MiB I-cache",      get_word(RES2_BASE + 76), 32'h0000_068A);
+        begin : check_dsp_raw
+            reg [63:0] exp_ss, exp_uu;
+            exp_ss = $signed({{32{1'b0}}, 32'h1234_5678}) * $signed({{32{1'b1}}, 32'h9ABC_DEF1});
+            exp_uu = 64'h0000_0000_1234_5678 * 64'h0000_0000_9ABC_DEF1;
+            check_eq("RES2[20] MUL(-1,-1)",      get_word(RES2_BASE +  80), 32'h0000_0001);
+            check_eq("RES2[21] MULH(-1,-1)",     get_word(RES2_BASE +  84), 32'h0000_0000);
+            check_eq("RES2[22] MULHSU(-1,-1)",   get_word(RES2_BASE +  88), 32'hFFFF_FFFF);
+            check_eq("RES2[23] MUL(MIN,MIN)",    get_word(RES2_BASE +  92), 32'h0000_0000);
+            check_eq("RES2[24] MULH(MIN,MIN)",   get_word(RES2_BASE +  96), 32'h4000_0000);
+            check_eq("RES2[25] MULHU(MIN,MIN)",  get_word(RES2_BASE + 100), 32'h4000_0000);
+            check_eq("RES2[26] MULH(MIN,MAX)",   get_word(RES2_BASE + 104), 32'hC000_0000);
+            check_eq("RES2[27] MULHSU(MIN,MAX)", get_word(RES2_BASE + 108), 32'hC000_0000);
+            check_eq("RES2[28] MULHSU(-2,8001)", get_word(RES2_BASE + 112), 32'hFFFF_FFFE);
+            check_eq("RES2[29] MUL(1234,9ABC)",  get_word(RES2_BASE + 116), exp_uu[31:0]);
+            check_eq("RES2[30] MULH(1234,9ABC)", get_word(RES2_BASE + 120), exp_ss[63:32]);
+            check_eq("RES2[31] MULHU(1234,9ABC)",get_word(RES2_BASE + 124), exp_uu[63:32]);
+            check_eq("RES2[32] MUL(0,x)",        get_word(RES2_BASE + 128), 32'h0000_0000);
+            check_eq("RES2[33] x0 no-forward",   get_word(RES2_BASE + 132), 32'h0000_0000);
+            check_eq("RES2[34] RAW LUI->ADDI",   get_word(RES2_BASE + 136), 32'h1234_5678);
+            check_eq("RES2[35] RAW AUIPC->SUB",  get_word(RES2_BASE + 140), 32'h0000_0009);
+            check_eq("RES2[36] RAW XLW->ADD",    get_word(RES2_BASE + 144), 32'h2468_ACF0);
+            check_eq("RES2[37] RAW LH->ADDI",    get_word(RES2_BASE + 148), 32'hFFFF_FEE0);
+            check_eq("RES2[38] RAW LHU->ADDI",   get_word(RES2_BASE + 152), 32'h0000_FEE0);
+            check_eq("RES2[39] RAW LW+M+D+NPU",  get_word(RES2_BASE + 156), 32'h0001_FDE0);
+            check_eq("RES2[40] WB->Imiss->ADD",  get_word(RES2_BASE + 160), 32'h0000_0756);
+            $display(">> [TB] Aligned single-line CPI probe: 4x ADDI+CSR delta = %0d cyc | 4x MUL+CSR delta = %0d cyc",
+                     get_word(RES2_BASE + 164), get_word(RES2_BASE + 168));
+            check_eq("RES2[41] 4xADDI delta=15", get_word(RES2_BASE + 164), 32'd15);
+            check_eq("RES2[42] 4xMUL  delta=27", get_word(RES2_BASE + 168), 32'd27);
+        end
         check_eq("DDR[FLUSH_ADDR] cbo.flush",    get_word(FLUSH_ADDR),     32'hF1A5_0011);
         check_eq("DDR[FENCE_ADDR] fence rw,rw",  get_word(FENCE_ADDR),     32'hFE4C_E001);
         for (i = 0; i < 8; i = i + 1) begin

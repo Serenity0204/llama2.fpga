@@ -13,7 +13,8 @@ module npu_regfile (
 
     output wire [63:0] arg0_o,
     output wire [63:0] arg1_o,
-    output wire [63:0] arg2_o
+    output wire [63:0] arg2_o,
+    output wire [63:0] arg3_o
 );
 
     reg [63:0] regs [0:15];
@@ -32,5 +33,6 @@ module npu_regfile (
     assign arg0_o = regs[0];
     assign arg1_o = regs[1];
     assign arg2_o = regs[2];
+    assign arg3_o = regs[3];
 
 endmodule

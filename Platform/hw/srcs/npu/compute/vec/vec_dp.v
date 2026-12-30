@@ -20,7 +20,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 module vec_dp #(
-    parameter integer ACT_AW = 12
+    parameter integer ACT_AW = 13
 ) (
     input  wire               clk,
     input  wire               rst_n,
@@ -28,10 +28,10 @@ module vec_dp #(
     // Control interface
     input  wire               start_i,
     input  wire [2:0]         cfg_op_i,
-    input  wire [15:0]        cfg_act0_i,
-    input  wire [15:0]        cfg_act1_i,
-    input  wire [15:0]        cfg_act2_i,
-    input  wire [15:0]        cfg_tmp_act_i,
+    input  wire [16:0]        cfg_act0_i,
+    input  wire [16:0]        cfg_act1_i,
+    input  wire [16:0]        cfg_act2_i,
+    input  wire [16:0]        cfg_tmp_act_i,
     input  wire [12:0]        cfg_size_i,
     input  wire [7:0]         cfg_head_size_i,
     input  wire               cfg_flag_i,
@@ -94,6 +94,7 @@ module vec_dp #(
     localparam [2:0] OP_SWIGLU16DYN = 3'd3;
     localparam [2:0] OP_RES_ADD32   = 3'd4;
     localparam [2:0] OP_REQUANT     = 3'd5;
+    localparam [2:0] OP_EMBED       = 3'd6;
 
     // ------------------------------------------------------------------------
     // Pure bit-exact helpers matching FixedPoint.hpp
@@ -107,6 +108,18 @@ module vec_dp #(
                 sat8 = 8'h81; // -127 (symmetric)
             else
                 sat8 = x[7:0];
+        end
+    endfunction
+
+    function [15:0] sat16;
+        input signed [31:0] x;
+        begin
+            if (x > 32'sd32767)
+                sat16 = 16'd32767;
+            else if (x < -32'sd32767)
+                sat16 = 16'h8001; // -32767 (symmetric)
+            else
+                sat16 = x[15:0];
         end
     endfunction
 
@@ -228,7 +241,10 @@ module vec_dp #(
         S_RQ_PUSH         = 6'd56,
         // Drain & finish
         S_WAIT_RQ_DRAIN   = 6'd57,
-        S_FINISH          = 6'd58;
+        S_FINISH          = 6'd58,
+        // op 6: VEC_EMBED
+        S_EMB_DMA         = 6'd59,
+        S_EMB_PUSH        = 6'd60;
 
     reg [5:0] state;
     reg [5:0] dma_next_state;
@@ -344,22 +360,25 @@ module vec_dp #(
 
     // Output writer registers
     reg              wr_mode_i32_r;
+    reg              wr_mode_i16_r;
     reg [ACT_AW-1:0] wr_beat_addr_r;
     reg [127:0]      wr_beat_buf_r;
     reg [15:0]       wr_strb_buf_r;
     reg              rq_drain_seen_last_r;
     reg              rq_r_v;
     reg signed [31:0] rq_r_out;
+    reg [15:0]       rq_r_s16;
     reg [7:0]        rq_r_s8;
     reg [4:0]        rq_r_meta;
     reg [1:0]        sram_rd_wait_r;
     (* keep = "true" *) reg [127:0] sram_rd_cap_r;
+    reg              rd_busy_r;
     reg              err_r;
     reg [29:0]       val_r;
 
     // Combinational FWFT ready handshake (exact 1-to-1 beat pop with axi_rd_dma)
     assign rd_out_ready_o = (state == S_TBL_RECV) || (state == S_NRM_OUT_DMA) ||
-                            (state == S_RES_DMA_D) || (state == S_DMA_DRAIN);
+                            (state == S_RES_DMA_D) || (state == S_EMB_DMA) || (state == S_DMA_DRAIN);
 
     // Element slices from beat_a_r / beat_b_r
     wire signed [7:0]  cur_a_i8  = $signed(beat_a_r[8*idx_r[3:0] +: 8]);
@@ -435,6 +454,10 @@ module vec_dp #(
                 nxt_wr_beat[32*rq_r_meta[1:0] +: 32] = rq_r_out;
                 nxt_wr_strb[4*rq_r_meta[1:0] +: 4]   = 4'hF;
                 nxt_wr_flush = (rq_r_meta[1:0] == 2'd3) || rq_r_meta[4];
+            end else if (wr_mode_i16_r) begin
+                nxt_wr_beat[16*rq_r_meta[2:0] +: 16] = rq_r_s16;
+                nxt_wr_strb[2*rq_r_meta[2:0] +: 2]   = 2'b11;
+                nxt_wr_flush = (rq_r_meta[2:0] == 3'd7) || rq_r_meta[4];
             end else begin
                 nxt_wr_beat[8*rq_r_meta[3:0] +: 8] = rq_r_s8;
                 nxt_wr_strb[rq_r_meta[3:0]]        = 1'b1;
@@ -683,21 +706,25 @@ module vec_dp #(
             rs_sum2              <= 64'sd0;
             rs_sat3              <= 32'sd0;
             wr_mode_i32_r        <= 1'b0;
+            wr_mode_i16_r        <= 1'b0;
             wr_beat_addr_r       <= {ACT_AW{1'b0}};
             wr_beat_buf_r        <= 128'd0;
             wr_strb_buf_r        <= 16'd0;
             rq_drain_seen_last_r <= 1'b0;
             rq_r_v               <= 1'b0;
             rq_r_out             <= 32'sd0;
+            rq_r_s16             <= 16'd0;
             rq_r_s8              <= 8'd0;
             rq_r_meta            <= 5'd0;
             sram_rd_wait_r       <= 2'd0;
             sram_rd_cap_r        <= 128'd0;
+            rd_busy_r            <= 1'b0;
             err_r                <= 1'b0;
             val_r                <= 30'd0;
         end else begin
             // Default 1-cycle strobes & pipeline valid shifts
             done_o       <= 1'b0;
+            rd_busy_r    <= rd_busy_i;
             sqrt_start_o <= 1'b0;
             div_start_o  <= 1'b0;
             rq_valid_o   <= 1'b0;
@@ -889,6 +916,7 @@ module vec_dp #(
             rq_r_v <= rq_valid_i;
             if (rq_valid_i) begin
                 rq_r_out  <= rq_out_i;
+                rq_r_s16  <= sat16(rq_out_i);
                 rq_r_s8   <= sat8(rq_out_i);
                 rq_r_meta <= rq_meta_i;
                 if (op_r == OP_SWIGLU16DYN) begin
@@ -972,6 +1000,7 @@ module vec_dp #(
                         val_r                <= 30'd0;
                         tbl_is_rope          <= 1'b0;
                         tbl_is_lut           <= 1'b0;
+                        wr_mode_i16_r        <= 1'b0;
 
                         case (cfg_op_i)
                             OP_RMSNORM: begin
@@ -1036,6 +1065,19 @@ module vec_dp #(
                                 state          <= S_RQ_RD;
                             end
 
+                            OP_EMBED: begin
+                                wr_mode_i32_r       <= cfg_flag_i;
+                                wr_mode_i16_r       <= !cfg_flag_i;
+                                wr_beat_addr_r      <= cfg_act0_i[ACT_AW+3:4];
+                                rd_cmd_valid_o      <= 1'b1;
+                                rd_cmd_addr_o       <= cfg_ddr_addr_i;
+                                rd_cmd_row_beats_o  <= {15'd0, ((cfg_size_i + 13'd15) >> 4)};
+                                rd_cmd_row_stride_o <= 32'd0;
+                                rd_cmd_num_rows_o   <= 16'd1;
+                                dma_next_state      <= S_EMB_DMA;
+                                state               <= S_DMA_CMD;
+                            end
+
                             default: begin
                                 state <= S_FINISH;
                             end
@@ -1054,7 +1096,7 @@ module vec_dp #(
                 end
 
                 S_DMA_DRAIN: begin
-                    if (!rd_busy_i && !rd_out_valid_i) begin
+                    if (!rd_busy_r && !rd_out_valid_i) begin
                         state <= S_FINISH;
                     end
                 end
@@ -1085,6 +1127,7 @@ module vec_dp #(
                                 cache_valid_r <= tbl_is_lut ? 1'b0 : cache_valid_r;
                                 tbl_is_lut    <= 1'b0;
                                 tbl_is_rope   <= 1'b0;
+                                rd_busy_r     <= 1'b1;
                                 state         <= S_DMA_DRAIN;
                             end else if (tbl_is_rope) begin
                                 tbl_is_rope <= 1'b0;
@@ -1581,7 +1624,8 @@ module vec_dp #(
 
                 S_RES_DRAIN: begin
                     if (!rs_v0 && !rs_v1 && !rs_v2 && !rs_v3) begin
-                        state <= flag_r ? S_DMA_DRAIN : S_FINISH;
+                        rd_busy_r <= 1'b1;
+                        state     <= flag_r ? S_DMA_DRAIN : S_FINISH;
                     end
                 end
 
@@ -1621,12 +1665,39 @@ module vec_dp #(
                 end
 
                 // ------------------------------------------------------------
+                // op 6: VEC_EMBED (DDR int8 -> requant -> sat16/int32 in act_sram)
+                // ------------------------------------------------------------
+                S_EMB_DMA: begin
+                    if (rd_out_valid_i) begin
+                        beat_a_r <= rd_out_data_i;
+                        state    <= S_EMB_PUSH;
+                    end
+                end
+
+                S_EMB_PUSH: begin
+                    rq_valid_o <= 1'b1;
+                    rq_x_o     <= {{24{cur_a_i8[7]}}, cur_a_i8};
+                    rq_m_o     <= rq_m_r;
+                    rq_s_o     <= rq_s_r;
+                    rq_meta_o  <= {is_last_elem, idx_r[3:0]};
+                    if (is_last_elem) begin
+                        state <= S_WAIT_RQ_DRAIN;
+                    end else begin
+                        idx_r <= idx_r + 13'd1;
+                        if (idx_r[3:0] == 4'd15) begin
+                            state <= S_EMB_DMA;
+                        end
+                    end
+                end
+
+                // ------------------------------------------------------------
                 // Shared requant_pipe drain + DMA quiesce
                 // ------------------------------------------------------------
                 S_WAIT_RQ_DRAIN: begin
                     if (rq_drain_seen_last_r) begin
-                        if (op_r == OP_RMSNORM) begin
-                            state <= S_DMA_DRAIN;
+                        if (op_r == OP_RMSNORM || op_r == OP_EMBED) begin
+                            rd_busy_r <= 1'b1;
+                            state     <= S_DMA_DRAIN;
                         end else begin
                             state <= S_FINISH;
                         end

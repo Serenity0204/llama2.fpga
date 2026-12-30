@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Linear engine epilogue (NPU v6, NVEC=8, ACT_AW=12):
+// Linear engine epilogue (NPU v8, NVEC=8, ACT_AW=13):
 //   - Row result FIFO (hides requant latency behind weight streaming)
 //   - Shared pipelined requant_pipe (bit-exact with FixedPoint.hpp)
 //   - Fused output stages:
@@ -10,12 +10,13 @@
 //       3: Out32    (int32 stream -> axi_wr_dma, 4 words/beat with tail WSTRB)
 //       4: Argmax   (strict >, first row wins ties; writes 1 beat when nvec<=4,
 //                    2 consecutive beats [0..3] & [4..7] when nvec>4)
-//       5: Res32    (sat32(int64(old_i32) + int64(v)) -> act_sram 4B RMW)
+//       5: Res32    (sat32(int48(old_i32) + shift_j(v)) -> act_sram 4B RMW;
+//                    per-vec sign-magnitude shift in [-15..+15])
 //////////////////////////////////////////////////////////////////////////////////
 
 module linear_epilogue #(
     parameter integer NVEC   = 8,
-    parameter integer ACT_AW = 12,
+    parameter integer ACT_AW = 13,
     parameter integer VEC_W  = (NVEC > 1) ? $clog2(NVEC) : 1
 ) (
     input  wire                   clk,
@@ -26,8 +27,9 @@ module linear_epilogue #(
     input  wire [2:0]             cfg_epi_i,
     input  wire [VEC_W-1:0]       cfg_nvec_m1_i,
     input  wire [15:0]            cfg_rows_i,
-    input  wire [15:0]            cfg_out_act_i,
+    input  wire [16:0]            cfg_out_act_i,
     input  wire [15:0]            cfg_out_stride_i,
+    input  wire [39:0]            cfg_res32_shifts_i,
 
     // Completed row input from datapath
     input  wire                   row_valid_i,
@@ -65,13 +67,14 @@ module linear_epilogue #(
     localparam [2:0] EPI_ARGMAX = 3'd4;
     localparam [2:0] EPI_RES32  = 3'd5;
 
-    localparam integer ROW_FIFO_W = 16 + 32 + 32 + NVEC*32; // 336 bits for NVEC=8
-    localparam integer META_W     = 1 + 1 + VEC_W + 16;     // 21 bits for NVEC=8
+    localparam integer ROW_FIFO_W = 1 + 16 + 32 + 32 + NVEC*32; // 337 bits for NVEC=8
+    localparam integer META_W     = 1 + 1 + VEC_W + 16;         // 21 bits for NVEC=8
 
     // ------------------------------------------------------------------------
     // Row result FIFO (DEPTH=16, backpressure at count >= 8)
     // ------------------------------------------------------------------------
-    wire [ROW_FIFO_W-1:0] rf_wr_data = {row_idx_i, row_s_i, row_m_i, row_acc_i};
+    wire                  row_is_last_in = (row_idx_i + 16'd1 >= cfg_rows_i);
+    wire [ROW_FIFO_W-1:0] rf_wr_data     = {row_is_last_in, row_idx_i, row_s_i, row_m_i, row_acc_i};
     wire [ROW_FIFO_W-1:0] rf_rd_data;
     wire                  rf_full;
     wire                  rf_empty;
@@ -98,10 +101,11 @@ module linear_epilogue #(
     assign bp_o = (rf_count >= 5'd8);
 
     // Unpack row FIFO head
-    wire [NVEC*32-1:0] rf_acc = rf_rd_data[NVEC*32-1:0];
-    wire signed [31:0] rf_m   = $signed(rf_rd_data[NVEC*32 +: 32]);
-    wire [31:0]        rf_s   = rf_rd_data[NVEC*32+32 +: 32];
-    wire [15:0]        rf_idx = rf_rd_data[NVEC*32+64 +: 16];
+    wire [NVEC*32-1:0] rf_acc      = rf_rd_data[NVEC*32-1:0];
+    wire signed [31:0] rf_m        = $signed(rf_rd_data[NVEC*32 +: 32]);
+    wire [31:0]        rf_s        = rf_rd_data[NVEC*32+32 +: 32];
+    wire [15:0]        rf_idx      = rf_rd_data[NVEC*32+64 +: 16];
+    wire               rf_last_row = rf_rd_data[NVEC*32+80];
 
     // ------------------------------------------------------------------------
     // Out32 beat packer FIFO (DEPTH=16, guarantees zero dropped beats with pipelined epilogue)
@@ -145,6 +149,7 @@ module linear_epilogue #(
     reg signed [31:0] iss_m_r;
     reg [31:0]        iss_s_r;
     reg [15:0]        iss_idx_r;
+    reg               iss_last_row_r;
 
     reg               rq_valid_i;
     reg signed [31:0] rq_x_i;
@@ -216,12 +221,12 @@ module linear_epilogue #(
         end
     endfunction
 
-    function [31:0] sat32_fn;
-        input signed [32:0] x;
+    function [31:0] sat32_48_fn;
+        input signed [47:0] x;
         begin
-            if (x > 33'sd2147483647)       sat32_fn = 32'h7FFF_FFFF;
-            else if (x < -33'sd2147483648) sat32_fn = 32'h8000_0000;
-            else                           sat32_fn = x[31:0];
+            if (x > 48'sd2147483647)       sat32_48_fn = 32'h7FFF_FFFF;
+            else if (x < -48'sd2147483648) sat32_48_fn = 32'h8000_0000;
+            else                           sat32_48_fn = x[31:0];
         end
     endfunction
 
@@ -230,7 +235,7 @@ module linear_epilogue #(
     wire             rq0_last_vec = rq_meta_o[META_W-2];
     wire [VEC_W-1:0] rq0_j        = rq_meta_o[16 +: VEC_W];
     wire [15:0]      rq0_row_idx  = rq_meta_o[15:0];
-    wire [19:0]      rq0_base_off = {4'd0, cfg_out_act_i} + (rq0_j * cfg_out_stride_i);
+    wire [20:0]      rq0_base_off = {4'd0, cfg_out_act_i} + (rq0_j * cfg_out_stride_i);
     wire             _unused_rq0  = rq0_last_row ^ rq0_last_vec ^ (^rq0_row_idx);
 
     reg signed [31:0] rq1_out_r, rq2_out_r;
@@ -238,16 +243,20 @@ module linear_epilogue #(
     reg [15:0]        rq2_s16_r;
     (* max_fanout = 4 *) reg [META_W-1:0] rq1_meta_r, rq2_meta_r;
     reg               rq2_is_row0_r;
-    reg [19:0]        rq1_base_off_r;
-    reg [19:0]        rq2_addr_o8_r, rq2_addr_o16_r, rq2_addr_o32_r;
+    reg [20:0]        rq1_base_off_r;
+    reg [20:0]        rq2_addr_o8_r, rq2_addr_o16_r, rq2_addr_o32_r;
 
     wire             out_last_row = rq2_meta_r[META_W-1];
     wire             out_last_vec = rq2_meta_r[META_W-2];
     wire [VEC_W-1:0] out_j        = rq2_meta_r[16 +: VEC_W];
     wire [15:0]      out_row_idx  = rq2_meta_r[15:0];
 
-    // Residual / Res32 RMW registers (pipeline stage on sram_rd_data_i and sum)
+    // Residual / Res32 RMW registers (pipelined pre-round -> shift -> 48b add -> sat/write)
     reg signed [31:0] res_v_r;
+    reg [3:0]         res_shift_mag_r;
+    reg               res_shift_dir_r;
+    reg signed [47:0] res_v_pre_r;
+    reg signed [47:0] res_v_sh_r;
     reg [ACT_AW-1:0]  res_addr_r;
     reg [2:0]         res_half_idx_r;
     reg [1:0]         res_word_idx_r;
@@ -255,7 +264,7 @@ module linear_epilogue #(
     reg signed [15:0] res_old_h_r;
     reg signed [31:0] res_old_w_r;
     reg signed [32:0] res16_sum_r;
-    reg signed [32:0] res32_sum_r;
+    reg signed [47:0] res32_sum_r;
 
     // Out32 packer registers
     reg [127:0] pack_data_r;
@@ -301,8 +310,10 @@ module linear_epilogue #(
     // Combinational next state for Out32 packer & Residual sum
     reg [127:0] next_pack_data;
     reg [15:0]  next_pack_strb;
+    wire signed [47:0] res_v_ext = {{16{res_v_r[31]}}, res_v_r};
+    wire signed [47:0] res_rhalf = (res_shift_mag_r == 4'd0) ? 48'sd0 : (48'sd1 <<< (res_shift_mag_r - 4'd1));
     wire signed [32:0] res16_sum = {{17{res_old_h_r[15]}}, res_old_h_r} + {res_v_r[31], res_v_r};
-    wire signed [32:0] res32_sum = {res_old_w_r[31], res_old_w_r} + {res_v_r[31], res_v_r};
+    wire signed [47:0] res32_sum = {{16{res_old_w_r[31]}}, res_old_w_r} + res_v_sh_r;
 
     integer a;
     always @(posedge clk) begin
@@ -313,6 +324,7 @@ module linear_epilogue #(
             iss_m_r           <= 32'sd0;
             iss_s_r           <= 32'd0;
             iss_idx_r         <= 16'd0;
+            iss_last_row_r    <= 1'b0;
             rq_valid_i        <= 1'b0;
             rq_x_i            <= 32'sd0;
             rq_m_i            <= 32'sd0;
@@ -328,10 +340,10 @@ module linear_epilogue #(
             rq1_meta_r        <= {META_W{1'b0}};
             rq2_meta_r        <= {META_W{1'b0}};
             rq2_is_row0_r     <= 1'b0;
-            rq1_base_off_r    <= 20'd0;
-            rq2_addr_o8_r     <= 20'd0;
-            rq2_addr_o16_r    <= 20'd0;
-            rq2_addr_o32_r    <= 20'd0;
+            rq1_base_off_r    <= 21'd0;
+            rq2_addr_o8_r     <= 21'd0;
+            rq2_addr_o16_r    <= 21'd0;
+            rq2_addr_o32_r    <= 21'd0;
             sram_wr_en_o      <= 1'b0;
             sram_wr_addr_o    <= {ACT_AW{1'b0}};
             sram_wr_data_o    <= 128'd0;
@@ -340,6 +352,10 @@ module linear_epilogue #(
             sram_rd_addr_o    <= {ACT_AW{1'b0}};
             res_state         <= RES_IDLE;
             res_v_r           <= 32'sd0;
+            res_shift_mag_r   <= 4'd0;
+            res_shift_dir_r   <= 1'b0;
+            res_v_pre_r       <= 48'sd0;
+            res_v_sh_r        <= 48'sd0;
             res_addr_r        <= {ACT_AW{1'b0}};
             res_half_idx_r    <= 3'd0;
             res_word_idx_r    <= 2'd0;
@@ -347,7 +363,7 @@ module linear_epilogue #(
             res_old_h_r       <= 16'sd0;
             res_old_w_r       <= 32'sd0;
             res16_sum_r       <= 33'sd0;
-            res32_sum_r       <= 33'sd0;
+            res32_sum_r       <= 48'sd0;
             pack_data_r       <= 128'd0;
             pack_strb_r       <= 16'd0;
             pack_idx_r        <= 2'd0;
@@ -401,17 +417,18 @@ module linear_epilogue #(
                 // ------------------------------------------------------------
                 if (!iss_active) begin
                     if (!rf_empty && can_issue) begin
-                        iss_acc_r  <= rf_acc;
-                        iss_m_r    <= rf_m;
-                        iss_s_r    <= rf_s;
-                        iss_idx_r  <= rf_idx;
-                        iss_j      <= {{(VEC_W-1){1'b0}}, 1'b1};
+                        iss_acc_r      <= rf_acc;
+                        iss_m_r        <= rf_m;
+                        iss_s_r        <= rf_s;
+                        iss_idx_r      <= rf_idx;
+                        iss_last_row_r <= rf_last_row;
+                        iss_j          <= {{(VEC_W-1){1'b0}}, 1'b1};
 
                         rq_valid_i <= 1'b1;
                         rq_x_i     <= $signed(rf_acc[31:0]);
                         rq_m_i     <= rf_m;
                         rq_s_i     <= rf_s;
-                        rq_meta_i  <= {(rf_idx + 16'd1 >= cfg_rows_i),
+                        rq_meta_i  <= {rf_last_row,
                                        (cfg_nvec_m1_i == {VEC_W{1'b0}}),
                                        {VEC_W{1'b0}},
                                        rf_idx};
@@ -423,7 +440,7 @@ module linear_epilogue #(
                     rq_x_i     <= $signed(iss_acc_r[32*iss_j +: 32]);
                     rq_m_i     <= iss_m_r;
                     rq_s_i     <= iss_s_r;
-                    rq_meta_i  <= {(iss_idx_r + 16'd1 >= cfg_rows_i),
+                    rq_meta_i  <= {iss_last_row_r,
                                    (iss_j == cfg_nvec_m1_i),
                                    iss_j,
                                    iss_idx_r};
@@ -452,9 +469,9 @@ module linear_epilogue #(
                     rq2_s16_r      <= sat16_fn({rq1_out_r[31], rq1_out_r});
                     rq2_meta_r     <= rq1_meta_r;
                     rq2_is_row0_r  <= (rq1_meta_r[15:0] == 16'd0);
-                    rq2_addr_o8_r  <= rq1_base_off_r + {4'd0, rq1_meta_r[15:0]};
-                    rq2_addr_o16_r <= rq1_base_off_r + {3'd0, rq1_meta_r[15:0], 1'b0};
-                    rq2_addr_o32_r <= rq1_base_off_r + {2'd0, rq1_meta_r[15:0], 2'b00};
+                    rq2_addr_o8_r  <= rq1_base_off_r + {5'd0, rq1_meta_r[15:0]};
+                    rq2_addr_o16_r <= rq1_base_off_r + {4'd0, rq1_meta_r[15:0], 1'b0};
+                    rq2_addr_o32_r <= rq1_base_off_r + {3'd0, rq1_meta_r[15:0], 2'b00};
                 end
 
                 // ------------------------------------------------------------
@@ -487,13 +504,15 @@ module linear_epilogue #(
                         end
 
                         EPI_RES32: begin
-                            sram_rd_en_o   <= 1'b1;
-                            sram_rd_addr_o <= rq2_addr_o32_r[ACT_AW+3:4];
-                            res_v_r        <= rq2_out_r;
-                            res_addr_r     <= rq2_addr_o32_r[ACT_AW+3:4];
-                            res_word_idx_r <= rq2_addr_o32_r[3:2];
-                            res_is_i32_r   <= 1'b1;
-                            res_state      <= RES_RD;
+                            sram_rd_en_o    <= 1'b1;
+                            sram_rd_addr_o  <= rq2_addr_o32_r[ACT_AW+3:4];
+                            res_v_r         <= rq2_out_r;
+                            res_shift_mag_r <= cfg_res32_shifts_i[4*out_j +: 4];
+                            res_shift_dir_r <= cfg_res32_shifts_i[32 + out_j];
+                            res_addr_r      <= rq2_addr_o32_r[ACT_AW+3:4];
+                            res_word_idx_r  <= rq2_addr_o32_r[3:2];
+                            res_is_i32_r    <= 1'b1;
+                            res_state       <= RES_RD;
                         end
 
                         EPI_OUT32: begin
@@ -545,12 +564,14 @@ module linear_epilogue #(
                     am_pipe_state <= AMP_IDLE;
                 end
 
-                // Residual / Res32 RMW completion (1-cycle SRAM read + capture + add + sat/write)
+                // Residual / Res32 RMW completion (pre-round & shift overlap BRAM read latency)
                 if (res_state == RES_RD) begin
-                    res_state <= RES_CAP;
+                    res_v_pre_r <= (res_shift_dir_r && res_shift_mag_r != 4'd0) ? (res_v_ext + res_rhalf) : res_v_ext;
+                    res_state   <= RES_CAP;
                 end else if (res_state == RES_CAP) begin
                     res_old_h_r <= $signed(sram_rd_data_i[16*res_half_idx_r +: 16]);
                     res_old_w_r <= $signed(sram_rd_data_i[32*res_word_idx_r +: 32]);
+                    res_v_sh_r  <= res_shift_dir_r ? (res_v_pre_r >>> res_shift_mag_r) : (res_v_pre_r <<< res_shift_mag_r);
                     res_state   <= RES_ADD;
                 end else if (res_state == RES_ADD) begin
                     res16_sum_r <= res16_sum;
@@ -560,7 +581,7 @@ module linear_epilogue #(
                     sram_wr_en_o   <= 1'b1;
                     sram_wr_addr_o <= res_addr_r;
                     if (res_is_i32_r) begin
-                        sram_wr_data_o <= {4{sat32_fn(res32_sum_r)}};
+                        sram_wr_data_o <= {4{sat32_48_fn(res32_sum_r)}};
                         sram_wr_strb_o <= 16'h000F << {res_word_idx_r, 2'b00};
                     end else begin
                         sram_wr_data_o <= {8{sat16_fn(res16_sum_r)}};

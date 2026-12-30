@@ -1,12 +1,12 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Thin structural wrapper for the Unified Linear Engine (funct3 = 4, op = 0).
-// Connects linear_ctrl + linear_datapath + linear_epilogue (NPU v6: NVEC=8).
+// Connects linear_ctrl + linear_datapath + linear_epilogue (NPU v8: NVEC=8, ACT_AW=13).
 //////////////////////////////////////////////////////////////////////////////////
 
 module linear_unit #(
     parameter integer NVEC   = 8,
-    parameter integer ACT_AW = 12
+    parameter integer ACT_AW = 13
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -15,6 +15,7 @@ module linear_unit #(
     input  wire              start_i,
     input  wire [5:0]        op_i,
     input  wire [31:0]       mode_i,
+    input  wire [31:0]       res32_shifts_i,
     input  wire [63:0]       arg0_i,
     input  wire [63:0]       arg1_i,
     input  wire [63:0]       arg2_i,
@@ -63,8 +64,9 @@ module linear_unit #(
     wire [2:0]       cfg_epi;
     wire [VEC_W-1:0] cfg_nvec_m1;
     wire [15:0]      cfg_rows;
-    wire [15:0]      cfg_out_act;
+    wire [16:0]      cfg_out_act;
     wire [15:0]      cfg_out_stride;
+    wire [39:0]      cfg_res32_shifts;
     wire             cfg_start_pulse;
 
     // Ctrl -> Datapath
@@ -119,6 +121,7 @@ module linear_unit #(
         .start_i            (start_i),
         .op_i               (op_i),
         .mode_i             (mode_i),
+        .res32_shifts_i     (res32_shifts_i),
         .arg0_i             (arg0_i),
         .arg1_i             (arg1_i),
         .arg2_i             (arg2_i),
@@ -130,6 +133,7 @@ module linear_unit #(
         .cfg_rows_o         (cfg_rows),
         .cfg_out_act_o      (cfg_out_act),
         .cfg_out_stride_o   (cfg_out_stride),
+        .cfg_res32_shifts_o (cfg_res32_shifts),
         .cfg_start_pulse_o  (cfg_start_pulse),
         .x_sram_rd_en_o     (x_sram_rd_en),
         .x_sram_rd_addr_o   (x_sram_rd_addr),
@@ -222,6 +226,7 @@ module linear_unit #(
         .cfg_rows_i       (cfg_rows),
         .cfg_out_act_i    (cfg_out_act),
         .cfg_out_stride_i (cfg_out_stride),
+        .cfg_res32_shifts_i(cfg_res32_shifts),
         .row_valid_i      (row_out_valid),
         .row_acc_i        (row_out_acc),
         .row_m_i          (row_out_m),

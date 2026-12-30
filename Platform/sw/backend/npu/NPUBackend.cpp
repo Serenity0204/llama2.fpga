@@ -117,7 +117,7 @@ bool NPUBackend::ensureInt32Scratch(AlignedBuffer<int32_t>& buf, size_t count)
     return buf.resize(count);
 }
 
-bool NPUBackend::stageToAct(uint16_t actOffset, const void* src, size_t rawBytes, size_t alignedBytes)
+bool NPUBackend::stageToAct(uint32_t actOffset, const void* src, size_t rawBytes, size_t alignedBytes)
 {
     const void* ptr = src;
     if (!isAligned16(src) || (rawBytes != alignedBytes))
@@ -137,7 +137,7 @@ bool NPUBackend::stageToAct(uint16_t actOffset, const void* src, size_t rawBytes
     return NPUDriver::dmaLoad(actOffset, ptr, static_cast<uint16_t>(alignedBytes)).ok();
 }
 
-bool NPUBackend::storeFromAct(void* dst, uint16_t actOffset, size_t rawBytes, size_t alignedBytes)
+bool NPUBackend::storeFromAct(void* dst, uint32_t actOffset, size_t rawBytes, size_t alignedBytes)
 {
     if (isAligned16(dst) && (rawBytes == alignedBytes))
     {
@@ -182,8 +182,8 @@ void NPUBackend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int3
         return;
     }
 
-    const uint16_t xAct = 0u;
-    const uint16_t outAct = static_cast<uint16_t>(xAl);
+    const uint32_t xAct = 0u;
+    const uint32_t outAct = static_cast<uint32_t>(xAl);
     if (!this->stageToAct(xAct, x.data(), xRaw, xAl))
     {
         CPUBackend::rmsNorm(x, weights, eps, out);
@@ -191,7 +191,13 @@ void NPUBackend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int3
     }
 
     CacheOps::cleanRange(weights.rq.data(), alignUp(size * sizeof(Requant), DMA_ALIGNMENT));
-    const NPUDriver::VecRmsNormCmd cmd = {xAct, outAct, static_cast<int>(size), false, weights.rq.data(), eps};
+    NPUDriver::VecRmsNormCmd cmd = {};
+    cmd.xAct = xAct;
+    cmd.outAct = outAct;
+    cmd.size = static_cast<int>(size);
+    cmd.isInt32 = false;
+    cmd.normRqDdr = weights.rq.data();
+    cmd.eps = eps;
     if (!NPUDriver::vecRmsNorm(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
     {
         CPUBackend::rmsNorm(x, weights, eps, out);
@@ -217,8 +223,8 @@ void NPUBackend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, in
         return;
     }
 
-    const uint16_t xAct = 0u;
-    const uint16_t outAct = static_cast<uint16_t>(xAl);
+    const uint32_t xAct = 0u;
+    const uint32_t outAct = static_cast<uint32_t>(xAl);
     if (!this->stageToAct(xAct, x.data(), xRaw, xAl))
     {
         CPUBackend::rmsNorm32(x, weights, eps, out);
@@ -226,7 +232,13 @@ void NPUBackend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, in
     }
 
     CacheOps::cleanRange(weights.rq.data(), alignUp(size * sizeof(Requant), DMA_ALIGNMENT));
-    const NPUDriver::VecRmsNormCmd cmd = {xAct, outAct, static_cast<int>(size), true, weights.rq.data(), eps};
+    NPUDriver::VecRmsNormCmd cmd = {};
+    cmd.xAct = xAct;
+    cmd.outAct = outAct;
+    cmd.size = static_cast<int>(size);
+    cmd.isInt32 = true;
+    cmd.normRqDdr = weights.rq.data();
+    cmd.eps = eps;
     if (!NPUDriver::vecRmsNorm(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
     {
         CPUBackend::rmsNorm32(x, weights, eps, out);
@@ -254,8 +266,8 @@ void NPUBackend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRo
         return;
     }
 
-    const uint16_t inAct = 0u;
-    const uint16_t outAct = static_cast<uint16_t>(inAl);
+    const uint32_t inAct = 0u;
+    const uint32_t outAct = static_cast<uint32_t>(inAl);
     if (!this->stageToAct(inAct, in.data(), inRaw, inAl))
     {
         CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
@@ -263,7 +275,13 @@ void NPUBackend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRo
     }
 
     CacheOps::cleanRange(cosSinRow.data(), alignUp(static_cast<size_t>(headSize) * sizeof(int16_t), DMA_ALIGNMENT));
-    const NPUDriver::VecRopeCmd cmd = {inAct, outAct, static_cast<int>(dim), headSize, cosSinRow.data(), rq};
+    NPUDriver::VecRopeCmd cmd = {};
+    cmd.inAct = inAct;
+    cmd.outAct = outAct;
+    cmd.dim = static_cast<int>(dim);
+    cmd.headSize = headSize;
+    cmd.cosSinDdr = cosSinRow.data();
+    cmd.rq = rq;
     if (!NPUDriver::vecRope(cmd).ok() || !this->storeFromAct(out.data(), outAct, dim, outAl))
     {
         CPUBackend::ropeRotate(in, cosSinRow, headSize, rq, out);
@@ -288,9 +306,9 @@ void NPUBackend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const
         return;
     }
 
-    const uint16_t h1Act = 0u;
-    const uint16_t h3Act = static_cast<uint16_t>(vAl);
-    const uint16_t outAct = static_cast<uint16_t>(vAl * 2u);
+    const uint32_t h1Act = 0u;
+    const uint32_t h3Act = static_cast<uint32_t>(vAl);
+    const uint32_t outAct = static_cast<uint32_t>(vAl * 2u);
     if (!this->stageToAct(h1Act, h1.data(), size, vAl) || !this->stageToAct(h3Act, h3.data(), size, vAl))
     {
         CPUBackend::swiglu(h1, h3, siluLut, rq, out);
@@ -298,7 +316,13 @@ void NPUBackend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const
     }
 
     CacheOps::cleanRange(siluLut.data(), 512u);
-    const NPUDriver::VecSwiglu8Cmd cmd = {h1Act, h3Act, outAct, static_cast<int>(size), siluLut.data(), rq};
+    NPUDriver::VecSwiglu8Cmd cmd = {};
+    cmd.h1Act = h1Act;
+    cmd.h3Act = h3Act;
+    cmd.outAct = outAct;
+    cmd.size = static_cast<int>(size);
+    cmd.lut256Ddr = siluLut.data();
+    cmd.rq = rq;
     if (!NPUDriver::vecSwiglu8(cmd).ok() || !this->storeFromAct(out.data(), outAct, size, vAl))
     {
         CPUBackend::swiglu(h1, h3, siluLut, rq, out);
@@ -324,17 +348,24 @@ int NPUBackend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span
         return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
     }
 
-    const uint16_t h1Act = 0u;
-    const uint16_t h3Act = static_cast<uint16_t>(inAl);
-    const uint16_t outAct = static_cast<uint16_t>(inAl * 2u);
-    const uint16_t tmpAct = static_cast<uint16_t>(inAl * 2u + outAl);
+    const uint32_t h1Act = 0u;
+    const uint32_t h3Act = static_cast<uint32_t>(inAl);
+    const uint32_t outAct = static_cast<uint32_t>(inAl * 2u);
+    const uint32_t tmpAct = static_cast<uint32_t>(inAl * 2u + outAl);
     if (!this->stageToAct(h1Act, h1.data(), inRaw, inAl) || !this->stageToAct(h3Act, h3.data(), inRaw, inAl))
     {
         return CPUBackend::swiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
     }
 
     CacheOps::cleanRange(siluLut257.data(), 528u);
-    const NPUDriver::VecSwiglu16DynCmd cmd = {h1Act, h3Act, outAct, tmpAct, static_cast<int>(size), siluLut257.data(), rq};
+    NPUDriver::VecSwiglu16DynCmd cmd = {};
+    cmd.h1Act = h1Act;
+    cmd.h3Act = h3Act;
+    cmd.outAct = outAct;
+    cmd.tmpAct = tmpAct;
+    cmd.size = static_cast<int>(size);
+    cmd.lut257Ddr = siluLut257.data();
+    cmd.rq = rq;
     const NPUResult res = NPUDriver::vecSwiglu16Dyn(cmd);
     if (!res.ok() || !this->storeFromAct(out.data(), outAct, size, outAl))
     {
@@ -344,19 +375,20 @@ int NPUBackend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span
 }
 
 bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> x, size_t t0, int n, Epilogue epi,
-                                 size_t elemSize, uint8_t* outBase, size_t outRowStrideBytes)
+                                 size_t elemSize, uint8_t* outBase, size_t outRowStrideBytes, uint32_t res32Shifts,
+                                 uint8_t res32ShiftDirs)
 {
     const size_t xBytes = static_cast<size_t>(w.cols);
     const size_t xStride = alignUp(xBytes, DMA_ALIGNMENT);
     const size_t outBytes = static_cast<size_t>(w.rows) * elemSize;
     const size_t outStride = alignUp(outBytes, DMA_ALIGNMENT);
-    const uint16_t outAct = static_cast<uint16_t>(static_cast<size_t>(n) * xStride);
+    const uint32_t outAct = static_cast<uint32_t>(static_cast<size_t>(n) * xStride);
 
     // Load n input vectors into act_sram[j * xStride].
     for (int j = 0; j < n; ++j)
     {
         const Span<const int8_t> xRow = x[t0 + static_cast<size_t>(j)];
-        const uint16_t dstAct = static_cast<uint16_t>(static_cast<size_t>(j) * xStride);
+        const uint32_t dstAct = static_cast<uint32_t>(static_cast<size_t>(j) * xStride);
         if (isAligned16(xRow.data()))
         {
             CacheOps::cleanRange(xRow.data(), xStride);
@@ -388,7 +420,7 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
         for (int j = 0; j < n; ++j)
         {
             const uint8_t* dstRow = outBase + (t0 + static_cast<size_t>(j)) * outRowStrideBytes;
-            const uint16_t dstAct = static_cast<uint16_t>(outAct + static_cast<size_t>(j) * outStride);
+            const uint32_t dstAct = outAct + static_cast<uint32_t>(static_cast<size_t>(j) * outStride);
             if (isAligned16(dstRow))
             {
                 CacheOps::cleanRange(dstRow, outStride);
@@ -424,6 +456,8 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
     cmd.outAct = outAct;
     cmd.outStride = static_cast<uint16_t>(outStride);
     cmd.ddrOut = nullptr;
+    cmd.res32Shifts = res32Shifts;
+    cmd.res32ShiftDirs = res32ShiftDirs;
 
     if (!NPUDriver::linearAsync(cmd).ok())
     {
@@ -436,7 +470,7 @@ bool NPUBackend::runGemmChunkOut(const QuantMatrix& w, MatrixView<const int8_t> 
     for (int j = 0; j < n; ++j)
     {
         uint8_t* dstRow = outBase + (t0 + static_cast<size_t>(j)) * outRowStrideBytes;
-        const uint16_t srcAct = static_cast<uint16_t>(outAct + static_cast<size_t>(j) * outStride);
+        const uint32_t srcAct = outAct + static_cast<uint32_t>(static_cast<size_t>(j) * outStride);
         const bool directStore = isAligned16(dstRow) && ((outBytes == outStride) || (outRowStrideBytes >= outStride));
         if (directStore)
         {
@@ -839,6 +873,60 @@ void NPUBackend::gemmResidual32(const QuantMatrix& w, MatrixView<const int8_t> x
     }
 }
 
+void NPUBackend::gemmResidual32Shifted(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> accOut,
+                                       const int* shifts)
+{
+    const int numTokens = static_cast<int>(x.rows());
+    const int chunkMax = this->chooseChunkSize(w, Epilogue::Residual32, numTokens);
+    if (!NPUDriver::isV8() || numTokens <= 0 || !this->canAccelerateLinear(w) || w.rows > NPU_MAX_ROWS || chunkMax < 1)
+    {
+        CPUBackend::gemmResidual32(w, x, accOut);
+        return;
+    }
+
+    ScopedProfile profile(ProfileOp::Gemm);
+    const size_t rowStrideBytes = accOut.stride() * sizeof(int32_t);
+    uint8_t* outBase = reinterpret_cast<uint8_t*>(accOut.data());
+    int t = 0;
+    while (t < numTokens)
+    {
+        const int remaining = numTokens - t;
+        const int n = remaining < chunkMax ? remaining : chunkMax;
+        uint32_t mags = 0u;
+        uint8_t dirs = 0u;
+        NPUDriver::packRes32Shifts(shifts + t, n, mags, dirs);
+        if (!this->runGemmChunkOut(w, x, static_cast<size_t>(t), n, Epilogue::Residual32, sizeof(int32_t), outBase,
+                                   rowStrideBytes, mags, dirs))
+        {
+            // Fallback must respect per-token shifts cleanly!
+            AlignedBuffer<int32_t> tmp(static_cast<size_t>(remaining) * static_cast<size_t>(w.rows));
+            MatrixView<int32_t> tmpView = tmp.asMatrix(static_cast<size_t>(remaining), static_cast<size_t>(w.rows));
+            CPUBackend::gemmOut32(w, x.subRows(static_cast<size_t>(t), static_cast<size_t>(remaining)), tmpView);
+            for (int j = 0; j < remaining; ++j)
+            {
+                const int k = shifts[t + j];
+                Span<int32_t> dst = accOut[static_cast<size_t>(t + j)];
+                Span<const int32_t> src = tmpView[static_cast<size_t>(j)];
+                for (int r = 0; r < w.rows; ++r)
+                {
+                    int64_t d = static_cast<int64_t>(src[static_cast<size_t>(r)]);
+                    if (k > 0)
+                    {
+                        d = (d + (int64_t{1} << (k - 1))) >> k;
+                    }
+                    else if (k < 0)
+                    {
+                        d = d * (int64_t{1} << (-k));
+                    }
+                    dst[static_cast<size_t>(r)] = sat32(static_cast<int64_t>(dst[static_cast<size_t>(r)]) + d);
+                }
+            }
+            return;
+        }
+        t += n;
+    }
+}
+
 void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, MatrixView<int32_t> out)
 {
     const int numTokens = static_cast<int>(x.rows());
@@ -875,7 +963,7 @@ void NPUBackend::gemmOut32(const QuantMatrix& w, MatrixView<const int8_t> x, Mat
         for (int j = 0; j < n; ++j)
         {
             const Span<const int8_t> xRow = x[static_cast<size_t>(t + j)];
-            const uint16_t dstAct = static_cast<uint16_t>(static_cast<size_t>(j) * xStride);
+            const uint32_t dstAct = static_cast<uint32_t>(static_cast<size_t>(j) * xStride);
             if (isAligned16(xRow.data()))
             {
                 CacheOps::cleanRange(xRow.data(), xStride);

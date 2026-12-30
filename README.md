@@ -20,7 +20,7 @@ This repository runs quantized Llama-family inference (`stories260K`, `stories15
 ### RISC-V CPU & SoC Structure
 
 - **ISA**: RV32IM with M-mode `mcycle`/`mcycleh` counters, `fence.i`, and the `Zicbom` cache-block management extension (`clean` / `invalidate` for explicit DMA coherency).
-- **CPU & SoC RTL (`Platform/hw/srcs/sources_1/imports/`)**: Lean **150 MHz** single-in-flight RV32IM CPU pipeline (`CPU.v`), caches, AXI bridges, and SoC top-level in a flat layout, connected to **100 MHz / 800 MT/s DDR3** (`mig_a.prj`) via a 2-clock AXI SmartConnect. Extending the accelerator does not require modifying CPU RTL.
+- **CPU & SoC RTL (`Platform/hw/srcs/sources_1/imports/`)**: Lean **150 MHz** low-CPI RV32IM CPU (`CPU.v`, 3-cycle 4-DSP multiplier), caches, AXI bridges, and SoC top-level in a flat layout, connected to **100 MHz / 800 MT/s DDR3** (`mig_a.prj`) via a 2-clock AXI SmartConnect. Extending the accelerator does not require modifying CPU RTL.
 - **Constraints (`Platform/hw/srcs/constrs_1/new/`)**: `Arty-A7-100T-Master.xdc` and `mig.xdc`.
 - **Accelerator (`Platform/hw/srcs/NPU.v` + `Platform/hw/srcs/npu/`)**: Top-level structural wrapper `NPU.v` connecting the CPU `CUSTOM-0` interface and a 128-bit AXI4 master to modular submodules under `Platform/hw/srcs/npu/` (`top/`, `dma/`, `memory/`, `common/`, `sys/`, `compute/linear/`, `compute/vec/`, `compute/attn/`).
 
@@ -142,7 +142,7 @@ make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|6
 | Flag | Default | Description |
 |---|---|---|
 | `LLAMA2` | `260K` | Model preset to build/upload/run (`260K`, `15M`, `42M`, `110M`, `supra50M`, `smollm2-135M`). Automatically selects the `.lmdl` path, tokenizer, and default chat template. |
-| `WBITS` | `8` | Weight quantization bit-width (`8` = `int8`, `6` = packed `int6`, `4` = group-wise `int4`) for Transformer layer matrices (`wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`). Hardware 6-bit unpacking requires NPU v7 (`0x4E07_0840`). |
+| `WBITS` | `8` | Weight quantization bit-width (`8` = `int8`, `6` = packed `int6`, `4` = group-wise `int4`) for Transformer layer matrices (`wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`). Hardware 6-bit unpacking requires NPU v7+ (`0x4E07_0840` / `0x4E08_0880`). |
 | `CLS_BITS` | `$(WBITS)` | Weight quantization bit-width (`8`, `6`, or `4`) for the final classifier (`lm_head`). For example, `WBITS=4 CLS_BITS=8` (`w4c8`), `WBITS=4 CLS_BITS=6` (`w4c6`), or `WBITS=6 CLS_BITS=6` (`w6c6`). |
 | `CHAT_TEMPLATE` | Auto per model | Prompt template applied by the host console (`none` for TinyStories, `alpaca` for `supra50M`, `chatml` for `smollm2-135M`). |
 | `PROFILE` | `0` | Set `PROFILE=1` (or pass `--profile` to `upload.py`) to display detailed per-op Prefill/Decode cycle tables and NPU counters after generation. Default (`0`) shows only the generated text and compact summary table. |
@@ -240,7 +240,7 @@ python3 Platform/tools/quantize_llama2.py \
 
 ## Optimizations & Performance
 
-For the 150 MHz CPU/NPU v7 (`0x4E07_0840`) + 100 MHz MIG DDR3-800 (`mig_a.prj`) architecture, hardware `W6/W4C6` unpacking, `EPI_RES32`, profiling analysis, post-route timing, FPGA resource utilization, and verified real-board benchmark results across TinyStories (`260K`–`110M`) and HuggingFace Instruct models (`Supra-50M`, `SmolLM2-135M`), see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
+For the 150 MHz low-CPI CPU + **NPU v8 (`0x4E08_0880`, `128 KiB act_sram`)** + 100 MHz MIG DDR3-800 (`mig_a.prj`) architecture, hardware `W6/W4C6` unpacking, shifted `EPI_RES32`, Batched VPU + `VEC_EMBED`, 4-lane `ATTN_FLASH_MQ` (Causal/Tree + Paged KV), profiling analysis, post-route timing, FPGA resource utilization, and verified real-board benchmark results across TinyStories (`260K`–`110M`) and HuggingFace Instruct models (`Supra-50M`, `SmolLM2-135M`), see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
 
 ## Upstream Attribution & Optional Host Tools
 

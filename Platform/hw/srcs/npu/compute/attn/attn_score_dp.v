@@ -16,7 +16,7 @@ module attn_score_dp #(
     input  wire              start_i,
     input  wire [31:0]       keys_ddr_i,
     input  wire [31:0]       scores_ddr_i,
-    input  wire [15:0]       q_act_i,
+    input  wire [16:0]       q_act_i,
     input  wire [12:0]       block_len_i,
     input  wire [4:0]        kv_mul_i,
     input  wire [4:0]        num_heads_i,
@@ -77,9 +77,16 @@ module attn_score_dp #(
     (* ram_style = "block" *) reg [63:0] q_odd  [0:63];
     reg [63:0] q_even_q, q_odd_q;
 
-    // Score accumulators (16 heads, split low/high 16b for 2-stage short carry chain)
-    reg [15:0]        score_acc_lo [0:15];
-    reg signed [15:0] score_acc_hi [0:15];
+    // Score accumulators (16 heads, 4 banks x 4 entries in distributed RAM, split low/high 16b)
+    // Eliminates 16:1 MUXF7, 512-FF clear fanout from wr_in_ready_i/score_row_beats_i, and saves ~500 FFs.
+    (* ram_style = "distributed" *) reg [15:0]        sa_lo0 [0:3];
+    (* ram_style = "distributed" *) reg [15:0]        sa_lo1 [0:3];
+    (* ram_style = "distributed" *) reg [15:0]        sa_lo2 [0:3];
+    (* ram_style = "distributed" *) reg [15:0]        sa_lo3 [0:3];
+    (* ram_style = "distributed" *) reg signed [15:0] sa_hi0 [0:3];
+    (* ram_style = "distributed" *) reg signed [15:0] sa_hi1 [0:3];
+    (* ram_style = "distributed" *) reg signed [15:0] sa_hi2 [0:3];
+    (* ram_style = "distributed" *) reg signed [15:0] sa_hi3 [0:3];
 
     // Preload Q state (registered active flag + 1-cycle BRAM capture breaks BRAM->BRAM)
     reg [6:0]        q_ld_cnt;
@@ -132,59 +139,81 @@ module attn_score_dp #(
     //   s4: accumulate into score_acc[h_s3]
     reg        v_s0;
     reg [3:0]  h_s0;
+    reg        first_s0;
     reg        qodd_s0;
     reg [63:0] k_val_s0;
 
     reg        v_s0b;
     reg [3:0]  h_s0b;
+    reg        first_s0b;
     reg [63:0] q_val_s0b;
     reg [63:0] k_val_s0b;
 
     reg               v_s1;
     reg [3:0]         h_s1;
+    reg               first_s1;
     reg signed [15:0] prod_s1 [0:7];
 
     reg               v_s2;
     reg [3:0]         h_s2;
+    reg               first_s2;
     reg signed [17:0] sum4_a_s2;
     reg signed [17:0] sum4_b_s2;
 
     (* max_fanout = 4 *) reg        v_s3;
     (* max_fanout = 4 *) reg [3:0]  h_s3;
+    reg               first_s3;
     reg signed [18:0] sum8_s3;
 
     (* max_fanout = 4 *) reg        v_s4;
     (* max_fanout = 4 *) reg [3:0]  h_s4;
+    reg               first_s4;
     reg signed [3:0]  hi_delta_s4;
 
-    // Combinational pack of 4 score words for beat push_idx (scalar refs avoid @* array warnings)
-    wire [31:0] sa_0  = (5'd0  < num_heads_i) ? {score_acc_hi[0],  score_acc_lo[0]}  : 32'd0;
-    wire [31:0] sa_1  = (5'd1  < num_heads_i) ? {score_acc_hi[1],  score_acc_lo[1]}  : 32'd0;
-    wire [31:0] sa_2  = (5'd2  < num_heads_i) ? {score_acc_hi[2],  score_acc_lo[2]}  : 32'd0;
-    wire [31:0] sa_3  = (5'd3  < num_heads_i) ? {score_acc_hi[3],  score_acc_lo[3]}  : 32'd0;
-    wire [31:0] sa_4  = (5'd4  < num_heads_i) ? {score_acc_hi[4],  score_acc_lo[4]}  : 32'd0;
-    wire [31:0] sa_5  = (5'd5  < num_heads_i) ? {score_acc_hi[5],  score_acc_lo[5]}  : 32'd0;
-    wire [31:0] sa_6  = (5'd6  < num_heads_i) ? {score_acc_hi[6],  score_acc_lo[6]}  : 32'd0;
-    wire [31:0] sa_7  = (5'd7  < num_heads_i) ? {score_acc_hi[7],  score_acc_lo[7]}  : 32'd0;
-    wire [31:0] sa_8  = (5'd8  < num_heads_i) ? {score_acc_hi[8],  score_acc_lo[8]}  : 32'd0;
-    wire [31:0] sa_9  = (5'd9  < num_heads_i) ? {score_acc_hi[9],  score_acc_lo[9]}  : 32'd0;
-    wire [31:0] sa_10 = (5'd10 < num_heads_i) ? {score_acc_hi[10], score_acc_lo[10]} : 32'd0;
-    wire [31:0] sa_11 = (5'd11 < num_heads_i) ? {score_acc_hi[11], score_acc_lo[11]} : 32'd0;
-    wire [31:0] sa_12 = (5'd12 < num_heads_i) ? {score_acc_hi[12], score_acc_lo[12]} : 32'd0;
-    wire [31:0] sa_13 = (5'd13 < num_heads_i) ? {score_acc_hi[13], score_acc_lo[13]} : 32'd0;
-    wire [31:0] sa_14 = (5'd14 < num_heads_i) ? {score_acc_hi[14], score_acc_lo[14]} : 32'd0;
-    wire [31:0] sa_15 = (5'd15 < num_heads_i) ? {score_acc_hi[15], score_acc_lo[15]} : 32'd0;
+    wire [15:0] sa_lo_rd_w =
+        (h_s3[1:0] == 2'd0) ? sa_lo0[h_s3[3:2]] :
+        (h_s3[1:0] == 2'd1) ? sa_lo1[h_s3[3:2]] :
+        (h_s3[1:0] == 2'd2) ? sa_lo2[h_s3[3:2]] :
+                              sa_lo3[h_s3[3:2]];
+    wire [16:0] acc_lo_sum_w = {1'b0, (first_s3 ? 16'd0 : sa_lo_rd_w)} + {1'b0, sum8_s3[15:0]};
+    wire signed [3:0] hi_delta_w = $signed({sum8_s3[18], sum8_s3[18:16]}) + $signed({3'd0, acc_lo_sum_w[16]});
 
-    wire [127:0] push_beat_data =
-        (push_idx == 2'd0) ? {sa_3,  sa_2,  sa_1,  sa_0}  :
-        (push_idx == 2'd1) ? {sa_7,  sa_6,  sa_5,  sa_4}  :
-        (push_idx == 2'd2) ? {sa_11, sa_10, sa_9,  sa_8}  :
-                             {sa_15, sa_14, sa_13, sa_12};
+    wire signed [15:0] sa_hi_rd_w =
+        (h_s4[1:0] == 2'd0) ? sa_hi0[h_s4[3:2]] :
+        (h_s4[1:0] == 2'd1) ? sa_hi1[h_s4[3:2]] :
+        (h_s4[1:0] == 2'd2) ? sa_hi2[h_s4[3:2]] :
+                              sa_hi3[h_s4[3:2]];
+    wire signed [15:0] acc_hi_new_w = (first_s4 ? 16'sd0 : sa_hi_rd_w) + {{12{hi_delta_s4[3]}}, hi_delta_s4};
+
+    always @(posedge clk) begin
+        if (v_s3) begin
+            case (h_s3[1:0])
+                2'd0: sa_lo0[h_s3[3:2]] <= acc_lo_sum_w[15:0];
+                2'd1: sa_lo1[h_s3[3:2]] <= acc_lo_sum_w[15:0];
+                2'd2: sa_lo2[h_s3[3:2]] <= acc_lo_sum_w[15:0];
+                2'd3: sa_lo3[h_s3[3:2]] <= acc_lo_sum_w[15:0];
+            endcase
+        end
+        if (v_s4) begin
+            case (h_s4[1:0])
+                2'd0: sa_hi0[h_s4[3:2]] <= acc_hi_new_w;
+                2'd1: sa_hi1[h_s4[3:2]] <= acc_hi_new_w;
+                2'd2: sa_hi2[h_s4[3:2]] <= acc_hi_new_w;
+                2'd3: sa_hi3[h_s4[3:2]] <= acc_hi_new_w;
+            endcase
+        end
+    end
+
+    // Direct 4-bank parallel read for push_idx (zero 16:1 mux)
+    wire [31:0] sa_p0 = ({1'b0, push_idx, 2'd0} < num_heads_i) ? {sa_hi0[push_idx], sa_lo0[push_idx]} : 32'd0;
+    wire [31:0] sa_p1 = ({1'b0, push_idx, 2'd1} < num_heads_i) ? {sa_hi1[push_idx], sa_lo1[push_idx]} : 32'd0;
+    wire [31:0] sa_p2 = ({1'b0, push_idx, 2'd2} < num_heads_i) ? {sa_hi2[push_idx], sa_lo2[push_idx]} : 32'd0;
+    wire [31:0] sa_p3 = ({1'b0, push_idx, 2'd3} < num_heads_i) ? {sa_hi3[push_idx], sa_lo3[push_idx]} : 32'd0;
+    wire [127:0] push_beat_data = {sa_p3, sa_p2, sa_p1, sa_p0};
 
     integer i;
     reg signed [7:0] qa, kb;
     reg signed [15:0] mul8;
-    reg [16:0] acc_lo_sum;
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -225,32 +254,34 @@ module attn_score_dp #(
             push_idx             <= 2'd0;
             v_s0                 <= 1'b0;
             h_s0                 <= 4'd0;
+            first_s0             <= 1'b0;
             qodd_s0              <= 1'b0;
             k_val_s0             <= 64'd0;
             v_s0b                <= 1'b0;
             h_s0b                <= 4'd0;
+            first_s0b            <= 1'b0;
             q_val_s0b            <= 64'd0;
             k_val_s0b            <= 64'd0;
             q_even_q             <= 64'd0;
             q_odd_q              <= 64'd0;
             v_s1                 <= 1'b0;
             h_s1                 <= 4'd0;
+            first_s1             <= 1'b0;
             v_s2                 <= 1'b0;
             h_s2                 <= 4'd0;
+            first_s2             <= 1'b0;
             sum4_a_s2            <= 18'sd0;
             sum4_b_s2            <= 18'sd0;
             v_s3                 <= 1'b0;
             h_s3                 <= 4'd0;
+            first_s3             <= 1'b0;
             sum8_s3              <= 19'sd0;
             v_s4                 <= 1'b0;
             h_s4                 <= 4'd0;
+            first_s4             <= 1'b0;
             hi_delta_s4          <= 4'sd0;
             for (i = 0; i < 8; i = i + 1) begin
                 prod_s1[i] <= 16'sd0;
-            end
-            for (i = 0; i < 16; i = i + 1) begin
-                score_acc_lo[i] <= 16'd0;
-                score_acc_hi[i] <= 16'sd0;
             end
         end else begin
             done_o        <= 1'b0;
@@ -258,12 +289,16 @@ module attn_score_dp #(
             v_s0          <= 1'b0;
             v_s0b         <= v_s0;
             h_s0b         <= h_s0;
+            first_s0b     <= first_s0;
             v_s1          <= v_s0b;
             h_s1          <= h_s0b;
+            first_s1      <= first_s0b;
             v_s2          <= v_s1;
             h_s2          <= h_s1;
+            first_s2      <= first_s1;
             v_s3          <= v_s2;
             h_s3          <= h_s2;
+            first_s3      <= first_s2;
 
             // Stage s0 -> s0b: register BRAM mux output before multiplier
             if (v_s0) begin
@@ -294,16 +329,12 @@ module attn_score_dp #(
                 sum8_s3 <= $signed({sum4_a_s2[17], sum4_a_s2}) + $signed({sum4_b_s2[17], sum4_b_s2});
             end
 
-            // Stage 4: split 32-bit accumulate into two 16-bit stages (2x shorter carry chain)
-            v_s4 <= v_s3;
-            h_s4 <= h_s3;
+            // Stage 4: split 32-bit accumulate into two 16-bit stages (distributed RAM write above)
+            v_s4     <= v_s3;
+            h_s4     <= h_s3;
+            first_s4 <= first_s3;
             if (v_s3) begin
-                acc_lo_sum         = {1'b0, score_acc_lo[h_s3]} + {1'b0, sum8_s3[15:0]};
-                score_acc_lo[h_s3] <= acc_lo_sum[15:0];
-                hi_delta_s4        <= $signed({sum8_s3[18], sum8_s3[18:16]}) + $signed({3'd0, acc_lo_sum[16]});
-            end
-            if (v_s4) begin
-                score_acc_hi[h_s4] <= score_acc_hi[h_s4] + {{12{hi_delta_s4[3]}}, hi_delta_s4};
+                hi_delta_s4 <= hi_delta_w;
             end
 
             case (state)
@@ -331,11 +362,7 @@ module attn_score_dp #(
                         kh_base_h    <= 5'd0;
                         kh_q_base    <= 7'd0;
                         cur_q_base   <= 7'd0;
-                        for (i = 0; i < 16; i = i + 1) begin
-                            score_acc_lo[i] <= 16'd0;
-                            score_acc_hi[i] <= 16'sd0;
-                        end
-                        state <= ST_LOAD_Q;
+                        state        <= ST_LOAD_Q;
                     end
                 end
 
@@ -403,6 +430,7 @@ module attn_score_dp #(
                     // Stage 0: issue synchronous Q BRAM read + register K slice
                     v_s0     <= 1'b1;
                     h_s0     <= cur_h;
+                    first_s0 <= (cur_c == 5'd0);
                     qodd_s0  <= q_rd_idx[0];
                     k_val_s0 <= k_rd_val;
                     q_even_q <= q_even[q_rd_idx[6:1]];
@@ -466,10 +494,6 @@ module attn_score_dp #(
                     end else if (wr_in_ready_i) begin
                         if ({1'b0, push_idx} + 3'd1 >= score_row_beats_i) begin
                             wr_in_valid_o <= 1'b0;
-                            for (i = 0; i < 16; i = i + 1) begin
-                                score_acc_lo[i] <= 16'd0;
-                                score_acc_hi[i] <= 16'sd0;
-                            end
                             if (cur_pos + 13'd1 >= block_len_i) begin
                                 state <= ST_WAIT_DMA;
                             end else begin

@@ -71,7 +71,8 @@ module CPU(
         D_READ=11, D_TAG=12, D_CHECK=13, D_ACCESS=14, D_ALIGN=15, D_EXT=16,
         D_RREQ=17, D_RWAIT=18, D_FILL=19, D_WREQ=20, D_WWAIT=21,
         D_CLEAN=22, D_DROP=23, D_ZERO=24, D_NEXT=25, IO_REQ=26, IO_WAIT=27,
-        M_START=28, M_STEP=29, M_END=30, M_SIGN=31;
+        M_START=28, M_STEP=29, M_END=30, M_SIGN=31,
+        M_MUL1=32, M_MUL2=33, M_MUL3=34;
     localparam [6:0]
         LOAD=7'h03, CUSTOM=7'h0b, MISC=7'h0f, OP_IMM=7'h13, AUIPC=7'h17,
         STORE=7'h23, OP=7'h33, LUI=7'h37, BRANCH=7'h63, JALR=7'h67,
@@ -90,9 +91,9 @@ module CPU(
     reg [255:0] iline;
     reg [14:0] itag;
     wire [31:0] boot_word;
-    // Read the sequential successor in RETIRE, with no speculative
-    // external requests. A taken branch retries the read at its target.
-    wire [31:0] fetch_addr = state == RETIRE ? pc4 : pc;
+    // Read the sequential successor in EXEC (pc4 was registered in DECODE)
+    // with no speculative external requests. A taken branch retries at its target.
+    wire [31:0] fetch_addr = state == EXEC ? pc4 : pc;
     BootROM rom(.clk(clk), .addr(fetch_addr), .dout(boot_word));
     // Decode the word in parallel with the cache read so that only
     // a one-hot selection follows either block RAM.
@@ -121,12 +122,12 @@ module CPU(
     wire [8:0] iset = fetch_addr[13:5] ^ {fetch_addr[18:16],fetch_addr[24:19]};
     wire [8:0] iindex = flush_i ? scan : iset;
     always @(posedge clk) begin
-        is_boot <= fetch_addr[31:12] == 0;
-        is_dram <= fetch_addr[31:28] == 4'b0110;
-        iword <= (fetch_addr[31:12] == 0) ? 8'd0 : (8'd1 << fetch_addr[4:2]);
-        // RETIRE prefetches the sequential successor. Keep the result
-        // through a load, multiply or NPU wait until PICK consumes it.
-        if (state == FETCH || state == RETIRE) begin
+        // EXEC prefetches the sequential successor using the already-registered
+        // pc4; keep all fetch metadata intact across RETIRE/D_*/CFU_WAIT/M_*.
+        if (state == FETCH || state == EXEC) begin
+            is_boot <= fetch_addr[31:12] == 0;
+            is_dram <= fetch_addr[31:28] == 4'b0110;
+            iword <= (fetch_addr[31:12] == 0) ? 8'd0 : (8'd1 << fetch_addr[4:2]);
             iline <= ilines[iset];
             itag <= itags[iindex];
         end
@@ -150,14 +151,18 @@ module CPU(
                 .csr_rd_data_o(csr_val));
 
     (* ram_style = "distributed" *) reg [31:0] regs [0:31];
-    wire [31:0] src1 = regs[inst[19:15]];
-    wire [31:0] src2 = regs[inst[24:20]];
     reg wb_en;
     reg [31:0] wb_data;
+    reg [4:0] rd_r;
+    reg [2:0] cbo_func_r;
+    // Exact RAW forwarding from the registered writeback committed on the same
+    // posedge as DECODE. Prevents any combinational loop and handles x0 safely.
+    wire [31:0] src1 = (wb_en && rd_r != 5'd0 && rd_r == inst[19:15]) ? wb_data : regs[inst[19:15]];
+    wire [31:0] src2 = (wb_en && rd_r != 5'd0 && rd_r == inst[24:20]) ? wb_data : regs[inst[24:20]];
     wire init_reg = state == INIT && scan[8:5] == 0;
-    wire [4:0] wr_idx = init_reg ? scan[4:0] : rd;
+    wire [4:0] wr_idx = init_reg ? scan[4:0] : rd_r;
     always @(posedge clk)
-        if (init_reg || (wb_en && rd != 0))
+        if (init_reg || (wb_en && rd_r != 0))
             regs[wr_idx] <= init_reg ? (scan[4:0] == 2 ? 32'd65536 : 32'd0) : wb_data;
 
     wire [31:0] imm_i = {{20{inst[31]}},inst[31:20]};
@@ -195,24 +200,24 @@ module CPU(
         ({32{use_special}} & special) |
         {31'b0, slt || sltu};
 
-    // RV32M uses one partial product or one quotient bit per iteration.
-    // Signs are handled separately, including the signed overflow and
-    // zero-divisor cases. No DSP blocks compete with the NPU.
+    // RV32M divide/remainder (f[2]==1) stays iterative with 0 DSPs.
+    // Multiply (f[2]==0) uses a 3-stage pipelined 4-DSP48E1 multiplier.
     reg [63:0] partial;
     reg [31:0] factor, magnitude;
     reg [4:0] step;
-    reg negate, mul_low_zero, plus_one, plus_high;
-    wire a_neg = a[31] && (f == 1 || f == 2 || f == 4 || f == 6);
-    wire b_neg = b[31] && (f == 1 || f == 4 || f == 6);
-    wire [32:0] product_sum = {1'b0,partial[63:32]} + (partial[0] ? {1'b0,factor} : 33'd0);
-    // Negating a high multiply word requires adding one only when
-    // the low word is zero. Accumulate that test one product bit per
-    // step, then register both carries for parallel 16-bit adders.
-    wire [31:0] selected = (f == 0 || f == 4 || f == 5) ? partial[31:0] : partial[63:32];
-    wire carry_in = negate && (f[2] || mul_low_zero);
+    reg negate, plus_one, plus_high, div_a_neg, div_b_neg, mul_a_neg, mul_b_neg;
+    wire [31:0] selected = f[1] ? partial[63:32] : partial[31:0];
+    wire carry_in = negate;
     wire [31:0] corrected = {magnitude[31:16] + {15'b0,plus_high},
                              magnitude[15:0] + {15'b0,plus_one}};
     wire [32:0] trial = {1'b0,partial[62:31]} - {1'b0,factor};
+
+    (* use_dsp = "yes" *) reg signed [33:0] p_hh, p_hl, p_lh;
+    (* use_dsp = "yes" *) reg [31:0] p_ll;
+    reg signed [33:0] mid_s2;
+    reg [63:0] hl_s2;
+    wire [47:0] mul_hi48 = hl_s2[63:16] + {{14{mid_s2[33]}}, mid_s2};
+    wire [63:0] mul_prod = {mul_hi48, hl_s2[15:0]};
 
     // Isolate the NPU interface from the shared instruction and
     // operand nets. Hold each command from EXEC through completion.
@@ -259,28 +264,35 @@ module CPU(
     (* ram_style = "block" *) reg [19:0] dtags [0:511];
     reg [19:0] dtag;
     reg [255:0] dline, dfill, victim;
+    (* dont_touch = "true" *) reg [3:0] victim_en;
     reg [31:0] victim_addr, read_word, low, high, aligned;
     wire [63:0] load_pair = {high,low};
     reg tag_valid, tag_equal, dirty, word_load;
     wire matched = tag_valid && tag_equal;
-    wire [2:0] cbo_func = inst[22:20];
-    wire dstore = state == D_ACCESS && store;
+    wire [8:0] r_dset = data_set(sum[13:5], sum[22:14]);
+    wire [8:0] r_dindex = (fence_i || data_only) ? scan : r_dset;
+    wire d_retire_rd = state == RETIRE &&
+                       (fence_i || data_only || ((load || store || cbo) && sum[31:29] >= 3));
+    wire dstore_hit = state == D_CHECK && !walk && !cbo && matched && store && (mask[7:4] == 4'd0);
+    wire dstore = (state == D_ACCESS && store) || dstore_hit;
     wire dalloc = state == D_FILL || state == D_ZERO;
     wire dclear = state == INIT || state == D_DROP || state == D_NEXT;
-    wire [8:0] dslot = state == INIT ? scan : dindex;
+    wire [8:0] dslot = (state == INIT) ? scan : (state == RETIRE ? r_dindex : dindex);
+    wire [8:0] dline_addr = (state == RETIRE) ? r_dindex : dindex;
     wire [255:0] write_line = (state == D_FILL) ? dfill :
                              (state == D_ZERO) ? 256'd0 : {8{store_word}};
     integer k;
     always @(posedge clk) begin
-        // Every tag check, including a fence walk, follows D_READ.
-        if (state == D_READ) begin
+        // Overlap D_READ with RETIRE for cacheable accesses and fence walk start;
+        // keep D_READ for split 2nd-half, post-fill retry, and walk steps.
+        if (state == D_READ || d_retire_rd) begin
             dtag <= dtags[dslot];
-            dword <= 8'd1 << addr[4:2];
-            dline <= dlines[dindex];
+            dword <= 8'd1 << (state == RETIRE ? sum[4:2] : addr[4:2]);
+            dline <= dlines[dline_addr];
         end
         for (k=0; k<32; k=k+1)
             if (dalloc || (dstore && addr[4:2] == k[4:2] && mask[k%4]))
-                dlines[dset][k*8+:8] <= write_line[k*8+:8];
+                dlines[dline_addr][k*8+:8] <= write_line[k*8+:8];
         if (dclear || dalloc || dstore || state == D_CLEAN)
             dtags[dslot] <= {!dclear,dstore || state == D_ZERO,addr[31:14]};
     end
@@ -322,18 +334,23 @@ module CPU(
         .m_axi_lite_rresp   (m_axi_lite_rresp)
     );
 
+    wire [31:0] cmp_pc = (state == RETIRE) ? pc4 : pc;
+
     // Datapath registers are written before use. Reset only control state
     // and scrub tags and architectural registers before the first fetch.
     always @(posedge clk) begin
-        if (state == PICK) begin
+        if (state == PICK || state == RETIRE) begin
             inst <= ({32{is_boot}} & boot_word) | line_word(iline,iword);
-            tag_match[0] <= itag[2:0] == pc[16:14];
-            tag_match[1] <= itag[5:3] == pc[19:17];
-            tag_match[2] <= itag[8:6] == pc[22:20];
-            tag_match[3] <= itag[11:9] == pc[25:23];
-            tag_match[4] <= is_dram && itag[14] && itag[13:12] == pc[27:26];
+            tag_match[0] <= itag[2:0] == cmp_pc[16:14];
+            tag_match[1] <= itag[5:3] == cmp_pc[19:17];
+            tag_match[2] <= itag[8:6] == cmp_pc[22:20];
+            tag_match[3] <= itag[11:9] == cmp_pc[25:23];
+            tag_match[4] <= is_dram && itag[14] && itag[13:12] == cmp_pc[27:26];
         end
         if (state == DECODE) begin
+            pc4 <= pc + 4;
+            rd_r <= rd;
+            cbo_func_r <= inst[22:20];
             a <= src1;
             b <= src2;
             lhs <= op == AUIPC || op == BRANCH || op == JAL ? pc : src1;
@@ -363,7 +380,6 @@ module CPU(
             other_wb <= op == AUIPC || op == LUI || (op == SYSTEM && func == 2);
         end
         if (state == EXEC) begin
-            pc4 <= pc + 4;
             sum <= lhs + rhs;
             sub <= lhs - rhs;
             special <= op == LUI ? imm_u : csr_val;
@@ -394,6 +410,10 @@ module CPU(
             mask <= width_mask << sum[1:0];
             payload <= {32'b0,b} << {sum[1:0],3'b0};
             second <= 0;
+            div_a_neg <= a[31] && (f == 4 || f == 6);
+            div_b_neg <= b[31] && (f == 4 || f == 6);
+            mul_a_neg <= a[31] && (f == 1 || f == 2);
+            mul_b_neg <= b[31] && (f == 1);
         end else if ((state == D_ACCESS || (state == IO_WAIT && io_done)) && |mask[7:4]) begin
             addr <= addr + 1;
             mask <= {4'b0,mask[7:4]};
@@ -407,9 +427,12 @@ module CPU(
             tag_valid <= dtag[19];
             tag_equal <= dtag[17:0] == addr[31:14];
             victim_addr <= {dtag[17:0],data_set(dindex,dtag[8:0]),5'b0};
-            victim <= dline;
             read_word <= line_word(dline,dword);
         end
+        if (victim_en[0]) victim[ 63:  0] <= dline[ 63:  0];
+        if (victim_en[1]) victim[127: 64] <= dline[127: 64];
+        if (victim_en[2]) victim[191:128] <= dline[191:128];
+        if (victim_en[3]) victim[255:192] <= dline[255:192];
         if (state == D_ACCESS || state == IO_WAIT) begin
             if (second) high <= state == IO_WAIT ? io_data : read_word;
             else low <= state == IO_WAIT ? io_data : read_word;
@@ -417,24 +440,29 @@ module CPU(
         if (state == D_ALIGN)
             aligned <= load_pair[{1'b0,offset,3'b0}+:32];
         if (state == M_START) begin
-            partial <= {32'd0,a_neg ? -a : a};
-            factor <= b_neg ? -b : b;
-            negate <= f == 6 ? a_neg : (a_neg ^ b_neg) && (f != 4 || b != 0);
-            mul_low_zero <= 1;
+            partial <= {32'd0,div_a_neg ? -a : a};
+            factor <= div_b_neg ? -b : b;
+            negate <= f == 6 ? div_a_neg : (div_a_neg ^ div_b_neg) && (f != 4 || b != 0);
             step <= 0;
         end
         if (state == M_STEP) begin
             step <= step + 1;
-            mul_low_zero <= mul_low_zero && !product_sum[0];
-            if (f[2])
-                partial <= {trial[32] ? partial[62:31] : trial[31:0], partial[30:0], !trial[32]};
-            else
-                partial <= {product_sum,partial[31:1]};
+            partial <= {trial[32] ? partial[62:31] : trial[31:0], partial[30:0], !trial[32]};
         end
         if (state == M_END) begin
             magnitude <= selected ^ {32{negate}};
             plus_one <= carry_in;
             plus_high <= carry_in && selected[15:0] == 0;
+        end
+        if (state == M_MUL1) begin
+            p_hh <= $signed({mul_a_neg, a[31:16]}) * $signed({mul_b_neg, b[31:16]});
+            p_hl <= $signed({mul_a_neg, a[31:16]}) * $signed({1'b0, b[15:0]});
+            p_lh <= $signed({1'b0, a[15:0]}) * $signed({mul_b_neg, b[31:16]});
+            p_ll <= a[15:0] * b[15:0];
+        end
+        if (state == M_MUL2) begin
+            mid_s2 <= p_hl + p_lh;
+            hl_s2  <= {p_hh[31:0], p_ll};
         end
     end
 
@@ -445,6 +473,7 @@ module CPU(
             RETIRE:   wb_data <= retired;
             CFU_WAIT: wb_data <= npu_out;
             M_SIGN:   wb_data <= corrected;
+            M_MUL3:   wb_data <= (f == 0) ? mul_prod[31:0] : mul_prod[63:32];
             D_CHECK:  wb_data <= read_word;
             default: begin
                 case (f)
@@ -468,9 +497,11 @@ module CPU(
             start <= 0;
             wb_en <= 0;
             walk <= 0;
+            victim_en <= 4'b0000;
         end else begin
             start <= 0;
             wb_en <= 0;
+            victim_en <= 4'b0000;
             case (state)
                 INIT, I_CLEAR: begin
                     scan <= scan + 1;
@@ -489,38 +520,51 @@ module CPU(
                 RETIRE: begin
                     pc <= redirect ? {sum[31:2],2'b0} : pc4;
                     wb_en <= alu || other_wb || jump;
-                    if (muldiv) state <= M_START;
+                    if (muldiv) state <= f[2] ? M_START : M_MUL1;
                     else if (custom) begin
                         state <= CFU_WAIT;
                         start <= 1;
                     end else if (fence_i || data_only) begin
                         walk <= 1;
-                        state <= D_READ;
+                        victim_en <= 4'b1111;
+                        state <= D_TAG;
                     end else if (fence_d) state <= I_CLEAR;
-                    else if (load || store || cbo) state <= D_READ;
-                    else state <= redirect ? FETCH : PICK;
+                    else if (load || store || cbo) begin
+                        if (sum[31:29] >= 3) begin
+                            victim_en <= 4'b1111;
+                            state <= D_TAG;
+                        end else state <= cbo ? FETCH : IO_REQ;
+                    end else state <= redirect ? FETCH : DECODE;
                 end
                 CFU_WAIT: if (npu_done) begin
                     wb_en <= 1;
-                    state <= PICK;
+                    state <= DECODE;
+                end
+                M_MUL1: state <= M_MUL2;
+                M_MUL2: state <= M_MUL3;
+                M_MUL3: begin
+                    wb_en <= 1;
+                    state <= DECODE;
                 end
                 M_START: state <= M_STEP;
                 M_STEP: if (&step) state <= M_END;
                 M_END: state <= M_SIGN;
                 M_SIGN: begin
                     wb_en <= 1;
-                    state <= PICK;
+                    state <= DECODE;
                 end
                 IO_REQ: if (io_ready) state <= IO_WAIT;
                 D_READ: begin
-                    if (walk || cacheable) state <= D_TAG;
-                    else state <= cbo ? FETCH : IO_REQ;
+                    if (walk || cacheable) begin
+                        victim_en <= 4'b1111;
+                        state <= D_TAG;
+                    end else state <= cbo ? FETCH : IO_REQ;
                 end
                 D_TAG: state <= D_CHECK;
                 D_CHECK: begin
                     if (walk) state <= dirty ? D_WREQ : D_NEXT;
                     else if (cbo) begin
-                        case (cbo_func)
+                        case (cbo_func_r)
                             0: state <= matched ? D_DROP : FETCH;
                             1: state <= matched && dirty ? D_WREQ : FETCH;
                             2: state <= !matched ? FETCH : dirty ? D_WREQ : D_DROP;
@@ -530,7 +574,10 @@ module CPU(
                     end else if (matched && word_load) begin
                         // The selected word is already in a register.
                         wb_en <= 1;
-                        state <= PICK;
+                        state <= DECODE;
+                    end else if (dstore_hit) begin
+                        // Single-word store hit commits directly in D_CHECK.
+                        state <= DECODE;
                     end else if (matched) state <= D_ACCESS;
                     else state <= dirty ? D_WREQ : D_RREQ;
                 end
@@ -539,8 +586,8 @@ module CPU(
                     if (!dbus_wm_success) state <= D_WREQ;
                     else if (walk) state <= D_NEXT;
                     else if (!cbo) state <= D_RREQ;
-                    else if (cbo_func == 4) state <= D_ZERO;
-                    else state <= cbo_func == 1 ? D_CLEAN : D_DROP;
+                    else if (cbo_func_r == 4) state <= D_ZERO;
+                    else state <= cbo_func_r == 1 ? D_CLEAN : D_DROP;
                 end
                 D_RREQ: if (dbus_rm_rdy) state <= D_RWAIT;
                 D_RWAIT: if (dbus_rm_complete)
@@ -556,12 +603,12 @@ module CPU(
                 end
                 D_ACCESS, IO_WAIT: if (state == D_ACCESS || io_done) begin
                     if (|mask[7:4]) state <= D_READ;
-                    else state <= store ? PICK : D_ALIGN;
+                    else state <= store ? DECODE : D_ALIGN;
                 end
                 D_ALIGN: state <= D_EXT;
                 D_EXT: begin
                     wb_en <= 1;
-                    state <= PICK;
+                    state <= DECODE;
                 end
                 default: state <= INIT;
             endcase

@@ -1,18 +1,19 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// System control & DMA unit (funct3 = 7):
-//   op 0: INFO            -> {16'h4E07, 8'(NVEC), 8'(ACT_KB)} = 32'h4E07_0840
-//   op 1: COUNTER         -> rs1[1:0]: 0=busy, 1=rd_beats, 2=rd_stalls, 3=wr_beats
+// System control & DMA unit (funct3 = 7, NPU v8):
+//   op 0: INFO            -> {16'h4E08, 8'(NVEC), 8'(ACT_KB)} = 32'h4E08_0880
+//   op 1: COUNTER         -> rs1[2:0]: 0=busy, 1=rd_beats, 2=rd_stalls, 3=wr_beats,
+//                                      4=vec_shifts_mag[31:0] (full 32b), 5={24'd0, vec_shift_dirs[7:0]}
 //   op 2: CLEAR_COUNTERS  -> clear all 4 performance counters
-//   op 3: DMA_LOAD        -> copy DDR (rs1) -> act_sram (rs2[15:0]), bytes=rs2[31:16]
-//   op 4: DMA_STORE       -> copy act_sram (rs2[15:0]) -> DDR (rs1), bytes=rs2[31:16]
+//   op 3: DMA_LOAD        -> copy DDR ({rs1[31:4],4'd0}) -> act_sram ({rs1[0],rs2[15:0]}), bytes=rs2[31:16]
+//   op 4: DMA_STORE       -> copy act_sram ({rs1[0],rs2[15:0]}) -> DDR ({rs1[31:4],4'd0}), bytes=rs2[31:16]
 //   op 5: WAIT            -> handled by npu_dispatcher (no-op OK here)
 //////////////////////////////////////////////////////////////////////////////////
 
 module sys_unit #(
     parameter integer NVEC   = 8,
-    parameter integer ACT_KB = 64,
-    parameter integer ACT_AW = 12
+    parameter integer ACT_KB = 128,
+    parameter integer ACT_AW = 13
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -31,6 +32,8 @@ module sys_unit #(
     input  wire [31:0]       cnt_rd_beats_i,
     input  wire [31:0]       cnt_rd_stalls_i,
     input  wire [31:0]       cnt_wr_beats_i,
+    input  wire [31:0]       vec_shifts_i,
+    input  wire [7:0]        vec_shift_dirs_i,
 
     // Read DMA interface
     output reg               rd_cmd_valid_o,
@@ -77,7 +80,7 @@ module sys_unit #(
     localparam [31:0] STATUS_OK   = 32'd0;
     localparam [31:0] STATUS_BAD  = {2'd1, 30'd0};
     localparam [31:0] STATUS_ERR  = {2'd2, 30'd0};
-    localparam [31:0] INFO_WORD   = {16'h4E07, NVEC[7:0], ACT_KB[7:0]};
+    localparam [31:0] INFO_WORD   = {16'h4E08, NVEC[7:0], ACT_KB[7:0]};
     localparam integer ACT_BYTES  = ACT_KB * 1024;
 
     localparam [2:0] ST_IDLE       = 3'd0;
@@ -86,8 +89,14 @@ module sys_unit #(
     localparam [2:0] ST_ST_CMD     = 3'd3;
     localparam [2:0] ST_ST_STREAM  = 3'd4;
     localparam [2:0] ST_ST_WAIT    = 3'd5;
+    localparam [2:0] ST_DMA_CHK    = 3'd6;
+    localparam [2:0] ST_DMA_CHK2   = 3'd7;
 
     reg [2:0]        state;
+    reg              dma_is_store_r;
+    reg              dma_cfg_ok_r;
+    reg [31:0]       dma_rs1_r;
+    reg [31:0]       dma_rs2_r;
     reg [31:0]       ddr_addr_r;
     reg [ACT_AW-1:0] act_idx_r;
     reg [12:0]       beats_rem_r;
@@ -115,24 +124,27 @@ module sys_unit #(
     assign sram_rd_en_o   = st_issue_rd;
     assign sram_rd_addr_o = act_idx_r;
 
-    // Address/size validation helper signals for DMA_LOAD / DMA_STORE
-    wire [15:0] req_act_addr = rs2_i[15:0];
-    wire [15:0] req_bytes    = rs2_i[31:16];
-    wire [16:0] req_end      = {1'b0, req_act_addr} + {1'b0, req_bytes};
-    wire        dma_cfg_ok   = (rs1_i[3:0] == 4'd0) &&
+    // Address/size validation helper signals for DMA_LOAD / DMA_STORE (registered inputs -> 150 MHz clean)
+    wire [16:0] req_act_addr = {dma_rs1_r[0], dma_rs2_r[15:0]};
+    wire [15:0] req_bytes    = dma_rs2_r[31:16];
+    wire [17:0] req_end      = {1'b0, req_act_addr} + {2'b00, req_bytes};
+    wire        dma_cfg_ok   = (dma_rs1_r[3:1] == 3'd0) &&
                                (req_act_addr[3:0] == 4'd0) &&
                                (req_bytes[3:0] == 4'd0) &&
                                (req_bytes != 16'd0) &&
-                               (req_end <= ACT_BYTES[16:0]);
+                               (req_end <= ACT_BYTES[17:0]);
 
     // Counter mux
     reg [31:0] cnt_val;
     always @(*) begin
-        case (rs1_i[1:0])
-            2'd0:    cnt_val = cnt_busy_i;
-            2'd1:    cnt_val = cnt_rd_beats_i;
-            2'd2:    cnt_val = cnt_rd_stalls_i;
-            default: cnt_val = cnt_wr_beats_i;
+        case (rs1_i[2:0])
+            3'd0:    cnt_val = {2'd0, cnt_busy_i[29:0]};
+            3'd1:    cnt_val = {2'd0, cnt_rd_beats_i[29:0]};
+            3'd2:    cnt_val = {2'd0, cnt_rd_stalls_i[29:0]};
+            3'd3:    cnt_val = {2'd0, cnt_wr_beats_i[29:0]};
+            3'd4:    cnt_val = vec_shifts_i;
+            3'd5:    cnt_val = {24'd0, vec_shift_dirs_i};
+            default: cnt_val = {2'd0, cnt_wr_beats_i[29:0]};
         endcase
     end
 
@@ -151,6 +163,10 @@ module sys_unit #(
             sram_wr_en_o         <= 1'b0;
             sram_wr_addr_o       <= {ACT_AW{1'b0}};
             sram_wr_data_o       <= 128'd0;
+            dma_is_store_r       <= 1'b0;
+            dma_cfg_ok_r         <= 1'b0;
+            dma_rs1_r            <= 32'd0;
+            dma_rs2_r            <= 32'd0;
             ddr_addr_r           <= 32'd0;
             act_idx_r            <= {ACT_AW{1'b0}};
             beats_rem_r          <= 13'd0;
@@ -178,7 +194,7 @@ module sys_unit #(
                             end
                             OP_CNT: begin
                                 done_o   <= 1'b1;
-                                result_o <= {2'd0, cnt_val[29:0]};
+                                result_o <= cnt_val;
                             end
                             OP_CLEAR: begin
                                 cnt_clear_o <= 1'b1;
@@ -186,28 +202,16 @@ module sys_unit #(
                                 result_o    <= STATUS_OK;
                             end
                             OP_LOAD: begin
-                                if (!dma_cfg_ok) begin
-                                    done_o   <= 1'b1;
-                                    result_o <= STATUS_BAD;
-                                end else begin
-                                    ddr_addr_r    <= rs1_i;
-                                    act_idx_r     <= req_act_addr[ACT_AW+3:4];
-                                    beats_rem_r   <= {1'b0, req_bytes[15:4]};
-                                    total_beats_r <= {1'b0, req_bytes[15:4]};
-                                    state         <= ST_LD_CMD;
-                                end
+                                dma_is_store_r <= 1'b0;
+                                dma_rs1_r      <= rs1_i;
+                                dma_rs2_r      <= rs2_i;
+                                state          <= ST_DMA_CHK;
                             end
                             OP_STORE: begin
-                                if (!dma_cfg_ok) begin
-                                    done_o   <= 1'b1;
-                                    result_o <= STATUS_BAD;
-                                end else begin
-                                    ddr_addr_r    <= rs1_i;
-                                    act_idx_r     <= req_act_addr[ACT_AW+3:4];
-                                    beats_rem_r   <= {1'b0, req_bytes[15:4]};
-                                    total_beats_r <= {1'b0, req_bytes[15:4]};
-                                    state         <= ST_ST_CMD;
-                                end
+                                dma_is_store_r <= 1'b1;
+                                dma_rs1_r      <= rs1_i;
+                                dma_rs2_r      <= rs2_i;
+                                state          <= ST_DMA_CHK;
                             end
                             OP_WAIT: begin
                                 done_o   <= 1'b1;
@@ -218,6 +222,25 @@ module sys_unit #(
                                 result_o <= STATUS_BAD;
                             end
                         endcase
+                    end
+                end
+
+                ST_DMA_CHK: begin
+                    dma_cfg_ok_r  <= dma_cfg_ok;
+                    ddr_addr_r    <= {dma_rs1_r[31:4], 4'd0};
+                    act_idx_r     <= req_act_addr[ACT_AW+3:4];
+                    beats_rem_r   <= {1'b0, req_bytes[15:4]};
+                    total_beats_r <= {1'b0, req_bytes[15:4]};
+                    state         <= ST_DMA_CHK2;
+                end
+
+                ST_DMA_CHK2: begin
+                    if (!dma_cfg_ok_r) begin
+                        done_o   <= 1'b1;
+                        result_o <= STATUS_BAD;
+                        state    <= ST_IDLE;
+                    end else begin
+                        state <= dma_is_store_r ? ST_ST_CMD : ST_LD_CMD;
                     end
                 end
 

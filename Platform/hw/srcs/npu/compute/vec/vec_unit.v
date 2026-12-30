@@ -1,16 +1,16 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Elementwise / LUT Vector Processing Unit (funct3 = 5, NPU v6 Phase 3).
+// Elementwise / LUT Vector Processing Unit (funct3 = 5, NPU v8).
 //
 // Thin structural wrapper connecting:
-//   - vec_ctrl     : 2-stage registered command validation & sequencer
+//   - vec_ctrl     : 3-stage registered command validation, batched nvec=1..8 loop
 //   - vec_math     : exact sequential isqrt64 + div64_32
-//   - vec_dp       : streaming act_sram + axi_rd_dma datapath with LUT cache
+//   - vec_dp       : streaming act_sram + axi_rd_dma datapath with LUT cache + VEC_EMBED
 //   - requant_pipe : shared 5-cycle bit-exact fixed-point requantizer
 //////////////////////////////////////////////////////////////////////////////////
 
 module vec_unit #(
-    parameter integer ACT_AW = 12
+    parameter integer ACT_AW = 13
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -18,9 +18,13 @@ module vec_unit #(
     // Dispatch interface
     input  wire              start_i,
     input  wire [5:0]        op_i,
+    input  wire [31:0]       rs1_i,
+    input  wire [31:0]       rs2_i,
     input  wire [63:0]       arg0_i,
     input  wire [63:0]       arg1_i,
     input  wire [63:0]       arg2_i,
+    output wire [31:0]       vec_shifts_o,
+    output wire [7:0]        vec_shift_dirs_o,
     output wire              done_o,
     output wire [31:0]       result_o,
 
@@ -51,7 +55,7 @@ module vec_unit #(
     wire               dp_start, dp_done, dp_err;
     wire [29:0]        dp_val;
     wire [2:0]         cfg_op;
-    wire [15:0]        cfg_act0, cfg_act1, cfg_act2, cfg_tmp_act;
+    wire [16:0]        cfg_act0, cfg_act1, cfg_act2, cfg_tmp_act;
     wire [12:0]        cfg_size;
     wire [7:0]         cfg_head_size;
     wire               cfg_flag;
@@ -94,9 +98,13 @@ module vec_unit #(
         .rst_n              (rst_n),
         .start_i            (start_i),
         .op_i               (op_i),
+        .rs1_i              (rs1_i),
+        .rs2_i              (rs2_i),
         .arg0_i             (arg0_i),
         .arg1_i             (arg1_i),
         .arg2_i             (arg2_i),
+        .vec_shifts_o       (vec_shifts_o),
+        .vec_shift_dirs_o   (vec_shift_dirs_o),
         .done_o             (done_o),
         .result_o           (result_o),
         .chk_div_start_o    (chk_div_start),

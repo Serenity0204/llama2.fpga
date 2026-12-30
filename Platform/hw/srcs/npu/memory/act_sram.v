@@ -1,12 +1,12 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// 64 KiB (4096 x 128-bit) simple dual-port activation SRAM with 16-bit byte enables.
+// 128 KiB (8192 x 128-bit) simple dual-port activation SRAM with 16-bit byte enables.
 //
-// Inferred as Block RAM (16 x RAMB36E1 on Artix-7). Read latency is 1 cycle.
+// Inferred as Block RAM (32 x RAMB36E1 on Artix-7). Read latency is 1 cycle.
 //////////////////////////////////////////////////////////////////////////////////
 
 module act_sram #(
-    parameter integer AW = 12
+    parameter integer AW = 13
 ) (
     input  wire            clk,
 
