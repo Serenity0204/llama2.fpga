@@ -14,7 +14,6 @@ namespace
     constexpr uint32_t ARG_0 = 0u;
     constexpr uint32_t ARG_1 = 1u;
     constexpr uint32_t ARG_2 = 2u;
-    constexpr uint32_t ARG_3 = 3u;
 
     constexpr uint32_t RUN_BASE = 64u;
     constexpr uint32_t ASYNC_BIT = 32u; // funct7[5] = 1 for non-blocking enqueue
@@ -36,12 +35,8 @@ namespace
     constexpr uint32_t VEC_ROPE = RUN_BASE + 1u;
     constexpr uint32_t VEC_SWIGLU8 = RUN_BASE + 2u;
     constexpr uint32_t VEC_SWIGLU16_DYN = RUN_BASE + 3u;
-    constexpr uint32_t VEC_RES_ADD32 = RUN_BASE + 4u;
-    constexpr uint32_t VEC_REQUANT = RUN_BASE + 5u;
     constexpr uint32_t VEC_EMBED = RUN_BASE + 6u;
 
-    constexpr uint32_t ATTN_SCORES = RUN_BASE + 0u;
-    constexpr uint32_t ATTN_VALUES = RUN_BASE + 1u;
     constexpr uint32_t ATTN_FLASH = RUN_BASE + 2u;
     constexpr uint32_t ATTN_FLASH_MQ = RUN_BASE + 3u;
 
@@ -88,13 +83,9 @@ namespace
         {
             CustomInsn::exec<UNIT_SYS, ARG_1>(lo, hi);
         }
-        else if (idx == 2u)
-        {
-            CustomInsn::exec<UNIT_SYS, ARG_2>(lo, hi);
-        }
         else
         {
-            CustomInsn::exec<UNIT_SYS, ARG_3>(lo, hi);
+            CustomInsn::exec<UNIT_SYS, ARG_2>(lo, hi);
         }
     }
 
@@ -212,34 +203,6 @@ namespace
     }
 
     template <uint32_t Funct7>
-    uint32_t dispatchVecResAdd32(const NPUDriver::VecResAdd32Cmd& cmd)
-    {
-        const uint64_t arg0 = static_cast<uint64_t>(cmd.x32Act & 0xFFFFu) |
-                              (static_cast<uint64_t>(cmd.deltaAct & 0xFFFFu) << 16u) |
-                              (static_cast<uint64_t>(static_cast<uint16_t>(cmd.size)) << 32u) |
-                              (cmd.deltaFromDdr ? (uint64_t{1} << 48u) : 0ull);
-        const uint64_t arg1 = static_cast<uint64_t>(addrToU32(cmd.deltaDdr)) |
-                              (static_cast<uint64_t>(static_cast<uint32_t>(cmd.shiftK)) << 32u);
-        writeArg64(0u, arg0);
-        writeArg64(1u, arg1);
-        return CustomInsn::exec<UNIT_VEC, Funct7>(
-            packVecRs1(cmd.stride0, cmd.stride1),
-            packVecRs2(cmd.numVecs, cmd.x32Act, cmd.deltaAct, 0u, 0u, cmd.ddrStride));
-    }
-
-    template <uint32_t Funct7>
-    uint32_t dispatchVecRequant(const NPUDriver::VecRequantCmd& cmd)
-    {
-        const uint64_t arg0 = static_cast<uint64_t>(cmd.in32Act & 0xFFFFu) |
-                              (static_cast<uint64_t>(cmd.out8Act & 0xFFFFu) << 16u) |
-                              (static_cast<uint64_t>(static_cast<uint16_t>(cmd.size)) << 32u);
-        writeArg64(0u, arg0);
-        writeArg64(2u, packRequant(cmd.rq));
-        return CustomInsn::exec<UNIT_VEC, Funct7>(packVecRs1(cmd.stride0, cmd.stride1),
-                                                  packVecRs2(cmd.numVecs, cmd.in32Act, cmd.out8Act, 0u, 0u, 0u));
-    }
-
-    template <uint32_t Funct7>
     uint32_t dispatchVecEmbed(const NPUDriver::VecEmbedCmd& cmd)
     {
         const uint64_t arg0 = static_cast<uint64_t>(cmd.outAct & 0xFFFFu) |
@@ -275,8 +238,9 @@ namespace
     {
         const uint32_t nqM1 = static_cast<uint32_t>(cmd.numQueries - 1);
         const uint64_t arg0 = packAttnArg0(cmd.qAct, cmd.blockLen, cmd.kvMul, cmd.numHeads, cmd.headSize);
-        const uint32_t arg1Lo = (cmd.outAct & 0xFFFFu) | (cmd.firstBlock ? (1u << 16u) : 0u) |
-                                (cmd.lastBlock ? (1u << 17u) : 0u) |
+        // outAct is 16B-aligned; pack {causalTail, nqM1[2:0]} into arg1[3:0].
+        const uint32_t arg1Lo = (cmd.outAct & 0xFFF0u) | (nqM1 & 0x7u) | (cmd.causalTail ? (1u << 3u) : 0u) |
+                                (cmd.firstBlock ? (1u << 16u) : 0u) | (cmd.lastBlock ? (1u << 17u) : 0u) |
                                 ((static_cast<uint32_t>(cmd.scoreRq.s) & 0x3Fu) << 18u) |
                                 ((static_cast<uint32_t>(cmd.attendRq.s) & 0x3Fu) << 24u) |
                                 (((cmd.qAct >> 16u) & 1u) << 30u) | (((cmd.outAct >> 16u) & 1u) << 31u);
@@ -284,21 +248,10 @@ namespace
                               (static_cast<uint64_t>(addrToU32(cmd.expLutDdr)) << 32u);
         const uint64_t arg2 = static_cast<uint64_t>(static_cast<uint32_t>(cmd.scoreRq.m)) |
                               (static_cast<uint64_t>(static_cast<uint32_t>(cmd.attendRq.m)) << 32u);
-        const uint64_t arg3 = static_cast<uint64_t>(nqM1 & 0x7u) |
-                              (cmd.causalTail ? (1ull << 3u) : 0ull) |
-                              (cmd.pagedMode ? (1ull << 4u) : 0ull) |
-                              (static_cast<uint64_t>(cmd.pageLenCode & 0x3u) << 5u) |
-                              (cmd.useTreeMask ? (1ull << 7u) : 0ull) |
-                              (static_cast<uint64_t>(cmd.treeMask28 & 0x0FFFFFFFu) << 8u) |
-                              (cmd.pagedMode ? (static_cast<uint64_t>((cmd.kPtabAct >> 16u) & 1u) << 36u) : 0ull) |
-                              (cmd.pagedMode ? (static_cast<uint64_t>((cmd.vPtabAct >> 16u) & 1u) << 37u) : 0ull);
         writeArg64(0u, arg0);
         writeArg64(1u, arg1);
         writeArg64(2u, arg2);
-        writeArg64(3u, arg3);
-        const uint32_t rs1 = cmd.pagedMode ? (cmd.kPtabAct & 0xFFFFu) : addrToU32(cmd.keysDdr);
-        const uint32_t rs2 = cmd.pagedMode ? (cmd.vPtabAct & 0xFFFFu) : addrToU32(cmd.valuesDdr);
-        return CustomInsn::exec<UNIT_ATTN, Funct7>(rs1, rs2);
+        return CustomInsn::exec<UNIT_ATTN, Funct7>(addrToU32(cmd.keysDdr), addrToU32(cmd.valuesDdr));
     }
 
 } // namespace
@@ -329,16 +282,6 @@ void NPUDriver::packRes32Shifts(const int* shifts, int n, uint32_t& magsOut, uin
     }
     magsOut = mags;
     dirsOut = dirs;
-}
-
-uint32_t NPUDriver::setTreeMaskBit(uint32_t mask, int q, int kLocal, bool allow)
-{
-    if (q < 1 || q > 7 || kLocal < 0 || kLocal >= q)
-    {
-        return mask;
-    }
-    const uint32_t bit = static_cast<uint32_t>((q * (q - 1)) / 2 + kLocal);
-    return allow ? (mask | (1u << bit)) : (mask & ~(1u << bit));
 }
 
 uint32_t NPUDriver::queryInfo()
@@ -484,26 +427,6 @@ NPUResult NPUDriver::vecSwiglu16DynAsync(const VecSwiglu16DynCmd& cmd)
     return decodeResult(dispatchVecSwiglu16Dyn<VEC_SWIGLU16_DYN | ASYNC_BIT>(cmd));
 }
 
-NPUResult NPUDriver::vecResAdd32(const VecResAdd32Cmd& cmd)
-{
-    return decodeResult(dispatchVecResAdd32<VEC_RES_ADD32>(cmd));
-}
-
-NPUResult NPUDriver::vecResAdd32Async(const VecResAdd32Cmd& cmd)
-{
-    return decodeResult(dispatchVecResAdd32<VEC_RES_ADD32 | ASYNC_BIT>(cmd));
-}
-
-NPUResult NPUDriver::vecRequant(const VecRequantCmd& cmd)
-{
-    return decodeResult(dispatchVecRequant<VEC_REQUANT>(cmd));
-}
-
-NPUResult NPUDriver::vecRequantAsync(const VecRequantCmd& cmd)
-{
-    return decodeResult(dispatchVecRequant<VEC_REQUANT | ASYNC_BIT>(cmd));
-}
-
 NPUResult NPUDriver::vecEmbed(const VecEmbedCmd& cmd)
 {
     return decodeResult(dispatchVecEmbed<VEC_EMBED>(cmd));
@@ -512,24 +435,6 @@ NPUResult NPUDriver::vecEmbed(const VecEmbedCmd& cmd)
 NPUResult NPUDriver::vecEmbedAsync(const VecEmbedCmd& cmd)
 {
     return decodeResult(dispatchVecEmbed<VEC_EMBED | ASYNC_BIT>(cmd));
-}
-
-NPUResult NPUDriver::attnScores(const AttnScoresCmd& cmd)
-{
-    const uint64_t arg0 = packAttnArg0(cmd.qAct, cmd.blockLen, cmd.kvMul, cmd.numHeads, cmd.headSize);
-    CustomInsn::exec<UNIT_SYS, ARG_0>(static_cast<uint32_t>(arg0), static_cast<uint32_t>(arg0 >> 32u));
-    CustomInsn::exec<UNIT_SYS, ARG_1>(((cmd.qAct >> 16u) & 1u) << 30u, 0u);
-    return decodeResult(CustomInsn::exec<UNIT_ATTN, ATTN_SCORES>(addrToU32(cmd.keysDdr), addrToU32(cmd.scoresDdr)));
-}
-
-NPUResult NPUDriver::attnValues(const AttnValuesCmd& cmd)
-{
-    const uint64_t arg0 = packAttnArg0(cmd.probsAct, cmd.blockLen, cmd.kvMul, cmd.numHeads, cmd.headSize);
-    const uint32_t arg1Lo =
-        (cmd.accAct & 0xFFFFu) | (((cmd.probsAct >> 16u) & 1u) << 30u) | (((cmd.accAct >> 16u) & 1u) << 31u);
-    CustomInsn::exec<UNIT_SYS, ARG_0>(static_cast<uint32_t>(arg0), static_cast<uint32_t>(arg0 >> 32u));
-    CustomInsn::exec<UNIT_SYS, ARG_1>(arg1Lo, 0u);
-    return decodeResult(CustomInsn::exec<UNIT_ATTN, ATTN_VALUES>(addrToU32(cmd.valuesDdr), cmd.accumulate ? 1u : 0u));
 }
 
 NPUResult NPUDriver::attnFlash(const AttnFlashCmd& cmd)
@@ -544,7 +449,7 @@ NPUResult NPUDriver::attnFlashAsync(const AttnFlashCmd& cmd)
 
 NPUResult NPUDriver::attnFlashMq(const AttnFlashMqCmd& cmd)
 {
-    if (cmd.numQueries < 1 || cmd.numQueries > 8)
+    if (cmd.numQueries < 1 || cmd.numQueries > 8 || (cmd.lastBlock && (cmd.outAct & 0xFu) != 0u))
     {
         return {NPUStatus::BadConfig, 0u};
     }
@@ -553,7 +458,7 @@ NPUResult NPUDriver::attnFlashMq(const AttnFlashMqCmd& cmd)
 
 NPUResult NPUDriver::attnFlashMqAsync(const AttnFlashMqCmd& cmd)
 {
-    if (cmd.numQueries < 1 || cmd.numQueries > 8)
+    if (cmd.numQueries < 1 || cmd.numQueries > 8 || (cmd.lastBlock && (cmd.outAct & 0xFu) != 0u))
     {
         return {NPUStatus::BadConfig, 0u};
     }

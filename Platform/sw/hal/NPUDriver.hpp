@@ -53,29 +53,6 @@ public:
         uint8_t res32ShiftDirs; // EPI_RES32 per-vec shift dir (0=left, 1=right rounded)
     };
 
-    struct AttnScoresCmd
-    {
-        uint32_t qAct;
-        const int8_t* keysDdr;
-        int32_t* scoresDdr;
-        int blockLen;
-        int numHeads;
-        int kvMul;
-        int headSize;
-    };
-
-    struct AttnValuesCmd
-    {
-        uint32_t probsAct;
-        uint32_t accAct;
-        const int8_t* valuesDdr;
-        int blockLen;
-        int numHeads;
-        int kvMul;
-        int headSize;
-        bool accumulate;
-    };
-
     struct AttnFlashCmd
     {
         uint32_t qAct;
@@ -97,10 +74,8 @@ public:
     {
         uint32_t qAct;
         uint32_t outAct;
-        const int8_t* keysDdr;   // pagedMode == false
-        const int8_t* valuesDdr; // pagedMode == false
-        uint32_t kPtabAct;       // pagedMode == true (17-bit act_sram byte offset)
-        uint32_t vPtabAct;       // pagedMode == true (17-bit act_sram byte offset)
+        const int8_t* keysDdr;
+        const int8_t* valuesDdr;
         const int32_t* expLutDdr;
         int blockLen;
         int numHeads;
@@ -108,10 +83,6 @@ public:
         int headSize;
         int numQueries; // 1..8
         bool causalTail;
-        bool pagedMode;
-        uint8_t pageLenCode; // 0=16, 1=32, 2=64
-        bool useTreeMask;
-        uint32_t treeMask28; // strict-lower-triangle bit q*(q-1)/2 + k_local
         bool firstBlock;
         bool lastBlock;
         Requant scoreRq;
@@ -174,31 +145,6 @@ public:
         uint32_t stride2;
     };
 
-    struct VecResAdd32Cmd
-    {
-        uint32_t x32Act;
-        uint32_t deltaAct;
-        int size;
-        bool deltaFromDdr;
-        const int32_t* deltaDdr;
-        int32_t shiftK;
-        int numVecs;
-        uint32_t stride0;
-        uint32_t stride1;
-        uint32_t ddrStride;
-    };
-
-    struct VecRequantCmd
-    {
-        uint32_t in32Act;
-        uint32_t out8Act;
-        int size;
-        Requant rq;
-        int numVecs;
-        uint32_t stride0;
-        uint32_t stride1;
-    };
-
     struct VecEmbedCmd
     {
         uint32_t outAct;
@@ -210,7 +156,6 @@ public:
 
     static int32_t decodeSigned30(uint32_t val);
     static void packRes32Shifts(const int* shifts, int n, uint32_t& magsOut, uint8_t& dirsOut);
-    static uint32_t setTreeMaskBit(uint32_t mask, int q, int kLocal, bool allow);
 
     static bool isPresent();
     static int maxVectors();
@@ -238,14 +183,8 @@ public:
     static NPUResult vecSwiglu8Async(const VecSwiglu8Cmd& cmd);
     static NPUResult vecSwiglu16Dyn(const VecSwiglu16DynCmd& cmd);
     static NPUResult vecSwiglu16DynAsync(const VecSwiglu16DynCmd& cmd);
-    static NPUResult vecResAdd32(const VecResAdd32Cmd& cmd);
-    static NPUResult vecResAdd32Async(const VecResAdd32Cmd& cmd);
-    static NPUResult vecRequant(const VecRequantCmd& cmd);
-    static NPUResult vecRequantAsync(const VecRequantCmd& cmd);
     static NPUResult vecEmbed(const VecEmbedCmd& cmd);
     static NPUResult vecEmbedAsync(const VecEmbedCmd& cmd);
-    static NPUResult attnScores(const AttnScoresCmd& cmd);
-    static NPUResult attnValues(const AttnValuesCmd& cmd);
     static NPUResult attnFlash(const AttnFlashCmd& cmd);
     static NPUResult attnFlashAsync(const AttnFlashCmd& cmd);
     static NPUResult attnFlashMq(const AttnFlashMqCmd& cmd);

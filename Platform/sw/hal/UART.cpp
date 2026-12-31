@@ -4,6 +4,7 @@
 extern "C"
 {
     void uart_putc(char c);
+    int uart_try_putc(char c);
     char uart_getc(void);
 }
 #else
@@ -19,6 +20,16 @@ namespace UART
         uart_putc(c);
 #else
         putchar(static_cast<unsigned char>(c));
+#endif
+    }
+
+    bool tryPutChar(char c)
+    {
+#if defined(__riscv)
+        return uart_try_putc(c) != 0;
+#else
+        putchar(static_cast<unsigned char>(c));
+        return true;
 #endif
     }
 

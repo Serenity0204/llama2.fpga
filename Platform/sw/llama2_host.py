@@ -3,7 +3,7 @@
 The board shares one UART between the menu console and Llama2. Protocol lines are
 prefixed with FRAME (see Platform/sw/console/LLMConsole.cpp):
   board -> host: READY <mode> <vocab> <context> <clock_hz> [<bos> <eos>] |
-                 T <token> (sent after generation) |
+                 T <token> (streamed during generation) |
                  P <name> <value> (backend, forward count and per-op cycles) |
                  DONE <count> <ttft_cycles> <decode_cycles> | ERR <reason>
   host -> board: G <count> <token>... | X
@@ -495,8 +495,16 @@ class Session:
             token = int(body)
             if not 0 <= token < self.tokenizer.vocab_size():
                 raise ValueError("FPGA sent an invalid token ID")
+            if self.generation.count == 0:
+                if self.chat_template == "none":
+                    self.text("\n" + self.generation.prompt)
+                else:
+                    self.text(f"\nPrompt: {self.generation.prompt}\n\n")
             self.generation.count += 1
-            self.generation.text += self.generation.decoder.push(token)
+            piece = self.generation.decoder.push(token)
+            self.generation.text += piece
+            if piece:
+                self.text(printable(piece))
         elif command == "P" and self.generation:
             name, _, value = body.partition(" ")
             self.generation.profile[name] = value
@@ -546,21 +554,19 @@ class Session:
             kind = "story prompt" if self.chat_template == "none" else "prompt"
             self.text(f"Enter a {kind} or /exit to return to the menu.\nprompt> ")
 
-    def typewrite(self, text):
-        for char in printable(text):
-            self.text(char)
-            self.sleep(self.typewriter_delay)
-
     def finish(self, count, ttft_cycles, decode_cycles):
         generation = self.generation
         if count != generation.count or min(ttft_cycles, decode_cycles) < 0:
             raise ValueError("FPGA sent invalid generation statistics")
-        self.text("\n")
-        generated = generation.text + generation.decoder.finish()
-        if self.chat_template == "none":
-            self.typewrite(generation.prompt + generated)
+        if count == 0:
+            if self.chat_template == "none":
+                self.text("\n" + generation.prompt)
+            else:
+                self.text(f"\nPrompt: {generation.prompt}\n\n")
         else:
-            self.typewrite(f"Prompt: {generation.prompt}\n\n{generated}")
+            tail = generation.decoder.finish()
+            if tail:
+                self.text(printable(tail))
         self.text("\n\n" + format_stats(count, ttft_cycles, decode_cycles, self.clock_hz) + "\n")
         if self.show_profile and generation.profile:
             self.text(format_profile(generation.profile) + "\n")

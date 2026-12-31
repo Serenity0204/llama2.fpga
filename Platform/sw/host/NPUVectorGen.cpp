@@ -57,11 +57,7 @@ namespace
     constexpr uint32_t kVecRope = 64u + 1u;
     constexpr uint32_t kVecSwiglu8 = 64u + 2u;
     constexpr uint32_t kVecSwiglu16Dyn = 64u + 3u;
-    constexpr uint32_t kVecResAdd32 = 64u + 4u;
-    constexpr uint32_t kVecRequant = 64u + 5u;
     constexpr uint32_t kVecEmbed = 64u + 6u;
-    constexpr uint32_t kAttnScores = 64u + 0u;
-    constexpr uint32_t kAttnValues = 64u + 1u;
     constexpr uint32_t kAttnFlash = 64u + 2u;
     constexpr uint32_t kAttnFlashMq = 64u + 3u;
 
@@ -756,152 +752,6 @@ namespace
         }
     }
 
-    void runAttnScoresTest(SimBuilder& sb, const std::string& name, int numHeads, int kvMul, int headSize, int blockLen,
-                           Rng& rng, bool crossK4K = false, bool crossS4K = false, bool extremeVals = false,
-                           bool perf = false)
-    {
-        sb.label(name);
-        const int numKvHeads = numHeads / kvMul;
-        const int dim = numHeads * headSize;
-        const int kvDim = numKvHeads * headSize;
-        const int scoreRowInts = ((numHeads + 3) / 4) * 4;
-
-        // Generate Q [dim], K [blockLen][kvDim], V [blockLen][kvDim]
-        std::vector<int8_t> q(static_cast<size_t>(dim));
-        std::vector<int8_t> keys(static_cast<size_t>(blockLen * kvDim));
-        std::vector<int8_t> values(static_cast<size_t>(blockLen * kvDim), 0);
-        for (int i = 0; i < dim; ++i)
-        {
-            q[static_cast<size_t>(i)] = extremeVals ? static_cast<int8_t>((i & 1) ? -128 : 127) : rng.nextI8();
-        }
-        for (int i = 0; i < blockLen * kvDim; ++i)
-        {
-            keys[static_cast<size_t>(i)] = extremeVals ? static_cast<int8_t>((i & 2) ? -128 : 127) : rng.nextI8();
-        }
-
-        KVCache kvCache;
-        kvCache.init(1, blockLen, kvDim);
-        MatrixView<const int8_t> kMat(keys.data(), static_cast<size_t>(blockLen), static_cast<size_t>(kvDim),
-                                      static_cast<size_t>(kvDim));
-        MatrixView<const int8_t> vMat(values.data(), static_cast<size_t>(blockLen), static_cast<size_t>(kvDim),
-                                      static_cast<size_t>(kvDim));
-        kvCache.appendBatch(0, 0, kMat, vMat);
-
-        const uint32_t scoresBytes = static_cast<uint32_t>(blockLen * scoreRowInts * 4);
-        std::vector<uint8_t> expScores(scoresBytes, 0u);
-        for (int t = 0; t < blockLen; ++t)
-        {
-            for (int h = 0; h < numHeads; ++h)
-            {
-                const int qOff = h * headSize;
-                const int kOff = (h / kvMul) * headSize;
-                const Span<const int8_t> qHead(q.data() + qOff, static_cast<size_t>(headSize));
-                const Span<const int8_t> kHead = kvCache.keys(0)[static_cast<size_t>(t)].subspan(
-                    static_cast<size_t>(kOff), static_cast<size_t>(headSize));
-                int32_t sum = 0;
-                for (int d = 0; d < headSize; ++d)
-                {
-                    sum += static_cast<int32_t>(qHead[static_cast<size_t>(d)]) *
-                           static_cast<int32_t>(kHead[static_cast<size_t>(d)]);
-                }
-                memcpy(&expScores[static_cast<size_t>(t * scoreRowInts + h) * 4u], &sum, 4u);
-            }
-            // Padding entries h >= numHeads must be zero (already 0 from vector init)
-        }
-
-        const uint32_t qAct = 0x0100u;
-        sb.loadBytesToAct(qAct, reinterpret_cast<const uint8_t*>(q.data()), static_cast<uint32_t>(dim));
-
-        const uint32_t kSize = static_cast<uint32_t>(keys.size());
-        const uint32_t keysDdr = crossK4K ? sb.allocCrossing4K(kSize, 0x20u) : sb.alloc(kSize);
-        sb.writeDdr(keysDdr, keys.data(), kSize);
-
-        const uint32_t scoresDdr = crossS4K ? sb.allocCrossing4K(scoresBytes, 0x10u) : sb.alloc(scoresBytes);
-
-        const uint64_t arg0 = (static_cast<uint64_t>(headSize) << 48) | (static_cast<uint64_t>(numHeads) << 40) |
-                              (static_cast<uint64_t>(kvMul) << 32) | (static_cast<uint64_t>(blockLen) << 16) |
-                              static_cast<uint64_t>(qAct);
-        sb.writeArg(kF3Attn, 0u, arg0);
-        sb.cmd(kF3Attn, kAttnScores, keysDdr, scoresDdr, kStatusOk, perf);
-        sb.checkDdr(scoresDdr, expScores.data(), scoresBytes);
-    }
-
-    void runAttnValuesTest(SimBuilder& sb, const std::string& name, int numHeads, int kvMul, int headSize,
-                           const std::vector<int>& chunkLens, Rng& rng, bool crossV4K = false, bool perf = false)
-    {
-        sb.label(name);
-        const int numKvHeads = numHeads / kvMul;
-        const int dim = numHeads * headSize;
-        const int kvDim = numKvHeads * headSize;
-        const int scoreRowInts = ((numHeads + 3) / 4) * 4;
-
-        int totalLen = 0;
-        for (int cl : chunkLens) totalLen += cl;
-
-        std::vector<int8_t> values(static_cast<size_t>(totalLen * kvDim));
-        std::vector<int32_t> probs(static_cast<size_t>(totalLen * scoreRowInts), 0);
-        for (size_t i = 0; i < values.size(); ++i)
-        {
-            values[i] = rng.nextI8();
-        }
-        // Realistic Q15 probability weights (0..32767) plus occasional negative values to test full signed 32x8
-        for (int t = 0; t < totalLen; ++t)
-        {
-            for (int h = 0; h < numHeads; ++h)
-            {
-                probs[static_cast<size_t>(t * scoreRowInts + h)] = rng.range(0, 32767);
-            }
-        }
-
-        // Golden single-shot accumulation matching Attention::decodeCpu
-        std::vector<int32_t> accRef(static_cast<size_t>(dim), 0);
-        for (int h = 0; h < numHeads; ++h)
-        {
-            const int outOff = h * headSize;
-            const int vOff = (h / kvMul) * headSize;
-            for (int t = 0; t < totalLen; ++t)
-            {
-                const int32_t prob = probs[static_cast<size_t>(t * scoreRowInts + h)];
-                for (int d = 0; d < headSize; ++d)
-                {
-                    accRef[static_cast<size_t>(outOff + d)] +=
-                        prob * static_cast<int32_t>(values[static_cast<size_t>(t * kvDim + vOff + d)]);
-                }
-            }
-        }
-
-        // Put probs in act_sram at 0x0200, acc at 0x4000
-        const uint32_t probsAct = 0x0200u;
-        const uint32_t accAct = 0x4000u;
-
-        int pos = 0;
-        for (size_t ci = 0; ci < chunkLens.size(); ++ci)
-        {
-            const int cl = chunkLens[ci];
-            const bool accumulate = (ci > 0u);
-            const uint32_t pBytes = static_cast<uint32_t>(cl * scoreRowInts * 4);
-            const uint32_t vBytes = static_cast<uint32_t>(cl * kvDim);
-
-            sb.loadBytesToAct(probsAct, reinterpret_cast<const uint8_t*>(&probs[static_cast<size_t>(pos * scoreRowInts)]),
-                              pBytes);
-
-            const uint32_t vDdr = (crossV4K && ci == 0u) ? sb.allocCrossing4K(vBytes, 0x20u) : sb.alloc(vBytes);
-            sb.writeDdr(vDdr, &values[static_cast<size_t>(pos * kvDim)], vBytes);
-
-            const uint64_t arg0 = (static_cast<uint64_t>(headSize) << 48) | (static_cast<uint64_t>(numHeads) << 40) |
-                                  (static_cast<uint64_t>(kvMul) << 32) | (static_cast<uint64_t>(cl) << 16) |
-                                  static_cast<uint64_t>(probsAct);
-            const uint64_t arg1 = static_cast<uint64_t>(accAct);
-            sb.writeArg(kF3Attn, 0u, arg0);
-            sb.writeArg(kF3Attn, 1u, arg1);
-            sb.cmd(kF3Attn, kAttnValues, vDdr, accumulate ? 1u : 0u, kStatusOk, perf && (ci + 1u == chunkLens.size()));
-            pos += cl;
-        }
-
-        // Verify full int32 accumulator bit-exact against single-shot reference
-        sb.verifyActBytes(accAct, reinterpret_cast<const uint8_t*>(accRef.data()), static_cast<uint32_t>(dim * 4));
-    }
-
     void buildSysTests(SimBuilder& sb, Rng& rng)
     {
         sb.label("sys_scalar_and_info");
@@ -1308,47 +1158,9 @@ namespace
         }
     }
 
-    void buildAttnTests(SimBuilder& sb, Rng& rng)
+    void buildAttnTests(SimBuilder& sb, Rng& /*rng*/)
     {
-        // --- ATTN_SCORES ---
-        // stories260K GQA: numHeads=8, kvMul=2, headSize=8, kvDim=32
-        const int len260k[4] = {1, 5, 17, 33};
-        for (int i = 0; i < 4; ++i)
-        {
-            char nm[64];
-            snprintf(nm, sizeof(nm), "attn_sc_260K_len%d", len260k[i]);
-            runAttnScoresTest(sb, nm, 8, 2, 8, len260k[i], rng, i == 3, i == 2, false, i == 3);
-        }
-        // stories15M MHA: numHeads=6, kvMul=1, headSize=48, kvDim=288 (verifies padding zeros!)
-        const int len15m[3] = {1, 7, 16};
-        for (int i = 0; i < 3; ++i)
-        {
-            char nm[64];
-            snprintf(nm, sizeof(nm), "attn_sc_15M_len%d", len15m[i]);
-            runAttnScoresTest(sb, nm, 6, 1, 48, len15m[i], rng, i == 2, i == 1, false, i == 2);
-        }
-        // stories42M MHA: numHeads=8, kvMul=1, headSize=64, kvDim=512
-        runAttnScoresTest(sb, "attn_sc_42M_len1", 8, 1, 64, 1, rng);
-        runAttnScoresTest(sb, "attn_sc_42M_len8", 8, 1, 64, 8, rng, true, true, false, true);
-        // stories110M MHA: numHeads=12, kvMul=1, headSize=64, kvDim=768
-        runAttnScoresTest(sb, "attn_sc_110M_len4", 12, 1, 64, 4, rng, false, false, false, true);
-        // headSize=16, kvMul=4, numHeads=8
-        runAttnScoresTest(sb, "attn_sc_h16_gqa4_len9", 8, 4, 16, 9, rng, false, false, true);
-        // headSize=128, kvMul=1, numHeads=4
-        runAttnScoresTest(sb, "attn_sc_h128_nh4_len6", 4, 1, 128, 6, rng, true, false, true);
-
-        // --- ATTN_VALUES (accumulate=0 AND multi-chunk accumulate=1!) ---
-        runAttnValuesTest(sb, "attn_vl_260K_single_len17", 8, 2, 8, {17}, rng, true, true);
-        runAttnValuesTest(sb, "attn_vl_260K_split_9_8", 8, 2, 8, {9, 8}, rng);
-        runAttnValuesTest(sb, "attn_vl_15M_single_len16", 6, 1, 48, {16}, rng, false, true);
-        runAttnValuesTest(sb, "attn_vl_15M_split_5_6_5", 6, 1, 48, {5, 6, 5}, rng);
-        runAttnValuesTest(sb, "attn_vl_42M_len8", 8, 1, 64, {8}, rng, true, true);
-        runAttnValuesTest(sb, "attn_vl_42M_split_3_5", 8, 1, 64, {3, 5}, rng);
-        runAttnValuesTest(sb, "attn_vl_110M_len4", 12, 1, 64, {4}, rng, false, true);
-        runAttnValuesTest(sb, "attn_vl_h16_gqa4_split_5_4", 8, 4, 16, {5, 4}, rng);
-        runAttnValuesTest(sb, "attn_vl_h128_nh4_len6", 4, 1, 128, {6}, rng, true);
-
-        // --- attn BadConfig cases ---
+        // --- attn BadConfig cases (legacy op=0/1 and invalid op=4 must return STATUS_BAD) ---
         sb.label("attn_bad_config");
         auto checkAttnBad = [&](uint32_t f7, uint32_t rs1, uint32_t rs2, uint32_t actBase, uint32_t blockLen,
                                 uint32_t kvMul, uint32_t numHeads, uint32_t headSize, uint32_t accAct = 0x4000u)
@@ -1359,42 +1171,17 @@ namespace
             sb.writeArg(kF3Attn, 1u, static_cast<uint64_t>(accAct));
             sb.cmd(kF3Attn, f7, rs1, rs2, kStatusBad);
         };
+        checkAttnBad(64u, 0x4000u, 0x5000u, 0x0100u, 4, 2, 8, 8);            // pruned OP_SCORES (op=0)
+        checkAttnBad(65u, 0x4000u, 0x5000u, 0x0100u, 4, 2, 8, 8);            // pruned OP_VALUES (op=1)
         checkAttnBad(68u, 0x4000u, 0x5000u, 0x0100u, 4, 2, 8, 8);            // invalid op=4
-        checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0100u, 4, 3, 8, 8);    // numHeads % kvMul != 0
-        checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0100u, 4, 1, 4, 12);   // headSize not mult of 8
-        checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0100u, 4, 2, 2, 8);    // kvDim=8 not mult of 16
-        checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0100u, 0, 2, 8, 8);    // blockLen=0
-        checkAttnBad(kAttnScores, 0x4004u, 0x5000u, 0x0100u, 4, 2, 8, 8);    // keys unaligned
-        checkAttnBad(kAttnScores, 0x4000u, 0x5008u, 0x0100u, 4, 2, 8, 8);    // scores unaligned
-        checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0104u, 4, 2, 8, 8);    // qAct unaligned
-        checkAttnBad(kAttnScores, 0x4000u, 0x5000u, 0x0100u, 4097, 2, 8, 8); // blockLen>4096
-        checkAttnBad(kAttnValues, 0x4000u, 0u, 0x0100u, 0, 2, 8, 8);         // blockLen=0
-        checkAttnBad(kAttnValues, 0x4000u, 0u, 0x0100u, 513, 2, 8, 8);       // blockLen>512
-        checkAttnBad(kAttnValues, 0x4000u, 0u, 0x0100u, 4, 3, 8, 8);         // numHeads % kvMul != 0
-        checkAttnBad(kAttnValues, 0x4000u, 0u, 0x0100u, 4, 1, 4, 12);        // headSize not mult of 8
-
-        // --- attn negative AXI SLVERR tests & recovery ---
-        sb.label("attn_rerr_berr_and_recovery");
-        {
-            const uint32_t kDdr = sb.alloc(4u * 32u);
-            const uint32_t sDdr = sb.alloc(4u * 32u);
-            sb.fillDdr(kDdr, 4u * 32u, 1u);
-            const uint64_t arg0 = (8ull << 48) | (8ull << 40) | (2ull << 32) | (4ull << 16) | 0x0100ull;
-            sb.writeArg(kF3Attn, 0u, arg0);
-            sb.injectRerr(kDdr);
-            sb.cmd(kF3Attn, kAttnScores, kDdr, sDdr, kStatusErr);
-            sb.injectBerr(sDdr);
-            sb.cmd(kF3Attn, kAttnScores, kDdr, sDdr, kStatusErr);
-            // Clean recovery
-            runAttnScoresTest(sb, "attn_sc_after_err_recovery", 8, 2, 8, 5, rng);
-
-            // ATTN_VALUES read error + recovery
-            sb.writeArg(kF3Attn, 0u, arg0);
-            sb.writeArg(kF3Attn, 1u, 0x4000ull);
-            sb.injectRerr(kDdr);
-            sb.cmd(kF3Attn, kAttnValues, kDdr, 0u, kStatusErr);
-            runAttnValuesTest(sb, "attn_vl_after_err_recovery", 8, 2, 8, {5}, rng);
-        }
+        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 4, 3, 8, 8);     // numHeads % kvMul != 0
+        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 4, 1, 4, 12);    // headSize not mult of 8
+        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 4, 2, 2, 8);     // kvDim=8 not mult of 16
+        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 0, 2, 8, 8);     // blockLen=0
+        checkAttnBad(kAttnFlash, 0x4004u, 0x5000u, 0x0100u, 4, 2, 8, 8);     // keys unaligned
+        checkAttnBad(kAttnFlash, 0x4000u, 0x5008u, 0x0100u, 4, 2, 8, 8);     // values unaligned
+        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0104u, 4, 2, 8, 8);     // qAct unaligned
+        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 4097, 2, 8, 8);  // blockLen>4096
     }
 
     void buildAttnFlashTests(SimBuilder& sb, Rng& rng)
@@ -2151,129 +1938,7 @@ namespace
             runSw16("vec_sw16_sz172_sh20", 172u, 1024, 12, 30000); // large values -> shiftOut>=20 -> negative hpShiftK
         }
 
-        // --- 5. VEC_RES_ADD32: delta_from_ddr=0 & 1, shiftK=-4, 0, +5, sat32 corners ---
-        auto runResAdd = [&](const std::string& name, uint32_t sz, bool fromDdr, int32_t shiftK)
-        {
-            sb.label(name);
-            std::vector<int32_t> x(sz), d(sz), ref(sz);
-            for (uint32_t i = 0; i < sz; ++i)
-            {
-                if (i == 0)
-                {
-                    x[i] = INT32_MAX - 10;
-                    d[i] = 100000;
-                }
-                else if (i == 1)
-                {
-                    x[i] = INT32_MIN + 10;
-                    d[i] = -100000;
-                }
-                else
-                {
-                    x[i] = rng.range(-10000000, 10000000);
-                    d[i] = rng.range(-5000000, 5000000);
-                }
-                int64_t sh = d[i];
-                if (shiftK > 0)
-                    sh = (static_cast<int64_t>(d[i]) + (int64_t{1} << (shiftK - 1))) >> shiftK;
-                else if (shiftK < 0)
-                    sh = static_cast<int64_t>(d[i]) * (int64_t{1} << (-shiftK));
-                ref[i] = sat32(static_cast<int64_t>(x[i]) + sh);
-            }
-            const uint32_t bytes = ceil16(sz * 4u);
-            std::vector<uint8_t> xPad(bytes, static_cast<uint8_t>(kSentinelAct)), dPad(bytes, 0u);
-            memcpy(xPad.data(), x.data(), sz * 4u);
-            memcpy(dPad.data(), d.data(), sz * 4u);
-            std::vector<uint8_t> xExp = xPad;
-            memcpy(xExp.data(), ref.data(), sz * 4u);
-            sb.loadBytesToAct(0x0000u, xPad.data(), bytes);
-            uint32_t dDdr = 0u;
-            if (fromDdr)
-            {
-                dDdr = sb.alloc(bytes);
-                sb.writeDdr(dDdr, dPad.data(), bytes);
-            }
-            else
-            {
-                sb.loadBytesToAct(0x2000u, dPad.data(), bytes);
-            }
-            const uint64_t arg0 = 0x0000ull | (0x2000ull << 16u) | (static_cast<uint64_t>(sz) << 32u) |
-                                  (fromDdr ? (1ull << 48u) : 0ull);
-            const uint64_t arg1 =
-                static_cast<uint64_t>(dDdr) | (static_cast<uint64_t>(static_cast<uint32_t>(shiftK)) << 32u);
-            sb.writeArg(kF3Vec, 0u, arg0);
-            sb.writeArg(kF3Vec, 1u, arg1);
-            sb.cmd(kF3Vec, kVecResAdd32, 0u, 0u, kStatusOk);
-            sb.verifyActBytes(0x0000u, xExp.data(), bytes);
-        };
-        runResAdd("vec_res_sram_sh_m4", 65u, false, -4);
-        runResAdd("vec_res_sram_sh_0", 64u, false, 0);
-        runResAdd("vec_res_ddr_sh_p5", 172u, true, 5);
-
-        // --- 6. VEC_REQUANT: size=64, 172, sat8 corners ---
-        auto runRq = [&](const std::string& name, uint32_t sz)
-        {
-            sb.label(name);
-            std::vector<int32_t> in(sz);
-            std::vector<int8_t> ref(sz);
-            for (uint32_t i = 0; i < sz; ++i)
-            {
-                if (i == 0)
-                    in[i] = 20000000;
-                else if (i == 1)
-                    in[i] = -20000000;
-                else
-                    in[i] = rng.range(-500000, 500000);
-            }
-            const Requant rq = {1024, 15};
-            cpuRequantizeAll(Span<const int32_t>(in.data(), sz), rq, Span<int8_t>(ref.data(), sz));
-            const uint32_t outAl = ceil16(sz);
-            std::vector<uint8_t> outInit(outAl, static_cast<uint8_t>(kSentinelAct));
-            std::vector<uint8_t> outExp = outInit;
-            memcpy(outExp.data(), ref.data(), sz);
-            sb.loadBytesToAct(0x0000u, reinterpret_cast<const uint8_t*>(in.data()), ceil16(sz * 4u));
-            sb.loadBytesToAct(0x4000u, outInit.data(), outAl);
-            const uint64_t arg0 = 0x0000ull | (0x4000ull << 16u) | (static_cast<uint64_t>(sz) << 32u);
-            sb.writeArg(kF3Vec, 0u, arg0);
-            sb.writeArg(kF3Vec, 2u, packRq64(rq));
-            sb.cmd(kF3Vec, kVecRequant, 0u, 0u, kStatusOk);
-            sb.verifyActBytes(0x4000u, outExp.data(), outAl);
-        };
-        runRq("vec_rq_sz64", 64u);
-        runRq("vec_rq_sz172", 172u);
-
-        // --- 7. Async chaining: VEC_REQUANT -> LINEAR -> SYS_WAIT ---
-        sb.label("vec_async_chain_with_linear");
-        {
-            const uint32_t sz = 32u;
-            std::vector<int32_t> in32(sz);
-            std::vector<int8_t> mid8(sz);
-            for (uint32_t i = 0; i < sz; ++i) in32[i] = rng.range(-10000, 10000);
-            const Requant rq = {1024, 15};
-            cpuRequantizeAll(Span<const int32_t>(in32.data(), sz), rq, Span<int8_t>(mid8.data(), sz));
-            auto m = buildQuantMatrix(8, 32, false, 0, rng);
-            std::vector<int8_t> refOut(8);
-            cpuGemvOut8(m.view, Span<const int8_t>(mid8.data(), sz), Span<int8_t>(refOut.data(), 8));
-            const uint32_t wDdr = sb.alloc(static_cast<uint32_t>(m.raw.size()));
-            sb.writeDdr(wDdr, m.raw.data(), static_cast<uint32_t>(m.raw.size()));
-            sb.loadBytesToAct(0x0000u, reinterpret_cast<const uint8_t*>(in32.data()), sz * 4u);
-
-            // Async VEC_REQUANT: 0x0000 -> 0x1000
-            sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (static_cast<uint64_t>(sz) << 32u));
-            sb.writeArg(kF3Vec, 2u, packRq64(rq));
-            sb.cmd(kF3Vec, kVecRequant | kAsyncBit, 0u, 0u, kStatusOk);
-            // Async LINEAR: 0x1000 -> 0x2000
-            sb.writeArg(kF3Linear, 0u, static_cast<uint64_t>(wDdr));
-            sb.writeArg(kF3Linear, 1u, (32ull << 32) | 8ull);
-            sb.writeArg(kF3Linear, 2u, (16ull << 48) | (0x2000ull << 32) | (32ull << 16) | 0x1000ull);
-            sb.cmd(kF3Linear, kLinRun | kAsyncBit, packLinearMode(EPI_OUT8, false, 0, 1), 0u, kStatusOk);
-            sb.cmd(kF3Sys, kSysWait, 0u, 0u, kStatusOk);
-            const uint32_t ddrOut = sb.alloc(16u);
-            sb.dmaStore(ddrOut, 0x2000u, 16u, kStatusOk);
-            sb.checkDdr(ddrOut, reinterpret_cast<const uint8_t*>(refOut.data()), 8u);
-        }
-
-        // --- 8. VEC BadConfig & AXI SLVERR recovery ---
+        // --- 5. VEC BadConfig (including pruned op=4 & op=5) & AXI SLVERR recovery ---
         sb.label("vec_bad_config");
         sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (0ull << 32u)); // size=0
         sb.writeArg(kF3Vec, 1u, 0x4000ull);
@@ -2283,9 +1948,10 @@ namespace
         sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (30ull << 32u) | (16ull << 48u)); // dim % headSize != 0
         sb.writeArg(kF3Vec, 1u, 0x4000ull);
         sb.cmd(kF3Vec, kVecRope, 0u, 0u, kStatusBad);
-        sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (16ull << 32u) | (1ull << 48u)); // shiftK=30 out of range
-        sb.writeArg(kF3Vec, 1u, 0x4000ull | (30ull << 32u));
-        sb.cmd(kF3Vec, kVecResAdd32, 0u, 0u, kStatusBad);
+        sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16u) | (16ull << 32u));
+        sb.writeArg(kF3Vec, 1u, 0x4000ull);
+        sb.cmd(kF3Vec, 64u + 4u, 0u, 0u, kStatusBad); // pruned VEC_RES_ADD32
+        sb.cmd(kF3Vec, 64u + 5u, 0u, 0u, kStatusBad); // pruned VEC_REQUANT
 
         sb.label("vec_rerr_and_recovery");
         {
@@ -2297,7 +1963,7 @@ namespace
             sb.writeArg(kF3Vec, 2u, packRq64({1024, 14}));
             sb.cmd(kF3Vec, kVecSwiglu8, 0u, 0u, kStatusErr);
             // Clean recovery with valid DDR address
-            runRq("vec_after_rerr_recovery", 32u);
+            runRope("vec_after_rerr_recovery", 64u, 16u);
         }
     }
 
@@ -2554,7 +2220,7 @@ namespace
             sb.verifyActBytes(0x11000u, expOut.data(), 32u);
         }
 
-        // --- 3. H2: ATTN_SCORES & ATTN_VALUES & ATTN_FLASH in upper 64 KiB bank ---
+        // --- 3. H2: ATTN_FLASH in upper 64 KiB bank ---
         sb.label("v8_attn_upper_bank");
         {
             const uint32_t qAct = 0x10000u;
@@ -2570,13 +2236,11 @@ namespace
             sb.loadBytesToAct(qAct, reinterpret_cast<const uint8_t*>(q.data()), dim);
             const uint32_t kDdr = sb.alloc(blen * kvDim);
             const uint32_t vDdr = sb.alloc(blen * kvDim);
-            const uint32_t sDdr = sb.alloc(blen * 4u * 4u);
             const uint32_t eDdr = sb.alloc(1024u * 4u);
             sb.writeDdr(kDdr, k.data(), blen * kvDim);
             sb.writeDdr(vDdr, v.data(), blen * kvDim);
             sb.writeDdr(eDdr, expLut.data(), 1024u * 4u);
 
-            // ATTN_SCORES with qAct = 0x10000
             std::vector<int32_t> sRef(blen * 4u, 0);
             for (uint32_t t = 0; t < blen; ++t)
                 for (uint32_t h = 0; h < nh; ++h)
@@ -2586,27 +2250,6 @@ namespace
             const uint64_t a0 = (qAct & 0xFFFFull) | (static_cast<uint64_t>(blen) << 16) |
                                 (static_cast<uint64_t>(kvm) << 32) | (static_cast<uint64_t>(nh) << 40) |
                                 (static_cast<uint64_t>(hs) << 48);
-            sb.writeArg(kF3Attn, 0u, a0);
-            sb.writeArg(kF3Attn, 1u, (1ull << 30)); // qAct hi bit
-            sb.cmd(kF3Attn, kAttnScores, kDdr, sDdr, kStatusOk);
-            sb.checkDdr(sDdr, reinterpret_cast<const uint8_t*>(sRef.data()), blen * 16u);
-
-            // ATTN_VALUES with probsAct = 0x10000, accAct = 0x10200
-            const uint32_t probsAct = 0x10000u;
-            const uint32_t accAct = 0x10200u;
-            std::vector<int32_t> probs(blen * 4u, 0);
-            for (uint32_t t = 0; t < blen; ++t)
-                for (uint32_t h = 0; h < nh; ++h) probs[t * 4u + h] = (static_cast<int32_t>(t) + 1) * (static_cast<int32_t>(h) + 2);
-            sb.loadBytesToAct(probsAct, reinterpret_cast<const uint8_t*>(probs.data()), blen * 16u);
-            std::vector<int32_t> accRef(dim, 0);
-            for (uint32_t t = 0; t < blen; ++t)
-                for (uint32_t h = 0; h < nh; ++h)
-                    for (uint32_t d = 0; d < hs; ++d)
-                        accRef[h * hs + d] += probs[t * 4u + h] * static_cast<int32_t>(v[t * kvDim + (h / kvm) * hs + d]);
-            sb.writeArg(kF3Attn, 0u, a0);
-            sb.writeArg(kF3Attn, 1u, (accAct & 0xFFFFull) | (3ull << 30)); // both probs & acc in upper bank
-            sb.cmd(kF3Attn, kAttnValues, vDdr, 0u, kStatusOk);
-            sb.verifyActBytes(accAct, reinterpret_cast<const uint8_t*>(accRef.data()), dim * 4u);
 
             // ATTN_FLASH with qAct = 0x10000, outAct = 0x10100
             sb.loadBytesToAct(qAct, reinterpret_cast<const uint8_t*>(q.data()), dim);
@@ -2708,11 +2351,11 @@ namespace
             runRes32Shifted("v8_res32_n8_mixed_signed_hi", 8, s8M, true);
         }
 
-        // --- 5. H4: Batched vec_unit (nvec=4 & nvec=8 across all ops) ---
+        // --- 5. H4: Batched vec_unit (nvec=4 & nvec=8 across all active ops) ---
         sb.label("v8_vec_batched_bad_nvec9");
         sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16) | (32ull << 32));
-        sb.writeArg(kF3Vec, 2u, packRq64({1024, 15}));
-        sb.cmd(kF3Vec, kVecRequant, 0x00200080u, 8u, kStatusBad); // nvec_m1=8 -> 9 -> BAD
+        sb.writeArg(kF3Vec, 1u, 0x4000ull);
+        sb.cmd(kF3Vec, kVecRmsNorm, 0x00200040u, 8u, kStatusBad); // nvec_m1=8 -> 9 -> BAD
 
         // 5a. Batched RMSNORM (int16 nvec=4 & int32 nvec=8)
         auto runBatchedNorm = [&](const char* name, int nvec, uint32_t sz, bool isInt32, uint32_t xAct, uint32_t outAct) {
@@ -2877,49 +2520,6 @@ namespace
             sb.verifyActBytes(0x2000u, oExp.data(), nvec * outStride);
         }
 
-        // 5e. Batched RES_ADD32 (nvec=4, SRAM) & REQUANT (nvec=8, upper bank)
-        sb.label("v8_vec_res_add32_n4_and_rq_n8");
-        {
-            const int nvec = 4;
-            const uint32_t sz = 16u, st = 64u;
-            std::vector<uint8_t> x(nvec * st), d(nvec * st), exp(nvec * st);
-            for (int t = 0; t < nvec; ++t)
-                for (uint32_t i = 0; i < sz; ++i)
-                {
-                    const int32_t xv = rng.range(-100000, 100000);
-                    const int32_t dv = rng.range(-50000, 50000);
-                    const int32_t ov = sat32(static_cast<int64_t>(xv) + static_cast<int64_t>(dv) * 4);
-                    memcpy(&x[t * st + i * 4u], &xv, 4);
-                    memcpy(&d[t * st + i * 4u], &dv, 4);
-                    memcpy(&exp[t * st + i * 4u], &ov, 4);
-                }
-            sb.loadBytesToAct(0x0000u, x.data(), nvec * st);
-            sb.loadBytesToAct(0x1000u, d.data(), nvec * st);
-            sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16) | (static_cast<uint64_t>(sz) << 32));
-            sb.writeArg(kF3Vec, 1u, (static_cast<uint64_t>(static_cast<uint32_t>(-2)) << 32));
-            sb.cmd(kF3Vec, kVecResAdd32, st | (st << 16), packVecRs2(nvec, 0u, 0x1000u, 0u, 0u, 0u), kStatusOk);
-            sb.verifyActBytes(0x0000u, exp.data(), nvec * st);
-
-            // REQUANT nvec=8 in upper bank
-            const uint32_t rsz = 32u, rst0 = 128u, rst1 = 32u;
-            const Requant rq = {1024, 15};
-            std::vector<uint8_t> rIn(8 * rst0), rExp(8 * rst1);
-            for (int t = 0; t < 8; ++t)
-            {
-                std::vector<int32_t> iv(rsz);
-                std::vector<int8_t> ov(rsz);
-                for (uint32_t i = 0; i < rsz; ++i) iv[i] = rng.range(-500000, 500000);
-                cpuRequantizeAll(Span<const int32_t>(iv.data(), rsz), rq, Span<int8_t>(ov.data(), rsz));
-                memcpy(&rIn[t * rst0], iv.data(), rst0);
-                memcpy(&rExp[t * rst1], ov.data(), rst1);
-            }
-            sb.loadBytesToAct(0x10000u, rIn.data(), 8 * rst0);
-            sb.writeArg(kF3Vec, 0u, 0x0000ull | (0x1000ull << 16) | (static_cast<uint64_t>(rsz) << 32));
-            sb.writeArg(kF3Vec, 2u, packRq64(rq));
-            sb.cmd(kF3Vec, kVecRequant, rst0 | (rst1 << 16), packVecRs2(8, 0x10000u, 0x11000u, 0u, 0u, 0u), kStatusOk);
-            sb.verifyActBytes(0x11000u, rExp.data(), 8 * rst1);
-        }
-
         // --- 6. H4: VEC_EMBED (int16 & int32, tails, real dims, upper bank, BadConfig) ---
         auto runEmbed = [&](const char* name, uint32_t dim, bool isInt32, uint32_t outAct) {
             sb.label(name);
@@ -2977,15 +2577,9 @@ namespace
             const uint64_t u = static_cast<uint64_t>(v) & 0xFFFFFFFFFFull;
             return (u & (1ull << 39u)) != 0ull ? static_cast<int64_t>(u | 0xFFFFFF0000000000ull) : static_cast<int64_t>(u);
         };
-        auto maskAllowed = [](int q, int kPos, bool causalTail, int causalStart, bool useTree, uint32_t treeMask28) -> bool
+        auto maskAllowed = [](int q, int kPos, bool causalTail, int causalStart) -> bool
         {
-            if (!causalTail || kPos < causalStart) return true;
-            const int kl = kPos - causalStart;
-            if (kl == q) return true;
-            if (kl > q) return false;
-            if (!useTree) return true;
-            const int bit = (q * (q - 1)) / 2 + kl;
-            return ((treeMask28 >> static_cast<uint32_t>(bit)) & 1u) != 0u;
+            return !causalTail || (kPos < causalStart) || (kPos <= causalStart + q);
         };
 
         std::vector<int32_t> expLut(1024u, 0);
@@ -2998,16 +2592,13 @@ namespace
         sb.writeDdr(expDdr, expLut.data(), 4096u);
 
         auto runMqTest = [&](const std::string& name, int numHeads, int kvMul, int headSize, int nq,
-                             const std::vector<int>& blockLens, bool causalTailLast, bool pagedMode, int pageLenCode,
-                             bool useTree, uint32_t treeMask28, bool reversedPages, Requant sRq, Requant aRq,
+                             const std::vector<int>& blockLens, bool causalTailLast, Requant sRq, Requant aRq,
                              bool perf = false)
         {
             sb.label(name);
             const int numKvHeads = numHeads / kvMul;
             const int dim = numHeads * headSize;
             const int kvDim = numKvHeads * headSize;
-            const int pageShift = (pageLenCode == 0) ? 4 : ((pageLenCode == 1) ? 5 : 6);
-            const int pageLen = 1 << pageShift;
             int totalLen = 0;
             for (int bl : blockLens) totalLen += bl;
 
@@ -3020,8 +2611,6 @@ namespace
 
             const uint32_t qAct = 0x0100u;
             const uint32_t outAct = 0x10000u; // upper bank!
-            const uint32_t kPtabAct = 0x0F000u;
-            const uint32_t vPtabAct = 0x18000u;
 
             sb.loadBytesToAct(qAct, reinterpret_cast<const uint8_t*>(q.data()), static_cast<uint32_t>(nq * dim));
             std::vector<uint8_t> outInit(static_cast<size_t>(nq * dim), static_cast<uint8_t>(kSentinelAct));
@@ -3041,54 +2630,11 @@ namespace
                 const bool causalTail = causalTailLast && lastBlock;
                 const int causalStart = blen - nq;
 
-                uint32_t rs1Val = 0u;
-                uint32_t rs2Val = 0u;
-                if (pagedMode)
-                {
-                    const int numPages = (blen + pageLen - 1) / pageLen;
-                    const uint32_t pageBytes = static_cast<uint32_t>(pageLen * kvDim);
-                    std::vector<uint32_t> kPages(static_cast<size_t>(numPages));
-                    std::vector<uint32_t> vPages(static_cast<size_t>(numPages));
-                    // Allocate non-contiguous/reversed DDR3 pages
-                    std::vector<uint32_t> kPool(static_cast<size_t>(numPages));
-                    std::vector<uint32_t> vPool(static_cast<size_t>(numPages));
-                    for (int p = 0; p < numPages; ++p)
-                    {
-                        kPool[static_cast<size_t>(p)] = sb.alloc(pageBytes);
-                        vPool[static_cast<size_t>(p)] = sb.alloc(pageBytes);
-                    }
-                    for (int p = 0; p < numPages; ++p)
-                    {
-                        const int slot = reversedPages ? (numPages - 1 - p) : ((p + 1) % numPages);
-                        kPages[static_cast<size_t>(p)] = kPool[static_cast<size_t>(slot)];
-                        vPages[static_cast<size_t>(p)] = vPool[static_cast<size_t>(slot)];
-                        const int rowOff = p * pageLen;
-                        const int copyRows = std::min(pageLen, blen - rowOff);
-                        sb.writeDdr(kPages[static_cast<size_t>(p)],
-                                    &keys[static_cast<size_t>((posBase + rowOff) * kvDim)],
-                                    static_cast<uint32_t>(copyRows * kvDim));
-                        sb.writeDdr(vPages[static_cast<size_t>(p)],
-                                    &vals[static_cast<size_t>((posBase + rowOff) * kvDim)],
-                                    static_cast<uint32_t>(copyRows * kvDim));
-                    }
-                    const uint32_t ptabBytes = ceil16(static_cast<uint32_t>(numPages * 4));
-                    std::vector<uint8_t> kPtabPad(ptabBytes, 0u);
-                    std::vector<uint8_t> vPtabPad(ptabBytes, 0u);
-                    memcpy(kPtabPad.data(), kPages.data(), static_cast<size_t>(numPages * 4));
-                    memcpy(vPtabPad.data(), vPages.data(), static_cast<size_t>(numPages * 4));
-                    sb.loadBytesToAct(kPtabAct, kPtabPad.data(), ptabBytes);
-                    sb.loadBytesToAct(vPtabAct, vPtabPad.data(), ptabBytes);
-                    rs1Val = kPtabAct & 0xFFFFu;
-                    rs2Val = vPtabAct & 0xFFFFu;
-                }
-                else
-                {
-                    const uint32_t kvBytes = static_cast<uint32_t>(blen * kvDim);
-                    rs1Val = sb.alloc(kvBytes);
-                    rs2Val = sb.alloc(kvBytes);
-                    sb.writeDdr(rs1Val, &keys[static_cast<size_t>(posBase * kvDim)], kvBytes);
-                    sb.writeDdr(rs2Val, &vals[static_cast<size_t>(posBase * kvDim)], kvBytes);
-                }
+                const uint32_t kvBytes = static_cast<uint32_t>(blen * kvDim);
+                const uint32_t rs1Val = sb.alloc(kvBytes);
+                const uint32_t rs2Val = sb.alloc(kvBytes);
+                sb.writeDdr(rs1Val, &keys[static_cast<size_t>(posBase * kvDim)], kvBytes);
+                sb.writeDdr(rs2Val, &vals[static_cast<size_t>(posBase * kvDim)], kvBytes);
 
                 // Exact golden 64-row macro-tile online-softmax model (matches op=2 bit-exactly!)
                 for (int macroStart = 0; macroStart < blen; macroStart += 64)
@@ -3101,7 +2647,7 @@ namespace
                         const int pos = posBase + t;
                         for (int qi = 0; qi < nq; ++qi)
                         {
-                            if (!maskAllowed(qi, t, causalTail, causalStart, useTree, treeMask28)) continue;
+                            if (!maskAllowed(qi, t, causalTail, causalStart)) continue;
                             for (int h = 0; h < numHeads; ++h)
                             {
                                 const int kh = h / kvMul;
@@ -3151,7 +2697,7 @@ namespace
                         const int pos = posBase + t;
                         for (int qi = 0; qi < nq; ++qi)
                         {
-                            if (!maskAllowed(qi, t, causalTail, causalStart, useTree, treeMask28)) continue;
+                            if (!maskAllowed(qi, t, causalTail, causalStart)) continue;
                             for (int h = 0; h < numHeads; ++h)
                             {
                                 const size_t ml = static_cast<size_t>(qi * 16 + h);
@@ -3177,28 +2723,22 @@ namespace
                     }
                 }
 
+                // Pack {causalTail, nqM1[2:0]} in arg1[3:0] (outAct is 16B-aligned)
                 const uint64_t arg0 = (static_cast<uint64_t>(headSize) << 48) | (static_cast<uint64_t>(numHeads) << 40) |
                                       (static_cast<uint64_t>(kvMul) << 32) | (static_cast<uint64_t>(blen) << 16) |
                                       (qAct & 0xFFFFu);
-                const uint32_t arg1Lo = (outAct & 0xFFFFu) | (firstBlock ? (1u << 16) : 0u) | (lastBlock ? (1u << 17) : 0u) |
+                const uint32_t arg1Lo = (outAct & 0xFFF0u) | (static_cast<uint32_t>(nq - 1) & 0x7u) |
+                                        (causalTail ? (1u << 3) : 0u) |
+                                        (firstBlock ? (1u << 16) : 0u) | (lastBlock ? (1u << 17) : 0u) |
                                         ((static_cast<uint32_t>(sRq.s) & 0x3Fu) << 18) |
                                         ((static_cast<uint32_t>(aRq.s) & 0x3Fu) << 24) |
                                         (((qAct >> 16u) & 1u) << 30) | (((outAct >> 16u) & 1u) << 31);
                 const uint64_t arg1 = static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expDdr) << 32);
                 const uint64_t arg2 = static_cast<uint64_t>(static_cast<uint32_t>(sRq.m)) |
                                       (static_cast<uint64_t>(static_cast<uint32_t>(aRq.m)) << 32);
-                const uint64_t arg3 = static_cast<uint64_t>((nq - 1) & 7) |
-                                      (causalTail ? (1ull << 3) : 0ull) |
-                                      (pagedMode ? (1ull << 4) : 0ull) |
-                                      (static_cast<uint64_t>(pageLenCode & 3) << 5) |
-                                      (useTree ? (1ull << 7) : 0ull) |
-                                      (static_cast<uint64_t>(treeMask28 & 0x0FFFFFFFu) << 8) |
-                                      (pagedMode ? (static_cast<uint64_t>((kPtabAct >> 16u) & 1u) << 36) : 0ull) |
-                                      (pagedMode ? (static_cast<uint64_t>((vPtabAct >> 16u) & 1u) << 37) : 0ull);
                 sb.writeArg(kF3Attn, 0u, arg0);
                 sb.writeArg(kF3Attn, 1u, arg1);
                 sb.writeArg(kF3Attn, 2u, arg2);
-                sb.writeArg(kF3Attn, 3u, arg3);
                 sb.cmd(kF3Attn, kAttnFlashMq, rs1Val, rs2Val, kStatusOk, perf && lastBlock);
                 posBase += blen;
             }
@@ -3224,59 +2764,30 @@ namespace
         const Requant sRq = {2048, 14};
         const Requant aRq = {1024, 15};
 
-        // 1. Causal Prefill: NQ=1, NQ=4, NQ=8 (single-block & multi-block persistent state)
-        runMqTest("attn_mq_nq1_causal_len20", 8, 2, 8, 1, {20}, true, false, 0, false, 0u, false, sRq, aRq);
-        runMqTest("attn_mq_nq4_causal_len35", 8, 2, 8, 4, {35}, true, false, 0, false, 0u, false, sRq, aRq, true);
-        runMqTest("attn_mq_nq8_causal_len25_mha", 4, 1, 16, 8, {25}, true, false, 0, false, 0u, false, sRq, aRq, true);
-        runMqTest("attn_mq_nq4_2blk_20_18", 8, 2, 8, 4, {20, 18}, true, false, 0, false, 0u, false, sRq, aRq);
+        // Causal Prefill: NQ=1, NQ=4, NQ=8 (single-block & multi-block persistent state)
+        runMqTest("attn_mq_nq1_causal_len20", 8, 2, 8, 1, {20}, true, sRq, aRq);
+        runMqTest("attn_mq_nq4_causal_len35", 8, 2, 8, 4, {35}, true, sRq, aRq, true);
+        runMqTest("attn_mq_nq8_causal_len25_mha", 4, 1, 16, 8, {25}, true, sRq, aRq, true);
+        runMqTest("attn_mq_nq4_2blk_20_18", 8, 2, 8, 4, {20, 18}, true, sRq, aRq);
+        runMqTest("attn_mq_nq4_causal_len70", 4, 1, 16, 4, {70}, true, sRq, aRq);
 
-        // 2. Speculative Tree Mask (arbitrary non-contiguous parent-child trees!)
-        // Tree 4: 0 -> 1 -> 2, and 0 -> 3 (so q=2 sees {0,1,2}; q=3 sees {0,3}, NOT 1 or 2!)
-        const uint32_t tree4 = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3); // bits: (1,0)=1, (2,0)=1, (2,1)=1, (3,0)=1
-        runMqTest("attn_mq_nq4_tree_len22", 8, 2, 8, 4, {22}, true, false, 0, true, tree4, false, sRq, aRq);
-
-        // Tree 8: branching speculative tree over 8 tokens:
-        // parents: 0:none, 1:0, 2:0, 3:1, 4:1, 5:2, 6:3, 7:5
-        const uint32_t tree8 = (1u << 0) |              // q=1 sees 0
-                               (1u << 1) |              // q=2 sees 0 (NOT 1)
-                               (1u << 3) | (1u << 4) |  // q=3 sees 0,1 (NOT 2)
-                               (1u << 6) | (1u << 7) |  // q=4 sees 0,1 (NOT 2,3)
-                               (1u << 10) | (1u << 12) |// q=5 sees 0,2
-                               (1u << 15) | (1u << 16) | (1u << 18) | // q=6 sees 0,1,3
-                               (1u << 21) | (1u << 23) | (1u << 26);  // q=7 sees 0,2,5
-        runMqTest("attn_mq_nq8_tree_len24", 4, 2, 16, 8, {24}, true, false, 0, true, tree8, false, sRq, aRq);
-
-        // 3. Hardware Paged KV Block-Table Gather (page_len = 16, 32, 64, reversed/shuffled DDR3 pages!)
-        runMqTest("attn_mq_paged16_nq1_len50", 8, 2, 8, 1, {50}, false, true, 0, false, 0u, true, sRq, aRq);
-        runMqTest("attn_mq_paged16_nq4_causal_len52", 8, 2, 8, 4, {52}, true, true, 0, false, 0u, true, sRq, aRq, true);
-        runMqTest("attn_mq_paged32_nq4_causal_len70", 4, 1, 16, 4, {70}, true, true, 1, false, 0u, false, sRq, aRq);
-        runMqTest("attn_mq_paged64_nq4_tree_len80", 4, 2, 16, 4, {80}, true, true, 2, true, tree4, true, sRq, aRq);
-
-        // 4. BadConfig checks for ATTN_FLASH_MQ
+        // BadConfig checks for ATTN_FLASH_MQ (packed arg1[3:0] = {causalTail, nqM1[2:0]})
         sb.label("attn_mq_bad_config");
-        auto checkMqBad = [&](uint32_t rs1, uint32_t rs2, uint32_t qAct, uint32_t outAct, uint32_t blen, uint64_t arg3)
+        auto checkMqBad = [&](uint32_t rs1, uint32_t rs2, uint32_t qAct, uint32_t outAct, uint32_t blen,
+                              uint32_t cfgLo4)
         {
             const uint64_t arg0 = (8ull << 48) | (8ull << 40) | (2ull << 32) | (static_cast<uint64_t>(blen) << 16) | (qAct & 0xFFFFu);
-            const uint32_t arg1Lo = (outAct & 0xFFFFu) | (1u << 16) | (1u << 17) | (14u << 18) | (15u << 24) |
+            const uint32_t arg1Lo = (outAct & 0xFFF0u) | (cfgLo4 & 0xFu) | (1u << 16) | (1u << 17) | (14u << 18) | (15u << 24) |
                                     (((qAct >> 16u) & 1u) << 30) | (((outAct >> 16u) & 1u) << 31);
             sb.writeArg(kF3Attn, 0u, arg0);
             sb.writeArg(kF3Attn, 1u, static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expDdr) << 32));
             sb.writeArg(kF3Attn, 2u, 0x040000000400ull);
-            sb.writeArg(kF3Attn, 3u, arg3);
             sb.cmd(kF3Attn, kAttnFlashMq, rs1, rs2, kStatusBad);
         };
-        checkMqBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 16, (3ull << 5));           // page_len_code == 3
-        checkMqBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 3, 3ull | (1ull << 3));     // causal_tail && blockLen(3) < NQ(4)
-        checkMqBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 16, (1ull << 38));          // reserved bit != 0
-        checkMqBad(0x4000u, 0x5000u, 0x1FF80u, 0x8000u, 16, 3ull);                 // qAct + 4*64 > 128 KiB
-        checkMqBad(0x4000u, 0x5000u, 0x0100u, 0x1FF80u, 16, 3ull);                 // outAct + 4*64 > 128 KiB
-        checkMqBad(0x0000u, 0x0000u, 0x0100u, 0x8000u, 1025, (1ull << 4));         // paged_mode page_len=16 blockLen>1024
-        // Unaligned page table entry -> STATUS_BAD
-        {
-            const uint32_t badTab[4] = {0x4004u, 0x4000u, 0x4000u, 0x4000u};
-            sb.loadBytesToAct(0x0F000u, reinterpret_cast<const uint8_t*>(badTab), 16u);
-            checkMqBad(0xF000u, 0xF000u, 0x0100u, 0x8000u, 16, (1ull << 4));
-        }
+        checkMqBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 3, 3u | (1u << 3)); // causal_tail && blockLen(3) < NQ(4)
+        checkMqBad(0x4000u, 0x5000u, 0x1FF80u, 0x8000u, 16, 3u);           // qAct + 4*64 > 128 KiB
+        checkMqBad(0x4000u, 0x5000u, 0x0100u, 0x1FF80u, 16, 3u);           // outAct + 4*64 > 128 KiB
+        checkMqBad(0x4004u, 0x5000u, 0x0100u, 0x8000u, 16, 3u);            // keys unaligned
     }
 
 } // namespace

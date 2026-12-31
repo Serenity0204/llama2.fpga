@@ -36,22 +36,80 @@ struct RuntimeContext
 
 struct GenerationRecord
 {
+    static constexpr size_t TX_BUF_SIZE = 2048u;
+    static constexpr size_t TX_BUF_MASK = TX_BUF_SIZE - 1u;
+
     uint64_t startCycles = 0;
     uint64_t firstTokenCycles = 0;
     uint64_t lastTokenCycles = 0;
     int count = 0;
-    int tokens[MAX_NEW_TOKENS] = {};
+    char txBuf[TX_BUF_SIZE] = {};
+    size_t txHead = 0;
+    size_t txTail = 0;
 };
+
+void enqueueTx(GenerationRecord& rec, const char* data, size_t len)
+{
+    for (size_t i = 0; i < len; ++i)
+    {
+        const size_t next = (rec.txHead + 1u) & GenerationRecord::TX_BUF_MASK;
+        if (next == rec.txTail) break;
+        rec.txBuf[rec.txHead] = data[i];
+        rec.txHead = next;
+    }
+}
+
+void drainTxNonBlocking(GenerationRecord& rec)
+{
+    while (rec.txTail != rec.txHead)
+    {
+        if (!UART::tryPutChar(rec.txBuf[rec.txTail])) break;
+        rec.txTail = (rec.txTail + 1u) & GenerationRecord::TX_BUF_MASK;
+    }
+}
+
+void flushTx(GenerationRecord& rec)
+{
+    while (rec.txTail != rec.txHead)
+    {
+        UART::putChar(rec.txBuf[rec.txTail]);
+        rec.txTail = (rec.txTail + 1u) & GenerationRecord::TX_BUF_MASK;
+    }
+}
 
 void recordToken(int token, void* userData)
 {
     GenerationRecord* rec = static_cast<GenerationRecord*>(userData);
     rec->lastTokenCycles = CycleCounter::read64();
     if (rec->count == 0) rec->firstTokenCycles = rec->lastTokenCycles;
-    if (rec->count < MAX_NEW_TOKENS)
+    ++rec->count;
+
+    char tmp[24];
+    size_t len = 0;
+    memcpy(tmp, "@LLM1 T ", 8u);
+    len = 8u;
+    if (token == 0)
     {
-        rec->tokens[rec->count++] = token;
+        tmp[len++] = '0';
     }
+    else
+    {
+        char digits[12];
+        size_t dLen = 0;
+        unsigned int v = static_cast<unsigned int>(token);
+        while (v > 0u)
+        {
+            digits[dLen++] = static_cast<char>('0' + (v % 10u));
+            v /= 10u;
+        }
+        while (dLen > 0u)
+        {
+            tmp[len++] = digits[--dLen];
+        }
+    }
+    tmp[len++] = '\n';
+    enqueueTx(*rec, tmp, len);
+    drainTxNonBlocking(*rec);
 }
 
 RuntimeContext& getRuntime()
@@ -213,6 +271,8 @@ void serve(char mode)
 
         static GenerationRecord record;
         record.count = 0;
+        record.txHead = 0;
+        record.txTail = 0;
         Profiler::instance().reset();
         if (runtime.engine.usingNpu())
         {
@@ -222,15 +282,11 @@ void serve(char mode)
         record.startCycles = record.firstTokenCycles = record.lastTokenCycles = CycleCounter::read64();
 
         const int generated = runtime.engine.run(Span<const int>(tokens, static_cast<size_t>(count)), MAX_NEW_TOKENS);
+        flushTx(record);
         if (generated < 0)
         {
             reportError("invalid prompt");
             continue;
-        }
-
-        for (int i = 0; i < record.count; ++i)
-        {
-            printf("%sT %d\n", FRAME_PREFIX, record.tokens[i]);
         }
 
         reportProfile(runtime.engine);

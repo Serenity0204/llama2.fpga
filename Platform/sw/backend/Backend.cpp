@@ -203,7 +203,6 @@ void Backend::rmsNorm(Span<const int16_t> x, const NormWeights& weights, int32_t
         return;
     }
 
-    CacheOps::cleanRange(weights.rq.data(), alignUp(size * sizeof(Requant), DMA_ALIGNMENT));
     NPUDriver::VecRmsNormCmd cmd = {};
     cmd.xAct = xAct;
     cmd.outAct = outAct;
@@ -244,7 +243,6 @@ void Backend::rmsNorm32(Span<const int32_t> x, const NormWeights& weights, int32
         return;
     }
 
-    CacheOps::cleanRange(weights.rq.data(), alignUp(size * sizeof(Requant), DMA_ALIGNMENT));
     NPUDriver::VecRmsNormCmd cmd = {};
     cmd.xAct = xAct;
     cmd.outAct = outAct;
@@ -287,7 +285,6 @@ void Backend::ropeRotate(Span<const int16_t> in, Span<const int16_t> cosSinRow, 
         return;
     }
 
-    CacheOps::cleanRange(cosSinRow.data(), alignUp(static_cast<size_t>(headSize) * sizeof(int16_t), DMA_ALIGNMENT));
     NPUDriver::VecRopeCmd cmd = {};
     cmd.inAct = inAct;
     cmd.outAct = outAct;
@@ -328,7 +325,6 @@ void Backend::swiglu(Span<const int8_t> h1, Span<const int8_t> h3, Span<const in
         return;
     }
 
-    CacheOps::cleanRange(siluLut.data(), 512u);
     NPUDriver::VecSwiglu8Cmd cmd = {};
     cmd.h1Act = h1Act;
     cmd.h3Act = h3Act;
@@ -370,7 +366,6 @@ int Backend::swiglu16Dyn(Span<const int16_t> h1, Span<const int16_t> h3, Span<co
         return cpuSwiglu16Dyn(h1, h3, siluLut257, rq, tmp32, out);
     }
 
-    CacheOps::cleanRange(siluLut257.data(), 528u);
     NPUDriver::VecSwiglu16DynCmd cmd = {};
     cmd.h1Act = h1Act;
     cmd.h3Act = h3Act;

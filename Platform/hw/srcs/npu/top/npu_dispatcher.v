@@ -44,7 +44,6 @@ module npu_dispatcher (
     input  wire [63:0] live_arg0_i,
     input  wire [63:0] live_arg1_i,
     input  wire [63:0] live_arg2_i,
-    input  wire [63:0] live_arg3_i,
     output wire        arg_wr_en_o,
 
     // Async command FIFO interface
@@ -56,7 +55,6 @@ module npu_dispatcher (
     output wire [63:0] fifo_wr_arg0_o,
     output wire [63:0] fifo_wr_arg1_o,
     output wire [63:0] fifo_wr_arg2_o,
-    output wire [63:0] fifo_wr_arg3_o,
     input  wire        fifo_full_i,
 
     output wire        fifo_rd_en_o,
@@ -68,7 +66,6 @@ module npu_dispatcher (
     input  wire [63:0] fifo_arg0_i,
     input  wire [63:0] fifo_arg1_i,
     input  wire [63:0] fifo_arg2_i,
-    input  wire [63:0] fifo_arg3_i,
 
     // Unit start pulses + registered command payload & snapshotted args
     output reg         sys_start_o,
@@ -81,7 +78,6 @@ module npu_dispatcher (
     output reg  [63:0] exec_arg0_o,
     output reg  [63:0] exec_arg1_o,
     output reg  [63:0] exec_arg2_o,
-    output reg  [63:0] exec_arg3_o,
 
     // Unit completion interfaces (registered inside units)
     input  wire        sys_done_i,
@@ -128,7 +124,6 @@ module npu_dispatcher (
     reg [63:0] pending_arg0_r;
     reg [63:0] pending_arg1_r;
     reg [63:0] pending_arg2_r;
-    reg [63:0] pending_arg3_r;
 
     // Async completion status tracking (read & cleared by SYS_WAIT)
     reg [1:0]  sticky_err_r;
@@ -194,7 +189,6 @@ module npu_dispatcher (
     assign fifo_wr_arg0_o = pending_valid_r ? pending_arg0_r    : live_arg0_i;
     assign fifo_wr_arg1_o = pending_valid_r ? pending_arg1_r    : live_arg1_i;
     assign fifo_wr_arg2_o = pending_valid_r ? pending_arg2_r    : live_arg2_i;
-    assign fifo_wr_arg3_o = pending_valid_r ? pending_arg3_r    : live_arg3_i;
 
     // Launch a queued async command whenever no unit is active and FIFO is non-empty
     // (a sync command can only launch when fifo_empty_i == 1, so these never collide).
@@ -216,7 +210,6 @@ module npu_dispatcher (
             pending_arg0_r     <= 64'd0;
             pending_arg1_r     <= 64'd0;
             pending_arg2_r     <= 64'd0;
-            pending_arg3_r     <= 64'd0;
             sticky_err_r       <= 2'd0;
             last_async_val_r   <= 30'd0;
             sys_start_o        <= 1'b0;
@@ -229,7 +222,6 @@ module npu_dispatcher (
             exec_arg0_o        <= 64'd0;
             exec_arg1_o        <= 64'd0;
             exec_arg2_o        <= 64'd0;
-            exec_arg3_o        <= 64'd0;
         end else begin
             imm_done_r   <= 1'b0;
             sys_start_o  <= 1'b0;
@@ -258,7 +250,6 @@ module npu_dispatcher (
                 exec_arg0_o   <= fifo_arg0_i;
                 exec_arg1_o   <= fifo_arg1_i;
                 exec_arg2_o   <= fifo_arg2_i;
-                exec_arg3_o   <= fifo_arg3_i;
                 sync_active_r <= 1'b0;
                 case (fifo_unit_i)
                     UNIT_SYS: begin
@@ -313,7 +304,6 @@ module npu_dispatcher (
                     exec_arg0_o     <= pending_arg0_r;
                     exec_arg1_o     <= pending_arg1_r;
                     exec_arg2_o     <= pending_arg2_r;
-                    exec_arg3_o     <= pending_arg3_r;
                     case (pending_unit_r)
                         UNIT_SYS: begin
                             active_unit_r <= UNIT_SYS;
@@ -365,7 +355,6 @@ module npu_dispatcher (
                         pending_arg0_r     <= live_arg0_i;
                         pending_arg1_r     <= live_arg1_i;
                         pending_arg2_r     <= live_arg2_i;
-                        pending_arg3_r     <= live_arg3_i;
                     end
                 end else if (cpu_is_wait) begin
                     if (queue_idle) begin
@@ -383,7 +372,6 @@ module npu_dispatcher (
                         exec_arg0_o <= live_arg0_i;
                         exec_arg1_o <= live_arg1_i;
                         exec_arg2_o <= live_arg2_i;
-                        exec_arg3_o <= live_arg3_i;
                         case (unit_sel_i)
                             UNIT_SYS: begin
                                 active_unit_r <= UNIT_SYS;
@@ -420,7 +408,6 @@ module npu_dispatcher (
                         pending_arg0_r     <= live_arg0_i;
                         pending_arg1_r     <= live_arg1_i;
                         pending_arg2_r     <= live_arg2_i;
-                        pending_arg3_r     <= live_arg3_i;
                     end
                 end
             end

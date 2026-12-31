@@ -22,11 +22,11 @@ This repository runs quantized Llama-family inference (`stories260K`, `stories15
 - **CPU & SoC RTL (`Platform/hw/srcs/sources_1/imports/`)**: Lean **150 MHz** low-CPI RV32IM CPU (`CPU.v`, 3-cycle 4-DSP multiplier), caches, AXI bridges, and SoC top-level in a flat layout, connected to **100 MHz / 800 MT/s DDR3** (`mig_a.prj`) via a 2-clock AXI SmartConnect. Extending the accelerator does not require modifying CPU RTL.
 - **Constraints (`Platform/hw/srcs/constrs_1/new/`)**: `Arty-A7-100T-Master.xdc` and `mig.xdc`.
 - **Accelerator (`Platform/hw/srcs/NPU.v` + `Platform/hw/srcs/npu/`)**: Top-level structural wrapper `NPU.v` (`150 MHz`, `INFO = 0x4E08_0880`) connecting the CPU `CUSTOM-0` port and a 128-bit AXI4 master (`256`-beat / `16`-outstanding reads, `32`-beat / `8`-outstanding writes) to modular RTL submodules:
-  - **Control & Command Queue (`npu/top/`, `npu/sys/`)**: Four 64-bit argument registers (`ARG_0`–`ARG_3`), a **Depth-16 asynchronous Command FIFO** (`funct7[5]=1`) allowing CPU/NPU overlap, hardware performance counters, `DMA_LOAD`/`DMA_STORE`, and `SYS_WAIT`.
+  - **Control & Command Queue (`npu/top/`, `npu/sys/`)**: Three 64-bit argument registers (`ARG_0`–`ARG_2`), a **Depth-16 asynchronous Command FIFO** (`funct7[5]=1`) allowing CPU/NPU overlap, hardware performance counters, `DMA_LOAD`/`DMA_STORE`, and `SYS_WAIT`.
   - **On-Chip Activation SRAM (`npu/memory/`)**: **`128 KiB`** shared `act_sram` (`8192 × 128b`, 32 BRAM36) holding full resident decode activations and 8-token prefill tiles on chip.
   - **Linear Engine (`npu/compute/linear/`)**: `NVEC = 8` dual-lane DSP48E1 SIMD streaming GEMV/GEMM unit (`funct3 = 4`) supporting hardware `W8`, packed `W6`, and group-scaled `W4` unpacking plus per-vector dynamic-shift `EPI_RES32` residual accumulation and fused classifier `Argmax`.
-  - **Vector Processing Unit (`npu/compute/vec/`)**: Batched streaming VPU (`funct3 = 5`, `nvec = 1..8`) executing `RMSNorm` (`int16`/`int32`), `RoPE`, `SwiGLU` (`int8` & dynamic-shift `int16`), residual add, requantization, and hardware `VEC_EMBED`.
-  - **FlashAttention Unit (`npu/compute/attn/`)**: 4-lane parallel hardware online-softmax GQA FlashAttention (`funct3 = 6`) supporting single-query decode (`ATTN_FLASH`) and multi-query prefill (`ATTN_FLASH_MQ`, `NQ = 1..8`) with causal masks, 28-bit tree masks, and 64-page hardware KV block-table gather.
+  - **Vector Processing Unit (`npu/compute/vec/`)**: Batched read-only-DMA VPU (`funct3 = 5`, `nvec = 1..8`) executing `RMSNorm` (`int16`/`int32`), `RoPE`, `SwiGLU` (`int8` & dynamic-shift `int16`), and hardware `VEC_EMBED`.
+  - **FlashAttention Unit (`npu/compute/attn/`)**: Read-only-DMA 4-lane parallel hardware online-softmax GQA FlashAttention (`funct3 = 6`) supporting single-query decode (`ATTN_FLASH`) and causal multi-query prefill (`ATTN_FLASH_MQ`, `NQ = 1..8`, `{causalTail, nqM1[2:0]}` packed into `arg1[3:0]`).
 
 ### Extended ISA (`CUSTOM-0`)
 
@@ -115,8 +115,8 @@ LLMConsole (@LLM1 UART, ModelLoader, CycleCounter, Profiler)
           ├── KVCache (flat [layers][maxSeq][kvDim], direct keyRow/valRow)
           ├── GreedySampler (argmax)
           └── Transformer
-                ├── prefill()      : 8-token Tiled GEMM + Batched VPU + ATTN_FLASH_MQ
-                │                    + zero-copy AXI DMA direct write into KVCache
+                ├── prefill()      : 128 KiB act_sram Resident Multi-Token Batch prefill
+                │                    (NVEC=8 GEMM + Batched VPU + ATTN_FLASH_MQ + direct KV DMA)
                 ├── decode()       : 128 KiB act_sram Resident Decode (100% NPU math)
                 ├── Backend        : if (useNpu) -> NPUDriver (CUSTOM-0) else -> CPUKernels
                 └── Attention      : if (useNpu) -> ATTN_FLASH / MQ     else -> CPU two-pass
@@ -132,7 +132,7 @@ LLMConsole (@LLM1 UART, ModelLoader, CycleCounter, Profiler)
 | `kvcache/` | `KVCache` | Concrete single-sequence KV cache with direct `keyRow`/`valRow` and `keysSlice`/`valuesSlice` pointers for zero-copy NPU AXI DMA writes and reads. |
 | `backend/` | `CPUKernels`, `Backend`, `npu/NPUSelfTest` | Flat free-function CPU integer kernels (`CPUKernels`), concrete `Backend` dispatching NPU vs. CPU via `useNpu`, and startup NPU self-test. |
 | `engine/` | `Attention`, `GreedySampler`, `Transformer`, `InferenceEngine` | Concrete `InferenceEngine::run()`, `Transformer` (`prefill`/`forwardBatch`/`decode`), `Attention` (hardware FlashAttention + CPU baseline), and `GreedySampler`. |
-| `console/` | `Menu`, `LLMConsole` | Serial interactive menu (`t`/`i`/`s`) and `@LLM1` framed UART inference protocol. |
+| `console/` | `Menu`, `LLMConsole` | Serial interactive menu (`t`/`i`/`s`), `@LLM1` framed UART protocol, and 2 KiB non-blocking TX ring buffer for live token streaming. |
 | `host/` | `HostCheck.cpp`, `FakeNPU.cpp`, `NPUVectorGen.cpp` | Host-compiled verification harness (`GEMM == GEMV` & FP32 top-1 checks), bit-exact NPU behavioral model, and RTL simulation vector generator. |
 
 ## Build, Run & Verification
@@ -156,11 +156,11 @@ make -C Platform run [LLAMA2=260K|15M|42M|110M|supra50M|smollm2-135M] [WBITS=8|6
 | Flag | Default | Description |
 |---|---|---|
 | `LLAMA2` | `260K` | Model preset to build/upload/run (`260K`, `15M`, `42M`, `110M`, `supra50M`, `smollm2-135M`). Automatically selects the `.lmdl` path, tokenizer, and default chat template. |
-| `WBITS` | `8` | Weight quantization bit-width (`8` = `int8`, `6` = packed `int6`, `4` = group-wise `int4`) for Transformer layer matrices (`wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`), unpacked in hardware by NPU v8 (`0x4E08_0880`). |
+| `WBITS` | `8` | Weight quantization bit-width (`8` = `int8`, `6` = packed `int6`, `4` = group-wise `int4`) for Transformer layer matrices (`wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`), unpacked in hardware by the NPU (`0x4E08_0880`). |
 | `CLS_BITS` | `$(WBITS)` | Weight quantization bit-width (`8`, `6`, or `4`) for the final classifier (`lm_head`). For example, `WBITS=4 CLS_BITS=8` (`w4c8`), `WBITS=4 CLS_BITS=6` (`w4c6`), or `WBITS=6 CLS_BITS=6` (`w6c6`). |
 | `CHAT_TEMPLATE` | Auto per model | Prompt template applied by the host console (`none` for TinyStories, `alpaca` for `supra50M`, `chatml` for `smollm2-135M`). |
 | `PROFILE` | `0` | Set `PROFILE=1` (or pass `--profile` to `upload.py`) to display detailed per-op Prefill/Decode cycle tables and NPU counters after generation. Default (`0`) shows only the generated text and compact summary table. |
-| `USE_NPU` | `1` | Enable NPU v8 acceleration (`1`, default) or run strictly on the pure CPU integer baseline (`0`) using the same bitstream for direct CPU vs. NPU comparison. |
+| `USE_NPU` | `1` | Enable NPU acceleration (`1`, default) or run strictly on the pure CPU integer baseline (`0`) using the same bitstream for direct CPU vs. NPU comparison. |
 | `MAX_SEQ` | `1024` | Maximum context length exported when quantizing HuggingFace models via `make -C Platform model`. |
 
 #### Supported Model Presets
@@ -239,7 +239,7 @@ The host terminal supports both SentencePiece (`.model` for TinyStories `260K`/`
 
 `quantize_llama2.py` converts both FP32 `llama2.c` `.bin` checkpoints (`LQI8 v4`) and HuggingFace `LlamaForCausalLM` safetensors directories (`LQI8 v5`) into full-integer `.lmdl` images (no floating point on the FPGA):
 
-- Layer matmul weights are quantized to `int8` (`WBITS=8`), packed `int6` (`WBITS=6`, unpacked in hardware by NPU v8), or group-wise packed `int4` (`WBITS=4`) with per-row scales.
+- Layer matmul weights are quantized to `int8` (`WBITS=8`), packed `int6` (`WBITS=6`, unpacked in hardware by the NPU), or group-wise packed `int4` (`WBITS=4`) with per-row scales.
 - The token embedding table is quantized per row; the classifier supports `CLS_BITS=8|6|4` independently of `WBITS` (e.g., `w4c6`, `w6c6`, `w4c8`).
 - Softmax `exp`, SiLU, and RoPE `cos`/`sin` are stored as lookup tables in the model image; `rmsnorm` uses integer square root.
 - `LQI8 v5` stores per-model `bos`/`eos`/`alt_eos` token IDs and supports arbitrary `rms_norm_eps` and `rope_theta` directly from `config.json`.
@@ -254,16 +254,16 @@ python3 Platform/tools/quantize_llama2.py \
 
 ## Optimizations & Performance
 
-Measured on the **Arty A7-100T** at **150 MHz CPU + NPU v8 (`0x4E08_0880`, `128 KiB act_sram`) + DDR3-800** (`PROFILE=0`, all models 100% bit-exact vs. `FakeNPU` v8):
+Measured on the **Arty A7-100T** at **150 MHz CPU + pruned NPU (`0x4E08_0880`, `128 KiB act_sram`) + DDR3-800** (`PROFILE=0`, `40,901` LUTs / `50,435` FFs / `94.5` BRAM36 / `189` DSP48E1, `WNS = +0.021 ns`, `0` failing endpoints) with **128 KiB SRAM-resident multi-token batch prefill**, read-only `CacheOps::cleanRange` cleanup, and **live UART token streaming**:
 
-- **`stories260K` (`int8`)**: **`1,242.31 tok/s`** decode (`0.0040 s` TTFT, **123.9×** faster than pure CPU `USE_NPU=0`)
-- **`stories15M-w4c4`**: **`134.41 tok/s`** decode (`0.0151 s` TTFT, `0.96 s` total for 128 tokens)
-- **`stories42M-w4c8`**: **`42.76 tok/s`** decode (`0.0368 s` TTFT)
-- **`supra50M-w4c8` (`40`-tok Alpaca)**: **`34.02 tok/s`** decode (`0.3277 s` TTFT); **`supra50M` (`int8`)**: **`24.80 tok/s`** decode (`0.3700 s` TTFT)
-- **`stories110M-w4c6`**: **`20.14 tok/s`** decode (`0.0747 s` TTFT); **`stories110M` (`int8`)**: **`12.44 tok/s`** decode (`1,381.8 MB/s` sustained DDR3-800 = `86.4%` peak)
-- **`smollm2-135M-w4c6` (`35`-tok ChatML)**: **`14.74 tok/s`** decode (`0.7743 s` sub-second TTFT)
+| Model | Quant / Format | Prompt / Gen | TTFT (s) | Decode (tok/s) | Overall (tok/s) | Total (s) | Parity vs. `FakeNPU` |
+|---|---|---:|---:|---:|---:|---:|---|
+| `stories260K` | `int8` | 5 / 128 | **0.0015** | **1,158.64** | **1,151.70** | **0.1111** | **0/128 diffs** |
+| `supra50M` | `int8` (HDR) | 40 / 98 | **0.2494** | **24.78** | **23.54** | **4.1634** | **0/98 diffs** |
+| `stories110M-w4c6` | `w4c6` | 5 / 128 | **0.0571** | **20.13** | **20.11** | **6.3659** | **0/128 diffs** |
+| `smollm2-135M-w4c6` | `w4c6` (HDR) | 35 / 128 | **0.5029** | **14.74** | **14.04** | **9.1184** | **0/128 diffs** |
 
-For the complete 15-model table, NPU v8 hardware details, post-route timing/utilization, and `PROFILE=1` breakdowns, see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
+For the full hardware architecture, post-route timing/utilization breakdown, and `PROFILE=1` sustained DDR3-800 bandwidth analysis, see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
 
 ## Upstream Attribution & Optional Host Tools
 

@@ -32,11 +32,44 @@ public:
     const ModelWeights& getWeights() const { return *this->weightsPtr; }
 
 private:
+    struct ResidentBatchLayout
+    {
+        uint32_t x;
+        uint32_t xb;
+        uint32_t scratchStart;
+        uint32_t q16;
+        uint32_t k16;
+        uint32_t v;
+        uint32_t q;
+        uint32_t k;
+        uint32_t attn;
+        uint32_t h1;
+        uint32_t h3;
+        uint32_t hp;
+        uint32_t tmp32;
+        uint16_t xStride;
+        uint16_t xbStride;
+        uint16_t q16Stride;
+        uint16_t k16Stride;
+        uint16_t vStride;
+        uint16_t qStride;
+        uint16_t kStride;
+        uint16_t attnStride;
+        uint16_t h1Stride;
+        uint16_t h3Stride;
+        uint16_t hpStride;
+        bool hpPermanent;
+        size_t totalBytes;
+    };
+
+    static ResidentBatchLayout computeResidentBatchLayout(const ModelConfig& cfg, int numTokens);
     void allocateWorkspaces();
     void runTileLayers(Span<const int> tileTokens, int startPos);
     void runSingleTokenLayers(int token, int pos);
     bool canUseResidentDecode() const;
+    bool canUseResidentBatch(int numTokens) const;
     bool runResidentDecodeLayers(int token, int pos, uint32_t& xbActOut, uint32_t& argmaxScratchOut);
+    bool runResidentBatchLayers(Span<const int> tokens, int basePos, ResidentBatchLayout& layOut);
     AttentionParams makeAttentionParams(const LayerWeights& layer) const;
 
     ModelConfig config = {};
@@ -47,6 +80,7 @@ private:
     bool loaded = false;
 
     // Prefill / batch tile scratch buffers ([PREFILL_TILE_TOKENS, ...]).
+    AlignedBuffer<int32_t> clsOutScratch;
     AlignedBuffer<int16_t> xTile;
     AlignedBuffer<int32_t> x32Tile;
     AlignedBuffer<int32_t> resDelta32Tile;

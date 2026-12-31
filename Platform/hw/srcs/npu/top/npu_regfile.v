@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// 16 x 64-bit argument register file for NPU commands.
+// 3 x 64-bit argument register file for NPU commands (arg0..arg2).
 //////////////////////////////////////////////////////////////////////////////////
 
 module npu_regfile (
@@ -13,26 +13,24 @@ module npu_regfile (
 
     output wire [63:0] arg0_o,
     output wire [63:0] arg1_o,
-    output wire [63:0] arg2_o,
-    output wire [63:0] arg3_o
+    output wire [63:0] arg2_o
 );
 
-    reg [63:0] regs [0:15];
+    reg [63:0] regs [0:2];
 
     integer i;
     always @(posedge clk) begin
         if (!rst_n) begin
-            for (i = 0; i < 16; i = i + 1) begin
+            for (i = 0; i < 3; i = i + 1) begin
                 regs[i] <= 64'd0;
             end
-        end else if (wr_en) begin
-            regs[wr_idx] <= wr_data;
+        end else if (wr_en && (wr_idx < 4'd3)) begin
+            regs[wr_idx[1:0]] <= wr_data;
         end
     end
 
     assign arg0_o = regs[0];
     assign arg1_o = regs[1];
     assign arg2_o = regs[2];
-    assign arg3_o = regs[3];
 
 endmodule

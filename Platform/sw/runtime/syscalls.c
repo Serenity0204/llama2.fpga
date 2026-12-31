@@ -16,6 +16,13 @@ void uart_putc(char c)
     UART_TX_FIFO = c;
 }
 
+int uart_try_putc(char c)
+{
+    if (UART_STATUS & PLATFORM_UART_TX_FULL_MASK) return 0;
+    UART_TX_FIFO = c;
+    return 1;
+}
+
 char uart_getc(void)
 {
     while (!(UART_STATUS & PLATFORM_UART_RX_READY_MASK));

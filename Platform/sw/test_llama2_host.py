@@ -112,10 +112,9 @@ class SessionTest(unittest.TestCase):
         h.session.read_board(ready("t"))
         self.assertEqual(h.sent, [FRAME + b"G 5 1 4 5 6 7\n"])
         h.session.read_board(FRAME + b"T 8\n" + FRAME + b"T 3\n")
-        self.assertNotIn("!A", h.screen)  # nothing printed before DONE
+        self.assertIn("Once upon a time!A", h.screen)  # streamed immediately before DONE
         h.session.read_board(FRAME + b"DONE 2 500 2000\n")
-        self.assertIn("Once upon a time!A", h.screen)  # prompt + continuation
-        self.assertEqual(h.sleeps, len("Once upon a time!A"))  # one per printed character
+        self.assertEqual(h.sleeps, 0)  # no artificial typewriter delay
         self.assertIn("| Tokens generated |          2 |", h.screen)
         self.assertIn("| TTFT (prefill)   |    0.500 s |", h.screen)
         self.assertIn("| Decode speed     | 0.50 tok/s |", h.screen)

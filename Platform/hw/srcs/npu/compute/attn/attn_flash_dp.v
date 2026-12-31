@@ -3,10 +3,9 @@
 // Fused Online-Softmax FlashAttention datapath:
 //   - op=2: ATTN_FLASH    (NQ=1, TILE_LEN=64, direct DMA stream, zero MQ overhead)
 //   - op=3: ATTN_FLASH_MQ (NQ=1..8, TILE_LEN_MQ=16, shared kv_tile_buf 1x DDR read,
-//                          causal / 28-bit speculative tree mask, hardware paged KV
-//                          block-table gather with page_len = 16/32/64)
+//                          pure causal tail masking)
 //
-// Features (NPU v8, H5a + H5c):
+// Features (NPU v8, H5a + H5c pruned):
 //   - H5a: 4-lane parallel DSP48E1 rescale & finalize matching acc_b0..b3 banks
 //   - Block RAM buffers:
 //       * exp_lut    : 1024 x 16b     (1 RAMB18, cached by exp_lut_ddr)
@@ -17,7 +16,6 @@
 //       * kv_b0..b3  : 4 x 1024 x 32b (4 RAMB36, shared K/V tile buffer for MQ mode)
 //   - Distributed RAM buffers:
 //       * m_reg, l_lo, l_hi : 128 entries (8 x 16 persistent online-softmax state)
-//       * k_ptab, v_ptab    : 64 x 32b    (hardware page tables for paged_mode=1)
 //   - Shared 1x requant_pipe (META_W=13: [12]=finalize, [11]=masked, [10:0]=pt_addr)
 //   - 2-cycle/bit exact restoring unsigned divider for inv_l = (1 << 47) / l_reg[q,h]
 //   - Read-only DMA (never writes DDR)
@@ -51,20 +49,13 @@ module attn_flash_dp #(
     input  wire signed [31:0] attend_rq_m_i,
     input  wire [5:0]         attend_rq_s_i,
 
-    // H5c MQ / Tree / Paged KV config
+    // MQ / causal tail config
     input  wire               is_mq_i,
     input  wire [2:0]         nq_m1_i,
     input  wire               causal_tail_i,
-    input  wire               paged_mode_i,
-    input  wire [1:0]         page_len_code_i,
-    input  wire               use_tree_mask_i,
-    input  wire [27:0]        tree_mask_i,
-    input  wire [16:0]        k_ptab_act_i,
-    input  wire [16:0]        v_ptab_act_i,
 
     output reg                done_o,
     output reg                err_o,
-    output reg                bad_o,
 
     // act_sram interface
     output reg                sram_wr_en_o,
@@ -91,7 +82,6 @@ module attn_flash_dp #(
 
     localparam [5:0] ST_IDLE         = 6'd0;
     localparam [5:0] ST_LOAD_Q       = 6'd1;
-    localparam [5:0] ST_PTAB_LOAD    = 6'd39;
     localparam [5:0] ST_EXP_ISSUE    = 6'd2;
     localparam [5:0] ST_EXP_WAIT     = 6'd3;
     localparam [5:0] ST_EXP_DRAIN    = 6'd4;
@@ -177,16 +167,13 @@ module attn_flash_dp #(
     reg [31:0] kv_b0_q, kv_b1_q, kv_b2_q, kv_b3_q;
 
     // ------------------------------------------------------------------------
-    // Distributed RAM buffers (persistent online-softmax & paged KV tables)
+    // Distributed RAM buffers (persistent online-softmax state)
     // ------------------------------------------------------------------------
     reg [127:0] m_valid;
     (* ram_style = "distributed" *) reg signed [31:0] m_reg  [0:127];
     (* ram_style = "distributed" *) reg signed [31:0] tm_arr [0:127];
     (* ram_style = "distributed" *) reg        [15:0] l_lo   [0:127];
     (* ram_style = "distributed" *) reg        [15:0] l_hi   [0:127];
-
-    (* ram_style = "distributed" *) reg [31:0] k_ptab [0:63];
-    (* ram_style = "distributed" *) reg [31:0] v_ptab [0:63];
 
     // Cache tag for exp_lut
     reg        exp_cache_valid;
@@ -208,13 +195,6 @@ module attn_flash_dp #(
     reg  [12:0] causal_start_r;
     reg         cur_t_last_r;
 
-    wire [2:0]  page_shift = (page_len_code_i == 2'd0) ? 3'd4 :
-                             (page_len_code_i == 2'd1) ? 3'd5 : 3'd6;
-    wire [5:0]  page_mask  = (page_len_code_i == 2'd0) ? 6'd15 :
-                             (page_len_code_i == 2'd1) ? 6'd31 : 6'd63;
-    wire [6:0]  page_len   = (page_len_code_i == 2'd0) ? 7'd16 :
-                             (page_len_code_i == 2'd1) ? 7'd32 : 7'd64;
-
     // ------------------------------------------------------------------------
     // General counters & registers
     // ------------------------------------------------------------------------
@@ -225,20 +205,6 @@ module attn_flash_dp #(
     reg        sram_rd_en_r;
     reg        q_ld_pending;
     reg [ACT_AW-1:0] sram_rd_addr_r;
-
-    // Page-table loader registers
-    reg        ptab_sel_r;      // 0=K, 1=V
-    reg [6:0]  ptab_num_pages;  // 1..64
-    reg [6:0]  ptab_pages_rem_r;
-    reg [4:0]  ptab_num_beats;  // 1..16
-    reg [4:0]  ptab_beat_cnt;
-    reg [1:0]  ptab_sub;
-    reg        ptab_beat_last_r;
-    reg [127:0] ptab_beat_r;
-    reg        ptab_rd_wait_r;
-    reg        ptab_rd_cap_r;
-    reg        ptab_wr_active_r;
-    reg        ptab_adv_r;
 
     reg [7:0]  exp_beat_cnt;
     reg [1:0]  exp_wr_sub;
@@ -276,7 +242,6 @@ module attn_flash_dp #(
 
     reg [12:0] tile_start;
     reg [12:0] rem_len_r;
-    reg [6:0]  pg_rem_r;
     reg [6:0]  cur_tlen;
     reg [6:0]  cur_tlen_m1_r;
     reg [5:0]  words_per_head_m1_r;
@@ -284,8 +249,6 @@ module attn_flash_dp #(
     reg [31:0] tile_k_addr;
     reg [31:0] tile_v_addr;
     reg [31:0] tile_kv_bytes;
-    reg [5:0]  pg_idx_r;
-    reg [11:0] pg_off_beats_r;
     reg [23:0] cur_tile_beats;
 
     // Shared kv_tile_buf pointers (MQ mode)
@@ -466,9 +429,6 @@ module attn_flash_dp #(
     wire        [15:0] l_hi_aux   = l_hi[ml_aux_idx];
     wire        [15:0] l_lo_h3    = l_lo[ml_h3_idx];
     wire        [15:0] l_hi_h4    = l_hi[ml_h4_idx];
-
-    wire [31:0] k_ptab_rd = k_ptab[pg_idx_r];
-    wire [31:0] v_ptab_rd = v_ptab[pg_idx_r];
 
     // ------------------------------------------------------------------------
     // K-Pass 5-stage balanced 8-lane dot product (sync BRAM read for Q)
@@ -784,19 +744,6 @@ module attn_flash_dp #(
         if (l_hi_we) l_hi[l_hi_waddr] <= l_hi_wdata;
     end
 
-    // Page table write port (distributed RAM) — ptab_beat_r shifts right 32b/cycle (no 4:1 mux)
-    wire [5:0]  ptab_wr_idx    = {ptab_beat_cnt[3:0], ptab_sub};
-    wire [31:0] ptab_wr_word   = ptab_beat_r[31:0];
-    wire        ptab_wr_valid  = (state == ST_PTAB_LOAD) && ptab_wr_active_r && (ptab_pages_rem_r != 7'd0);
-    wire        ptab_entry_bad = ptab_wr_valid && (ptab_wr_word[3:0] != 4'd0);
-
-    always @(posedge clk) begin
-        if (ptab_wr_valid && !ptab_entry_bad) begin
-            if (!ptab_sel_r) k_ptab[ptab_wr_idx] <= ptab_wr_word;
-            else             v_ptab[ptab_wr_idx] <= ptab_wr_word;
-        end
-    end
-
     // Combinational exp_lut write/read mux
     always @(*) begin
         exp_wr_en   = 1'b0;
@@ -833,40 +780,14 @@ module attn_flash_dp #(
         end
     endfunction
 
-    // Causal / 28-bit strict-lower-triangle speculative tree mask helper
+    // Pure causal tail mask helper
     function mask_allowed_fn;
         input [2:0]  q;
         input [12:0] k_pos;
         input        causal_tail;
         input [12:0] c_start;
-        input        use_tree;
-        input [27:0] tmask;
-        reg [3:0] kl;
-        reg [4:0] bit_idx;
         begin
-            if (!causal_tail || (k_pos < c_start)) begin
-                mask_allowed_fn = 1'b1;
-            end else begin
-                kl = k_pos - c_start;
-                if (kl == {1'b0, q}) begin
-                    mask_allowed_fn = 1'b1;
-                end else if (kl > {1'b0, q}) begin
-                    mask_allowed_fn = 1'b0;
-                end else if (!use_tree) begin
-                    mask_allowed_fn = 1'b1;
-                end else begin
-                    case (q)
-                        3'd1:    bit_idx = 5'd0;
-                        3'd2:    bit_idx = 5'd1 + {2'd0, kl[2:0]};
-                        3'd3:    bit_idx = 5'd3 + {2'd0, kl[2:0]};
-                        3'd4:    bit_idx = 5'd6 + {2'd0, kl[2:0]};
-                        3'd5:    bit_idx = 5'd10 + {2'd0, kl[2:0]};
-                        3'd6:    bit_idx = 5'd15 + {2'd0, kl[2:0]};
-                        default: bit_idx = 5'd21 + {2'd0, kl[2:0]};
-                    endcase
-                    mask_allowed_fn = tmask[bit_idx];
-                end
-            end
+            mask_allowed_fn = !causal_tail || (k_pos < c_start) || (k_pos <= c_start + {10'd0, q});
         end
     endfunction
 
@@ -874,18 +795,9 @@ module attn_flash_dp #(
     wire [12:0] macro_rem_w = block_len_i - macro_start;
     wire [6:0]  next_mlen   = (macro_rem_w > 13'd64) ? 7'd64 : macro_rem_w[6:0];
     wire [12:0] rem_len     = (is_mq_i ? macro_end : block_len_i) - tile_start;
-    wire [5:0]  cur_pg_idx  = tile_start >> page_shift;
-    wire [5:0]  cur_pg_off  = tile_start[5:0] & page_mask;
-    wire [6:0]  cur_pg_rem  = page_len - {1'b0, cur_pg_off};
     wire [12:0] max_tlen_w  = is_mq_i ? 13'd16 : 13'd64;
     wire [12:0] rem_cap_w   = (rem_len_r > max_tlen_w) ? max_tlen_w : rem_len_r;
-    wire [12:0] pg_cap_w    = (paged_mode_i && ({6'd0, pg_rem_r} < rem_cap_w)) ? {6'd0, pg_rem_r} : rem_cap_w;
-    wire [6:0]  next_tlen   = pg_cap_w[6:0];
-
-    wire [16:0] bl_plus_pm  = {4'd0, block_len_i} + {11'd0, page_mask};
-    wire [10:0] np_calc     = bl_plus_pm >> page_shift;
-    wire [6:0]  np_calc_w   = np_calc[6:0];
-    wire [7:0]  np_p3       = {1'b0, np_calc_w} + 8'd3;
+    wire [6:0]  next_tlen   = rem_cap_w[6:0];
 
     wire signed [31:0] diff_p        = $signed(p_m_r2) - $signed(p_st_data2);
     wire [32:0]        div_rem_shift = {div_rem[31:0], div_num[47]};
@@ -896,8 +808,7 @@ module attn_flash_dp #(
     generate
         for (gt = 0; gt < 16; gt = gt + 1) begin : gen_qmask
             assign q_tile_mask_c[gt] = ({1'b0, gt[5:0]} < cur_tlen) &&
-                                       mask_allowed_fn(cur_q, tile_start + gt[12:0], causal_tail_i, causal_start_r,
-                                                       use_tree_mask_i, tree_mask_i);
+                                       mask_allowed_fn(cur_q, tile_start + gt[12:0], causal_tail_i, causal_start_r);
         end
     endgenerate
 
@@ -909,7 +820,6 @@ module attn_flash_dp #(
             state               <= ST_IDLE;
             done_o              <= 1'b0;
             err_o               <= 1'b0;
-            bad_o               <= 1'b0;
             rd_busy_r           <= 1'b0;
             sram_wr_en_o        <= 1'b0;
             sram_wr_addr_o      <= {ACT_AW{1'b0}};
@@ -928,20 +838,8 @@ module attn_flash_dp #(
             sram_rd_en_r        <= 1'b0;
             q_ld_pending        <= 1'b0;
             sram_rd_addr_r      <= {ACT_AW{1'b0}};
-            ptab_sel_r          <= 1'b0;
-            ptab_num_pages      <= 7'd0;
-            ptab_pages_rem_r    <= 7'd0;
-            ptab_num_beats      <= 5'd0;
-            ptab_beat_cnt       <= 5'd0;
-            ptab_sub            <= 2'd0;
-            ptab_beat_last_r    <= 1'b0;
             causal_start_r      <= 13'd0;
             cur_t_last_r        <= 1'b0;
-            ptab_beat_r         <= 128'd0;
-            ptab_rd_wait_r      <= 1'b0;
-            ptab_rd_cap_r       <= 1'b0;
-            ptab_wr_active_r    <= 1'b0;
-            ptab_adv_r          <= 1'b0;
             exp_beat_cnt        <= 8'd0;
             exp_wr_sub          <= 2'd0;
             exp_beat_r          <= 128'd0;
@@ -975,7 +873,6 @@ module attn_flash_dp #(
             q_tm_valid_vec      <= 8'd0;
             tile_start          <= 13'd0;
             rem_len_r           <= 13'd0;
-            pg_rem_r            <= 7'd0;
             cur_tlen            <= 7'd0;
             cur_tlen_m1_r       <= 7'd0;
             words_per_head_m1_r <= 6'd0;
@@ -983,8 +880,6 @@ module attn_flash_dp #(
             tile_k_addr         <= 32'd0;
             tile_v_addr         <= 32'd0;
             tile_kv_bytes       <= 32'd0;
-            pg_idx_r            <= 6'd0;
-            pg_off_beats_r      <= 12'd0;
             cur_tile_beats      <= 24'd0;
             kv_phase_r          <= 2'd0;
             kv_wr_idx           <= 10'd0;
@@ -1163,7 +1058,6 @@ module attn_flash_dp #(
         end else begin
             // Defaults (unconditional rq_in_x/m/s prevents DSP48 CEA1/CEB1 fanout from mac_step)
             done_o       <= 1'b0;
-            bad_o        <= 1'b0;
             rd_busy_r    <= rd_busy_i;
             sram_wr_en_o <= 1'b0;
             rq_in_valid  <= 1'b0;
@@ -1327,7 +1221,6 @@ module attn_flash_dp #(
                     exp_wr_active  <= 1'b0;
                     if (start_i) begin
                         err_o           <= 1'b0;
-                        bad_o           <= 1'b0;
                         q_ld_cnt        <= 10'd0;
                         q_ld_total      <= is_mq_i ? ({3'd0, dim_beats_i} * {6'd0, nq_val}) : {3'd0, dim_beats_i};
                         q_ld_wr_idx     <= 10'd0;
@@ -1355,11 +1248,7 @@ module attn_flash_dp #(
                         init_rem_cfg_r  <= is_mq_i ? ({3'd0, dim_words_i} * {8'd0, nq_val}) : {3'd0, dim_words_i};
                         init_ml_cfg_r   <= is_mq_i ? {nq_val, 4'd0} : 8'd16;
                         causal_start_r  <= block_len_i - {9'd0, nq_val};
-                        ptab_num_pages   <= np_calc_w;
-                        ptab_pages_rem_r <= np_calc_w;
-                        ptab_num_beats   <= np_p3[6:2];
-                        ptab_beat_last_r <= (np_p3[6:2] <= 5'd1);
-                        state            <= ST_LOAD_Q;
+                        state           <= ST_LOAD_Q;
                     end
                 end
 
@@ -1377,18 +1266,7 @@ module attn_flash_dp #(
                         q_ld_pending <= 1'b0;
                         sram_rd_en_r <= 1'b0;
                         if (!q_ld_pending) begin
-                            if (is_mq_i && paged_mode_i) begin
-                                ptab_sel_r       <= 1'b0;
-                                ptab_beat_cnt    <= 5'd0;
-                                ptab_sub         <= 2'd0;
-                                sram_rd_addr_r   <= k_ptab_act_i[ACT_AW+3:4];
-                                sram_rd_en_r     <= 1'b1;
-                                ptab_rd_wait_r   <= 1'b1;
-                                ptab_rd_cap_r    <= 1'b0;
-                                ptab_wr_active_r <= 1'b0;
-                                ptab_adv_r       <= 1'b0;
-                                state            <= ST_PTAB_LOAD;
-                            end else if (exp_cache_hit_r) begin
+                            if (exp_cache_hit_r) begin
                                 init_rem_r        <= init_rem_cfg_r;
                                 init_acc_idx_r    <= 11'd0;
                                 init_rem_active_r <= (init_rem_cfg_r != 12'd0);
@@ -1401,70 +1279,6 @@ module attn_flash_dp #(
                                 exp_cache_valid <= 1'b0;
                                 state           <= ST_EXP_ISSUE;
                             end
-                        end
-                    end
-                end
-
-                ST_PTAB_LOAD: begin
-                    if (ptab_rd_wait_r) begin
-                        ptab_rd_wait_r <= 1'b0;
-                        ptab_rd_cap_r  <= 1'b1;
-                    end else if (ptab_rd_cap_r) begin
-                        ptab_rd_cap_r    <= 1'b0;
-                        ptab_beat_r      <= sram_rd_data_i;
-                        ptab_sub         <= 2'd0;
-                        ptab_wr_active_r <= 1'b1;
-                    end else if (ptab_wr_active_r) begin
-                        if (ptab_entry_bad) begin
-                            ptab_wr_active_r <= 1'b0;
-                            bad_o            <= 1'b1;
-                            done_o           <= 1'b1;
-                            state            <= ST_IDLE;
-                        end else begin
-                            if (ptab_pages_rem_r != 7'd0) begin
-                                ptab_pages_rem_r <= ptab_pages_rem_r - 7'd1;
-                            end
-                            if (ptab_sub == 2'd3) begin
-                                ptab_wr_active_r <= 1'b0;
-                                ptab_sub         <= 2'd0;
-                                ptab_adv_r       <= 1'b1;
-                            end else begin
-                                ptab_sub    <= ptab_sub + 2'd1;
-                                ptab_beat_r <= {32'd0, ptab_beat_r[127:32]};
-                            end
-                        end
-                    end else if (ptab_adv_r) begin
-                        ptab_adv_r <= 1'b0;
-                        if (ptab_beat_last_r) begin
-                            if (!ptab_sel_r) begin
-                                ptab_sel_r       <= 1'b1;
-                                ptab_pages_rem_r <= ptab_num_pages;
-                                ptab_beat_cnt    <= 5'd0;
-                                ptab_beat_last_r <= (ptab_num_beats <= 5'd1);
-                                sram_rd_addr_r   <= v_ptab_act_i[ACT_AW+3:4];
-                                sram_rd_en_r     <= 1'b1;
-                                ptab_rd_wait_r   <= 1'b1;
-                                ptab_rd_cap_r    <= 1'b0;
-                            end else if (exp_cache_hit_r) begin
-                                init_rem_r        <= init_rem_cfg_r;
-                                init_acc_idx_r    <= 11'd0;
-                                init_rem_active_r <= (init_rem_cfg_r != 12'd0);
-                                init_rem_done_r   <= (init_rem_cfg_r <= 12'd1);
-                                init_ml_rem_r     <= init_ml_cfg_r;
-                                init_ml_done_r    <= (init_ml_cfg_r <= 8'd1);
-                                init_ml_idx_r     <= 8'd0;
-                                state             <= first_block_i ? ST_INIT_ZERO : (is_mq_i ? ST_MACRO_SETUP : ST_TILE_SETUP);
-                            end else begin
-                                exp_cache_valid <= 1'b0;
-                                state           <= ST_EXP_ISSUE;
-                            end
-                        end else begin
-                            ptab_beat_cnt    <= ptab_beat_cnt + 5'd1;
-                            ptab_beat_last_r <= (ptab_beat_cnt + 5'd2 >= ptab_num_beats);
-                            sram_rd_addr_r   <= sram_rd_addr_r + {{(ACT_AW-1){1'b0}}, 1'b1};
-                            sram_rd_en_r     <= 1'b1;
-                            ptab_rd_wait_r   <= 1'b1;
-                            ptab_rd_cap_r    <= 1'b0;
                         end
                     end
                 end
@@ -1560,11 +1374,8 @@ module attn_flash_dp #(
                 end
 
                 ST_TILE_SETUP: begin
-                    rem_len_r      <= rem_len;
-                    pg_rem_r       <= cur_pg_rem;
-                    pg_idx_r       <= cur_pg_idx;
-                    pg_off_beats_r <= cur_pg_off * kv_row_beats_i;
-                    state          <= ST_TILE_SETUP_CAP;
+                    rem_len_r <= rem_len;
+                    state     <= ST_TILE_SETUP_CAP;
                 end
 
                 ST_TILE_SETUP_CAP: begin
@@ -1581,10 +1392,6 @@ module attn_flash_dp #(
                     if (is_mq_i) begin
                         if (!mq_pass_r && (tile_start == macro_start) && (tile_start + {6'd0, cur_tlen} == macro_end)) begin
                             macro_single_sub_r <= 1'b1;
-                        end
-                        if (paged_mode_i) begin
-                            tile_k_addr <= k_ptab_rd + {16'd0, pg_off_beats_r, 4'd0};
-                            tile_v_addr <= v_ptab_rd + {16'd0, pg_off_beats_r, 4'd0};
                         end
                         kv_phase_r <= mq_pass_r ? 2'd1 : 2'd0;
                     end else begin
@@ -1877,12 +1684,10 @@ module attn_flash_dp #(
                     if (is_mq_i && !q_tm_valid_vec[cur_q]) begin
                         // No unmasked keys for cur_q in this macro-tile -> skip B1
                         if (cur_q_last_r) begin
-                            mq_pass_r  <= 1'b1;
-                            tile_start <= macro_start;
-                            if (!paged_mode_i) begin
-                                tile_k_addr <= macro_k_addr;
-                                tile_v_addr <= macro_v_addr;
-                            end
+                            mq_pass_r   <= 1'b1;
+                            tile_start  <= macro_start;
+                            tile_k_addr <= macro_k_addr;
+                            tile_v_addr <= macro_v_addr;
                             if (macro_single_sub_r) begin
                                 cur_q        <= 3'd0;
                                 cur_q_last_r <= (nq_m1_eff_r == 3'd0);
@@ -1903,12 +1708,10 @@ module attn_flash_dp #(
                     end else if (aux_h >= num_heads_i) begin
                         if (is_mq_i) begin
                             if (cur_q_last_r) begin
-                                mq_pass_r  <= 1'b1;
-                                tile_start <= macro_start;
-                                if (!paged_mode_i) begin
-                                    tile_k_addr <= macro_k_addr;
-                                    tile_v_addr <= macro_v_addr;
-                                end
+                                mq_pass_r   <= 1'b1;
+                                tile_start  <= macro_start;
+                                tile_k_addr <= macro_k_addr;
+                                tile_v_addr <= macro_v_addr;
                                 if (macro_single_sub_r) begin
                                     cur_q        <= 3'd0;
                                     cur_q_last_r <= (nq_m1_eff_r == 3'd0);

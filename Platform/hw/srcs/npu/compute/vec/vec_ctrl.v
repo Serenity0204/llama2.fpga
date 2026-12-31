@@ -8,8 +8,6 @@
 //   op 1: VEC_ROPE         (int16 -> int8, batched nvec=1..8 w/ cos_sin stride)
 //   op 2: VEC_SWIGLU8      (int8 x int8 w/ LUT256 -> int8, batched nvec=1..8)
 //   op 3: VEC_SWIGLU16_DYN (int16 x int16 w/ LUT257 PWL -> int8 + hpShiftK, batched nvec=1..8)
-//   op 4: VEC_RES_ADD32    (in-place int32 += shifted int32 from SRAM or DDR, batched nvec=1..8)
-//   op 5: VEC_REQUANT      (int32 -> int8, batched nvec=1..8)
 //   op 6: VEC_EMBED        (DDR int8 row -> requant -> sat16/int32 in act_sram)
 //
 // Batched / 128 KiB encoding (100% backward compatible when rs1==0 && rs2==0):
@@ -49,15 +47,15 @@ module vec_ctrl #(
     // Latched config for vec_dp
     output reg         dp_start_o,
     output reg  [2:0]  cfg_op_o,
-    output reg  [16:0] cfg_act0_o,       // x / in / h1 / x32 / in32 / embed_out
-    output reg  [16:0] cfg_act1_o,       // out (norm/rope/requant) / h3 (swiglu) / delta (res_add32)
+    output reg  [16:0] cfg_act0_o,       // x / in / h1 / embed_out
+    output reg  [16:0] cfg_act1_o,       // out (norm/rope) / h3 (swiglu)
     output reg  [16:0] cfg_act2_o,       // out (swiglu8/16)
     output reg  [16:0] cfg_tmp_act_o,    // tmp_act (swiglu16_dyn)
     output reg  [12:0] cfg_size_o,       // size or dim (1..4096)
     output reg  [7:0]  cfg_head_size_o,  // headSize (2..128)
-    output reg         cfg_flag_o,       // is_int32 (norm/embed) / delta_from_ddr (res_add32)
-    output reg  [31:0] cfg_ddr_addr_o,   // norm_rq / cos_sin / lut / delta_ddr / row_ddr
-    output reg  signed [31:0] cfg_eps_or_shift_o, // eps (norm) / shiftK (res_add32)
+    output reg         cfg_flag_o,       // is_int32 (norm/embed)
+    output reg  [31:0] cfg_ddr_addr_o,   // norm_rq / cos_sin / lut / row_ddr
+    output reg  signed [31:0] cfg_eps_or_shift_o, // eps (norm)
     output reg  signed [31:0] cfg_rq_m_o,
     output reg  [31:0]        cfg_rq_s_o,
 
@@ -70,8 +68,6 @@ module vec_ctrl #(
     localparam [5:0] OP_ROPE        = 6'd1;
     localparam [5:0] OP_SWIGLU8     = 6'd2;
     localparam [5:0] OP_SWIGLU16DYN = 6'd3;
-    localparam [5:0] OP_RES_ADD32   = 6'd4;
-    localparam [5:0] OP_REQUANT     = 6'd5;
     localparam [5:0] OP_EMBED       = 6'd6;
 
     localparam [31:0] STATUS_OK  = 32'd0;
@@ -136,7 +132,6 @@ module vec_ctrl #(
     reg        emb_sz_ok_r;
     reg        dim_ok_r;
     reg        hs_ok_r;
-    reg        shiftk_ok_r;
     reg        nvec_ok_r;
     reg        st0_ok_r, st1_ok_r, st2_ok_r;
     reg        a0_al_r, a1_al_r, a2_al_r, tmp_al_r, ddr_al_r;
@@ -177,14 +172,6 @@ module vec_ctrl #(
                        (end_a0_sz2 <= act_lim) && (end_a1_sz2 <= act_lim) &&
                        (end_a2_sz1 <= act_lim) && (end_tmp_al16 <= act_lim_tmp);
 
-    wire ok_res_add32 = (op_r == OP_RES_ADD32) && nvec_ok_r && sz1_ok_r && shiftk_ok_r &&
-                        a0_al_r && st0_ok_r && (end_a0_sz4 <= act_lim) &&
-                        (f_flag ? (ddr_al_r && st2_ok_r) : (a1_al_r && st1_ok_r && (end_a1_sz4 <= act_lim)));
-
-    wire ok_requant = (op_r == OP_REQUANT) && nvec_ok_r && sz1_ok_r &&
-                      a0_al_r && a1_al_r && st0_ok_r && st1_ok_r &&
-                      (end_a0_sz4 <= act_lim) && (end_a1_sz1 <= act_lim);
-
     wire ok_embed = (op_r == OP_EMBED) && (f_nvec_m1 == 4'd0) && emb_sz_ok_r &&
                     a0_al_r && ddr_al_r && (end_a0_nrm <= act_lim);
 
@@ -192,8 +179,6 @@ module vec_ctrl #(
     reg        ok_rope_pre_r;
     reg        ok_swiglu8_r;
     reg        ok_swiglu16_r;
-    reg        ok_res_add32_r;
-    reg        ok_requant_r;
     reg        ok_embed_r;
 
     wire [15:0] sz_for_len = (op_r == OP_EMBED) ? f_a1[15:0] :
@@ -233,7 +218,6 @@ module vec_ctrl #(
             emb_sz_ok_r        <= 1'b0;
             dim_ok_r           <= 1'b0;
             hs_ok_r            <= 1'b0;
-            shiftk_ok_r        <= 1'b0;
             nvec_ok_r          <= 1'b0;
             st0_ok_r           <= 1'b0;
             st1_ok_r           <= 1'b0;
@@ -247,8 +231,6 @@ module vec_ctrl #(
             ok_rope_pre_r      <= 1'b0;
             ok_swiglu8_r       <= 1'b0;
             ok_swiglu16_r      <= 1'b0;
-            ok_res_add32_r     <= 1'b0;
-            ok_requant_r       <= 1'b0;
             ok_embed_r         <= 1'b0;
             done_o             <= 1'b0;
             result_o           <= 32'd0;
@@ -301,7 +283,6 @@ module vec_ctrl #(
                     emb_sz_ok_r <= (f_a1[15:0] >= 16'd1 && f_a1[15:0] <= 16'd4096);
                     dim_ok_r    <= (f_a2[15:0] >= 16'd2 && f_a2[15:0] <= 16'd4096);
                     hs_ok_r     <= (f_a3 >= 16'd2 && f_a3 <= 16'd128);
-                    shiftk_ok_r <= (f_arg1_hi >= -32'sd16) && (f_arg1_hi <= 32'sd24);
                     nvec_ok_r   <= (f_nvec_m1 < 4'd8);
                     st0_ok_r    <= (f_nvec_m1 == 4'd0) || (f_stride0[3:0] == 4'd0);
                     st1_ok_r    <= (f_nvec_m1 == 4'd0) || (f_stride1[3:0] == 4'd0);
@@ -339,14 +320,12 @@ module vec_ctrl #(
                     ok_rope_pre_r  <= ok_rope_pre;
                     ok_swiglu8_r   <= ok_swiglu8;
                     ok_swiglu16_r  <= ok_swiglu16;
-                    ok_res_add32_r <= ok_res_add32;
-                    ok_requant_r   <= ok_requant;
                     ok_embed_r     <= ok_embed;
                     state          <= ST_CHECK3;
                 end
 
                 ST_CHECK3: begin
-                    if (ok_rmsnorm_r || ok_swiglu8_r || ok_swiglu16_r || ok_res_add32_r || ok_requant_r || ok_embed_r) begin
+                    if (ok_rmsnorm_r || ok_swiglu8_r || ok_swiglu16_r || ok_embed_r) begin
                         if (ok_swiglu16_r) begin
                             vec_shifts_o     <= 32'd0;
                             vec_shift_dirs_o <= 8'd0;
@@ -397,7 +376,7 @@ module vec_ctrl #(
                                 vec_idx_r  <= vec_idx_r + 3'd1;
                                 cfg_act0_o <= cfg_act0_o + {1'b0, stride0_r};
                                 cfg_act1_o <= cfg_act1_o + {1'b0, stride1_r};
-                                if ((op_r == OP_ROPE) || (op_r == OP_RES_ADD32 && cfg_flag_o)) begin
+                                if (op_r == OP_ROPE) begin
                                     cfg_ddr_addr_o <= cfg_ddr_addr_o + {16'd0, stride2_r};
                                 end else begin
                                     cfg_act2_o <= cfg_act2_o + {1'b0, stride2_r};

@@ -128,7 +128,6 @@ bool Attention::tryDecodeNpu(Span<const int8_t> q, const KVCache& kvCache, int l
 
     ScopedProfile profile(ProfileOp::AttnScores);
     CacheOps::cleanRange(qPtr, dim);
-    CacheOps::cleanRange(params.softmaxTable.exp.data(), 1024u * sizeof(int32_t));
     if (!NPUDriver::dmaLoad(0u, qPtr, static_cast<uint16_t>(dim)).ok())
     {
         return false;
@@ -218,7 +217,6 @@ bool Attention::tryPrefillNpu(MatrixView<const int8_t> qBatch, const KVCache& kv
         }
     }
 
-    CacheOps::cleanRange(params.softmaxTable.exp.data(), 1024u * sizeof(int32_t));
     for (int offset = 0; offset < totalPositions;)
     {
         const int remaining = totalPositions - offset;

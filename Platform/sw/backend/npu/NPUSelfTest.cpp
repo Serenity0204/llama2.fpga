@@ -231,126 +231,6 @@ namespace
         return true;
     }
 
-    bool testAttentionGqa()
-    {
-        constexpr int NUM_HEADS = 4;
-        constexpr int KV_MUL = 2;
-        constexpr int NUM_KV_HEADS = NUM_HEADS / KV_MUL;
-        constexpr int HEAD_SIZE = 8;
-        constexpr int DIM = NUM_HEADS * HEAD_SIZE;       // 32
-        constexpr int KV_DIM = NUM_KV_HEADS * HEAD_SIZE; // 16
-        constexpr int BLOCK_LEN = 4;
-        constexpr int SCORE_ROW_INTS = 4;
-
-        AlignedBuffer<int8_t> q(DIM);
-        AlignedBuffer<int8_t> k(BLOCK_LEN * KV_DIM);
-        AlignedBuffer<int8_t> v(BLOCK_LEN * KV_DIM);
-        AlignedBuffer<int32_t> scores(BLOCK_LEN * SCORE_ROW_INTS);
-        AlignedBuffer<int32_t> probs(BLOCK_LEN * SCORE_ROW_INTS);
-        AlignedBuffer<int32_t> acc(DIM);
-
-        for (int i = 0; i < DIM; ++i) q[static_cast<size_t>(i)] = static_cast<int8_t>(((i * 7) % 23) - 11);
-        for (int i = 0; i < BLOCK_LEN * KV_DIM; ++i)
-        {
-            k[static_cast<size_t>(i)] = static_cast<int8_t>(((i * 5 + 3) % 19) - 9);
-            v[static_cast<size_t>(i)] = static_cast<int8_t>(((i * 11 + 1) % 21) - 10);
-        }
-        for (int t = 0; t < BLOCK_LEN; ++t)
-        {
-            for (int h = 0; h < NUM_HEADS; ++h)
-            {
-                probs[static_cast<size_t>(t * SCORE_ROW_INTS + h)] = (t * 3 + h * 7 + 1) * 1024;
-            }
-        }
-
-        CacheOps::cleanRange(q.data(), DIM);
-        CacheOps::cleanRange(k.data(), BLOCK_LEN * KV_DIM);
-        CacheOps::cleanRange(v.data(), BLOCK_LEN * KV_DIM);
-        CacheOps::cleanRange(scores.data(), BLOCK_LEN * SCORE_ROW_INTS * sizeof(int32_t));
-        if (!NPUDriver::dmaLoad(0u, q.data(), DIM).ok())
-        {
-            return fail("attn q dmaLoad failed");
-        }
-
-        NPUDriver::AttnScoresCmd sCmd = {0u, k.data(), scores.data(), BLOCK_LEN, NUM_HEADS, KV_MUL, HEAD_SIZE};
-        if (!NPUDriver::attnScores(sCmd).ok())
-        {
-            return fail("attnScores failed");
-        }
-        CacheOps::invalidateRange(scores.data(), BLOCK_LEN * SCORE_ROW_INTS * sizeof(int32_t));
-
-        for (int t = 0; t < BLOCK_LEN; ++t)
-        {
-            for (int h = 0; h < NUM_HEADS; ++h)
-            {
-                const int kh = h / KV_MUL;
-                int32_t ref = 0;
-                for (int i = 0; i < HEAD_SIZE; ++i)
-                {
-                    ref += static_cast<int32_t>(q[static_cast<size_t>(h * HEAD_SIZE + i)]) *
-                           static_cast<int32_t>(k[static_cast<size_t>(t * KV_DIM + kh * HEAD_SIZE + i)]);
-                }
-                if (scores[static_cast<size_t>(t * SCORE_ROW_INTS + h)] != ref)
-                {
-                    return fail("attnScores GQA mismatch");
-                }
-            }
-        }
-
-        // Split BLOCK_LEN=4 into two 2-row chunks to test accumulate=true.
-        constexpr uint16_t ACC_ACT = 0u;
-        constexpr uint16_t PROBS_ACT = DIM * sizeof(int32_t);
-        constexpr uint16_t CHUNK_PROBS_BYTES = 2 * SCORE_ROW_INTS * sizeof(int32_t);
-
-        CacheOps::cleanRange(probs.data(), BLOCK_LEN * SCORE_ROW_INTS * sizeof(int32_t));
-        if (!NPUDriver::dmaLoad(PROBS_ACT, probs.data(), CHUNK_PROBS_BYTES).ok())
-        {
-            return fail("attn probs chunk0 dmaLoad failed");
-        }
-        NPUDriver::AttnValuesCmd vCmd0 = {PROBS_ACT, ACC_ACT, v.data(), 2, NUM_HEADS, KV_MUL, HEAD_SIZE, false};
-        if (!NPUDriver::attnValues(vCmd0).ok())
-        {
-            return fail("attnValues chunk0 failed");
-        }
-
-        if (!NPUDriver::dmaLoad(PROBS_ACT, probs.data() + 2 * SCORE_ROW_INTS, CHUNK_PROBS_BYTES).ok())
-        {
-            return fail("attn probs chunk1 dmaLoad failed");
-        }
-        NPUDriver::AttnValuesCmd vCmd1 = {PROBS_ACT, ACC_ACT, v.data() + 2 * KV_DIM, 2, NUM_HEADS, KV_MUL, HEAD_SIZE, true};
-        if (!NPUDriver::attnValues(vCmd1).ok())
-        {
-            return fail("attnValues chunk1 accumulate failed");
-        }
-
-        CacheOps::cleanRange(acc.data(), DIM * sizeof(int32_t));
-        if (!NPUDriver::dmaStore(acc.data(), ACC_ACT, DIM * sizeof(int32_t)).ok())
-        {
-            return fail("attn acc dmaStore failed");
-        }
-        CacheOps::invalidateRange(acc.data(), DIM * sizeof(int32_t));
-
-        for (int h = 0; h < NUM_HEADS; ++h)
-        {
-            const int kh = h / KV_MUL;
-            for (int i = 0; i < HEAD_SIZE; ++i)
-            {
-                int32_t ref = 0;
-                for (int t = 0; t < BLOCK_LEN; ++t)
-                {
-                    ref += probs[static_cast<size_t>(t * SCORE_ROW_INTS + h)] *
-                           static_cast<int32_t>(v[static_cast<size_t>(t * KV_DIM + kh * HEAD_SIZE + i)]);
-                }
-                if (acc[static_cast<size_t>(h * HEAD_SIZE + i)] != ref)
-                {
-                    return fail("attnValues GQA accumulate mismatch");
-                }
-            }
-        }
-
-        return true;
-    }
-
     bool testV6Nvec8AndAsync(Backend& npu)
     {
         constexpr int NVEC = 8;
@@ -444,6 +324,7 @@ namespace
             x32[static_cast<size_t>(i)] = ((i * 65521) % 2000000) - 1000000;
             nrmRq[static_cast<size_t>(i)] = {2048 + i * 13, 18};
         }
+        CacheOps::cleanRange(nrmRq.data(), nrmRq.byteSize());
         NormWeights nw = {nrmRq.asSpan()};
         npu.rmsNorm(x16.asSpan(), nw, 1024, got8.asSpan());
         cpuRmsNorm(x16.asSpan(), nw, 1024, ref8.asSpan());
@@ -466,6 +347,7 @@ namespace
             cs[static_cast<size_t>(f)] = static_cast<int16_t>(16384 - f * 1500);
             cs[static_cast<size_t>(ROPE_HS / 2 + f)] = static_cast<int16_t>(f * 1700 - 4000);
         }
+        CacheOps::cleanRange(cs.data(), cs.byteSize());
         const Requant ropeRq = {1024, 18};
         npu.ropeRotate(x16.asSpan(), cs.asSpan(), ROPE_HS, ropeRq, got8.asSpan());
         cpuRopeRotate(x16.asSpan(), cs.asSpan(), ROPE_HS, ropeRq, ref8.asSpan());
@@ -490,6 +372,7 @@ namespace
             h1_8[static_cast<size_t>(i)] = static_cast<int8_t>(((i * 37) % 255) - 127);
             h3_8[static_cast<size_t>(i)] = static_cast<int8_t>(((i * 53) % 255) - 127);
         }
+        CacheOps::cleanRange(lut257.data(), lut257.byteSize());
         const Requant swRq = {1500, 16};
         npu.swiglu(h1_8.asSpan(), h3_8.asSpan(), lut257.asSpan().subspan(0u, 256u), swRq, swGot.asSpan());
         cpuSwiglu(h1_8.asSpan(), h3_8.asSpan(), lut257.asSpan().subspan(0u, 256u), swRq, swRef.asSpan());
@@ -515,63 +398,6 @@ namespace
         if (gotK != refK || memcmp(swGot.data(), swRef.data(), SW_SZ) != 0)
         {
             return fail("v6 VEC_SWIGLU16_DYN mismatch");
-        }
-
-        // 5. VEC_RES_ADD32 (SRAM + shiftK=-2)
-        constexpr int RA_SZ = 16;
-        AlignedBuffer<int32_t> raX(RA_SZ);
-        AlignedBuffer<int32_t> raD(RA_SZ);
-        AlignedBuffer<int32_t> raOut(RA_SZ);
-        for (int i = 0; i < RA_SZ; ++i)
-        {
-            raX[static_cast<size_t>(i)] = (i % 2 == 0) ? 2147483000 : -100000;
-            raD[static_cast<size_t>(i)] = (i % 2 == 0) ? 1000 : -500;
-        }
-        CacheOps::cleanRange(raX.data(), RA_SZ * sizeof(int32_t));
-        CacheOps::cleanRange(raD.data(), RA_SZ * sizeof(int32_t));
-        NPUDriver::VecResAdd32Cmd raCmd = {};
-        raCmd.x32Act = 0u;
-        raCmd.deltaAct = 64u;
-        raCmd.size = RA_SZ;
-        raCmd.shiftK = -2;
-        if (!NPUDriver::dmaLoad(0u, raX.data(), RA_SZ * sizeof(int32_t)).ok() ||
-            !NPUDriver::dmaLoad(64u, raD.data(), RA_SZ * sizeof(int32_t)).ok() ||
-            !NPUDriver::vecResAdd32(raCmd).ok() ||
-            !NPUDriver::dmaStore(raOut.data(), 0u, RA_SZ * sizeof(int32_t)).ok())
-        {
-            return fail("v6 VEC_RES_ADD32 exec failed");
-        }
-        CacheOps::invalidateRange(raOut.data(), RA_SZ * sizeof(int32_t));
-        for (int i = 0; i < RA_SZ; ++i)
-        {
-            const int32_t exp = sat32(static_cast<int64_t>(raX[static_cast<size_t>(i)]) +
-                                      static_cast<int64_t>(raD[static_cast<size_t>(i)]) * 4);
-            if (raOut[static_cast<size_t>(i)] != exp)
-            {
-                return fail("v6 VEC_RES_ADD32 mismatch");
-            }
-        }
-
-        // 6. VEC_REQUANT
-        AlignedBuffer<int8_t> rqGot(RA_SZ);
-        AlignedBuffer<int8_t> rqRef(RA_SZ);
-        const Requant rqCfg = {1024, 15};
-        NPUDriver::VecRequantCmd rqCmd = {};
-        rqCmd.in32Act = 0u;
-        rqCmd.out8Act = 64u;
-        rqCmd.size = RA_SZ;
-        rqCmd.rq = rqCfg;
-        if (!NPUDriver::dmaLoad(0u, raD.data(), RA_SZ * sizeof(int32_t)).ok() ||
-            !NPUDriver::vecRequant(rqCmd).ok() ||
-            !NPUDriver::dmaStore(rqGot.data(), 64u, RA_SZ).ok())
-        {
-            return fail("v6 VEC_REQUANT exec failed");
-        }
-        CacheOps::invalidateRange(rqGot.data(), RA_SZ);
-        cpuRequantizeAll(raD.asSpan(), rqCfg, rqRef.asSpan());
-        if (memcmp(rqGot.data(), rqRef.data(), RA_SZ) != 0)
-        {
-            return fail("v6 VEC_REQUANT mismatch");
         }
 
         return true;
@@ -809,25 +635,23 @@ namespace
             return fail("v8 VEC_EMBED int32 mismatch");
         }
 
-        // 3. ATTN_FLASH_MQ: Causal NQ=4 + Paged KV page_len=16
+        // 3. ATTN_FLASH_MQ: Causal NQ=4 (contiguous) vs single-query ATTN_FLASH check
         {
             constexpr int NUM_HEADS = 4;
             constexpr int KV_MUL = 2;
             constexpr int NUM_KV_HEADS = NUM_HEADS / KV_MUL;
             constexpr int HEAD_SIZE = 16;
-            constexpr int ADIM = NUM_HEADS * HEAD_SIZE;       // 64
-            constexpr int KV_DIM = NUM_KV_HEADS * HEAD_SIZE;  // 32
+            constexpr int ADIM = NUM_HEADS * HEAD_SIZE;      // 64
+            constexpr int KV_DIM = NUM_KV_HEADS * HEAD_SIZE; // 32
             constexpr int NQ = 4;
             constexpr int TOTAL_LEN = 36;
-            constexpr int PAGE_LEN = 16;
-            constexpr int NUM_PAGES = (TOTAL_LEN + PAGE_LEN - 1) / PAGE_LEN; // 3
 
             AlignedBuffer<int8_t> q(static_cast<size_t>(NQ * ADIM));
             AlignedBuffer<int8_t> k(static_cast<size_t>(TOTAL_LEN * KV_DIM));
             AlignedBuffer<int8_t> v(static_cast<size_t>(TOTAL_LEN * KV_DIM));
             AlignedBuffer<int32_t> expLut(1024u);
             AlignedBuffer<int8_t> outCausal(static_cast<size_t>(NQ * ADIM));
-            AlignedBuffer<int8_t> outPaged(static_cast<size_t>(NQ * ADIM));
+            AlignedBuffer<int8_t> outSingle(static_cast<size_t>(ADIM));
 
             for (size_t i = 0; i < q.size(); ++i) q[i] = static_cast<int8_t>(((i * 9 + 3) % 31) - 15);
             for (size_t i = 0; i < k.size(); ++i)
@@ -850,7 +674,7 @@ namespace
                 return fail("v8 ATTN_FLASH_MQ q dmaLoad failed");
             }
 
-            // 3a. Contiguous Causal NQ=4
+            // Contiguous Causal NQ=4 (encodes nqM1 & causalTail in arg1[3:0])
             NPUDriver::AttnFlashMqCmd cCmd = {};
             cCmd.qAct = 0u;
             cCmd.outAct = 0x10000u;
@@ -863,7 +687,6 @@ namespace
             cCmd.headSize = HEAD_SIZE;
             cCmd.numQueries = NQ;
             cCmd.causalTail = true;
-            cCmd.pagedMode = false;
             cCmd.firstBlock = true;
             cCmd.lastBlock = true;
             cCmd.scoreRq = scoreRq;
@@ -877,60 +700,33 @@ namespace
             }
             CacheOps::invalidateRange(outCausal.data(), outCausal.byteSize());
 
-            // 3b. Paged KV (page_len=16, reversed page order!)
-            AlignedBuffer<int8_t> kPages[NUM_PAGES];
-            AlignedBuffer<int8_t> vPages[NUM_PAGES];
-            AlignedBuffer<uint32_t> kTab(4u); // 16B aligned
-            AlignedBuffer<uint32_t> vTab(4u);
-            for (int p = 0; p < NUM_PAGES; ++p)
-            {
-                const int slot = NUM_PAGES - 1 - p;
-                const size_t pBytes = static_cast<size_t>(PAGE_LEN * KV_DIM);
-                kPages[slot].resize(pBytes);
-                vPages[slot].resize(pBytes);
-                const int rowOff = p * PAGE_LEN;
-                const int copyRows = (TOTAL_LEN - rowOff < PAGE_LEN) ? (TOTAL_LEN - rowOff) : PAGE_LEN;
-                memcpy(kPages[slot].data(), k.data() + static_cast<size_t>(rowOff * KV_DIM),
-                       static_cast<size_t>(copyRows * KV_DIM));
-                memcpy(vPages[slot].data(), v.data() + static_cast<size_t>(rowOff * KV_DIM),
-                       static_cast<size_t>(copyRows * KV_DIM));
-                CacheOps::cleanRange(kPages[slot].data(), pBytes);
-                CacheOps::cleanRange(vPages[slot].data(), pBytes);
-#if defined(__riscv)
-                kTab[static_cast<size_t>(p)] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kPages[slot].data()));
-                vTab[static_cast<size_t>(p)] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(vPages[slot].data()));
-#else
-                kTab[static_cast<size_t>(p)] = NPUDriver::encodeHostPtr(kPages[slot].data());
-                vTab[static_cast<size_t>(p)] = NPUDriver::encodeHostPtr(vPages[slot].data());
-#endif
-            }
-            CacheOps::cleanRange(kTab.data(), 16u);
-            CacheOps::cleanRange(vTab.data(), 16u);
-            if (!NPUDriver::dmaLoad(0x2000u, kTab.data(), 16u).ok() ||
-                !NPUDriver::dmaLoad(0x2100u, vTab.data(), 16u).ok())
-            {
-                return fail("v8 ATTN_FLASH_MQ page table dmaLoad failed");
-            }
+            // Verify query qi=NQ-1 (sees all TOTAL_LEN keys) matches single-query ATTN_FLASH bit-exactly.
+            NPUDriver::AttnFlashCmd fCmd = {};
+            fCmd.qAct = static_cast<uint32_t>((NQ - 1) * ADIM);
+            fCmd.outAct = 0x11000u;
+            fCmd.keysDdr = k.data();
+            fCmd.valuesDdr = v.data();
+            fCmd.expLutDdr = expLut.data();
+            fCmd.blockLen = TOTAL_LEN;
+            fCmd.numHeads = NUM_HEADS;
+            fCmd.kvMul = KV_MUL;
+            fCmd.headSize = HEAD_SIZE;
+            fCmd.firstBlock = true;
+            fCmd.lastBlock = true;
+            fCmd.scoreRq = scoreRq;
+            fCmd.attendRq = attendRq;
 
-            NPUDriver::AttnFlashMqCmd pCmd = cCmd;
-            pCmd.pagedMode = true;
-            pCmd.pageLenCode = 0u; // 16
-            pCmd.kPtabAct = 0x2000u;
-            pCmd.vPtabAct = 0x2100u;
-            pCmd.outAct = 0x11000u;
-
-            CacheOps::cleanRange(outPaged.data(), outPaged.byteSize());
-            if (!NPUDriver::attnFlashMq(pCmd).ok() ||
-                !NPUDriver::dmaStore(outPaged.data(), 0x11000u, static_cast<uint16_t>(outPaged.byteSize())).ok())
+            CacheOps::cleanRange(outSingle.data(), outSingle.byteSize());
+            if (!NPUDriver::attnFlash(fCmd).ok() ||
+                !NPUDriver::dmaStore(outSingle.data(), 0x11000u, static_cast<uint16_t>(outSingle.byteSize())).ok())
             {
-                return fail("v8 ATTN_FLASH_MQ paged failed");
+                return fail("v8 ATTN_FLASH compare failed");
             }
-            CacheOps::invalidateRange(outPaged.data(), outPaged.byteSize());
-
-            // Since TILE_LEN_MQ=16 divides page_len=16, contiguous and paged outputs MUST be bit-identical!
-            if (memcmp(outCausal.data(), outPaged.data(), outCausal.byteSize()) != 0)
+            CacheOps::invalidateRange(outSingle.data(), outSingle.byteSize());
+            if (memcmp(outCausal.data() + static_cast<size_t>((NQ - 1) * ADIM), outSingle.data(),
+                       static_cast<size_t>(ADIM)) != 0)
             {
-                return fail("v8 ATTN_FLASH_MQ causal vs paged mismatch");
+                return fail("v8 ATTN_FLASH_MQ vs ATTN_FLASH mismatch");
             }
         }
         return true;
@@ -942,7 +738,7 @@ bool NPUSelfTest::run()
 {
     Backend npu;
     npu.setUseNpu(true);
-    if (!testScalarAndDma() || !testLinearInt8(npu) || !testLinearInt4(npu) || !testAttentionGqa() ||
+    if (!testScalarAndDma() || !testLinearInt8(npu) || !testLinearInt4(npu) ||
         !testV6Nvec8AndAsync(npu) || !testV6VecUnit(npu) || !testV6AttnFlash() || !testV8Features())
     {
         return false;

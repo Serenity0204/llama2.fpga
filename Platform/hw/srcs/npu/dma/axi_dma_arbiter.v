@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Muxes axi_rd_dma and axi_wr_dma ports across active NPU unit
-// (sys_unit, linear_unit, vec_unit [read-only], attn_unit). Only one unit is active at a time.
+// (sys_unit, linear_unit, vec_unit [read-only], attn_unit [read-only]). Only one unit is active at a time.
 // Includes a 1-cycle registered command slice on rd_cmd_* -> axi_rd_dma (H6) to
 // break the u_dispatcher/active_unit_r -> u_rd_dma/cur_addr/CE timing path.
 //////////////////////////////////////////////////////////////////////////////////
@@ -73,14 +73,6 @@ module axi_dma_arbiter (
     input  wire         lin_wr_in_valid,
     input  wire [127:0] lin_wr_in_data,
     input  wire [15:0]  lin_wr_in_strb,
-
-    // attn_unit write DMA client
-    input  wire         attn_wr_cmd_valid,
-    input  wire [31:0]  attn_wr_cmd_addr,
-    input  wire [23:0]  attn_wr_cmd_total_beats,
-    input  wire         attn_wr_in_valid,
-    input  wire [127:0] attn_wr_in_data,
-    input  wire [15:0]  attn_wr_in_strb,
 
     // Handshake / status between axi_wr_dma and units (slice-aware)
     input  wire         wr_cmd_ready_in,
@@ -173,13 +165,6 @@ module axi_dma_arbiter (
                 mux_rd_cmd_row_stride = attn_rd_cmd_row_stride;
                 mux_rd_cmd_num_rows   = attn_rd_cmd_num_rows;
                 rd_out_ready          = attn_rd_out_ready;
-
-                mux_wr_cmd_valid       = attn_wr_cmd_valid;
-                mux_wr_cmd_addr        = attn_wr_cmd_addr;
-                mux_wr_cmd_total_beats = attn_wr_cmd_total_beats;
-                wr_in_valid            = attn_wr_in_valid;
-                wr_in_data             = attn_wr_in_data;
-                wr_in_strb             = attn_wr_in_strb;
             end
             default: begin
                 mux_rd_cmd_valid = 1'b0;
