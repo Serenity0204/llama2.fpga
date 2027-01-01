@@ -26,7 +26,7 @@ This repository runs quantized Llama-family inference (`stories260K`, `stories15
   - **On-Chip Activation SRAM (`npu/memory/`)**: **`128 KiB`** shared `act_sram` (`8192 × 128b`, 32 BRAM36) holding full resident decode activations and 8-token prefill tiles on chip.
   - **Linear Engine (`npu/compute/linear/`)**: `NVEC = 8` dual-lane DSP48E1 SIMD streaming GEMV/GEMM unit (`funct3 = 4`) supporting hardware `W8`, packed `W6`, and group-scaled `W4` unpacking plus per-vector dynamic-shift `EPI_RES32` residual accumulation and fused classifier `Argmax`.
   - **Vector Processing Unit (`npu/compute/vec/`)**: Batched read-only-DMA VPU (`funct3 = 5`, `nvec = 1..8`) executing `RMSNorm` (`int16`/`int32`), `RoPE`, `SwiGLU` (`int8` & dynamic-shift `int16`), and hardware `VEC_EMBED`.
-  - **FlashAttention Unit (`npu/compute/attn/`)**: Read-only-DMA 4-lane parallel hardware online-softmax GQA FlashAttention (`funct3 = 6`) supporting single-query decode (`ATTN_FLASH`) and causal multi-query prefill (`ATTN_FLASH_MQ`, `NQ = 1..8`, `{causalTail, nqM1[2:0]}` packed into `arg1[3:0]`).
+  - **Composable FlashAttention Tile Unit (`npu/compute/attn/`)**: Read-only-DMA 4-lane parallel online-softmax GQA FlashAttention datapath (`funct3 = 6`) exposing 5 composable micro-ops (`TILE_INIT`, `TILE_SCORE`, `TILE_SOFTMAX`, `TILE_VALUE`, `TILE_FINALIZE`) orchestrated by software `FlashAttention.cpp` (`TILE_K = 64` single-query decode and causal multi-query prefill, `NQ = 1..8`).
 
 ### Extended ISA (`CUSTOM-0`)
 
@@ -116,10 +116,10 @@ LLMConsole (@LLM1 UART, ModelLoader, CycleCounter, Profiler)
           ├── GreedySampler (argmax)
           └── Transformer
                 ├── prefill()      : 128 KiB act_sram Resident Multi-Token Batch prefill
-                │                    (NVEC=8 GEMM + Batched VPU + ATTN_FLASH_MQ + direct KV DMA)
+                │                    (NVEC=8 GEMM + Batched VPU + FlashAttention + direct KV DMA)
                 ├── decode()       : 128 KiB act_sram Resident Decode (100% NPU math)
                 ├── Backend        : if (useNpu) -> NPUDriver (CUSTOM-0) else -> CPUKernels
-                └── Attention      : if (useNpu) -> ATTN_FLASH / MQ     else -> CPU two-pass
+                └── FlashAttention : TILE_K=64 online softmax (5 NPU tile micro-ops or bit-exact CPU)
 ```
 
 | Directory | Key Files | Responsibility |
@@ -131,7 +131,7 @@ LLMConsole (@LLM1 UART, ModelLoader, CycleCounter, Profiler)
 | `model/` | `ModelConfig`, `ModelWeights`, `ModelLoader` | `.lmdl` image header/checksum validation and typed views over `LQI8 v4` / `v5 HDR` quantized tensors. |
 | `kvcache/` | `KVCache` | Concrete single-sequence KV cache with direct `keyRow`/`valRow` and `keysSlice`/`valuesSlice` pointers for zero-copy NPU AXI DMA writes and reads. |
 | `backend/` | `CPUKernels`, `Backend`, `npu/NPUSelfTest` | Flat free-function CPU integer kernels (`CPUKernels`), concrete `Backend` dispatching NPU vs. CPU via `useNpu`, and startup NPU self-test. |
-| `engine/` | `Attention`, `GreedySampler`, `Transformer`, `InferenceEngine` | Concrete `InferenceEngine::run()`, `Transformer` (`prefill`/`forwardBatch`/`decode`), `Attention` (hardware FlashAttention + CPU baseline), and `GreedySampler`. |
+| `engine/` | `FlashAttention`, `GreedySampler`, `Transformer`, `InferenceEngine` | Concrete `InferenceEngine::run()`, `Transformer` (`prefill`/`forwardBatch`/`decode`), CUDA-style `FlashAttention` (`TILE_K=64` online softmax calling 5 composable NPU tile micro-ops or bit-exact CPU fallback), and `GreedySampler`. |
 | `console/` | `Menu`, `LLMConsole` | Serial interactive menu (`t`/`i`/`s`), `@LLM1` framed UART protocol, and 2 KiB non-blocking TX ring buffer for live token streaming. |
 | `host/` | `HostCheck.cpp`, `FakeNPU.cpp`, `NPUVectorGen.cpp` | Host-compiled verification harness (`GEMM == GEMV` & FP32 top-1 checks), bit-exact NPU behavioral model, and RTL simulation vector generator. |
 
@@ -254,14 +254,17 @@ python3 Platform/tools/quantize_llama2.py \
 
 ## Optimizations & Performance
 
-Measured on the **Arty A7-100T** at **150 MHz CPU + pruned NPU (`0x4E08_0880`, `128 KiB act_sram`) + DDR3-800** (`PROFILE=0`, `40,901` LUTs / `50,435` FFs / `94.5` BRAM36 / `189` DSP48E1, `WNS = +0.021 ns`, `0` failing endpoints) with **128 KiB SRAM-resident multi-token batch prefill**, read-only `CacheOps::cleanRange` cleanup, and **live UART token streaming**:
+Measured on the **Arty A7-100T** at **150 MHz CPU + modular NPU (`0x4E08_0880`, `128 KiB act_sram`) + DDR3-800** (`PROFILE=0`, `40,343` LUTs / `50,039` FFs / `95.5` BRAM36 / `189` DSP48E1, `WNS = +0.062 ns`, `0` failing endpoints) with **software-orchestrated `TILE_K=64` `FlashAttention`**, **128 KiB SRAM-resident multi-token batch prefill**, read-only `CacheOps::cleanRange` cleanup, and **live UART token streaming**:
 
-| Model | Quant / Format | Prompt / Gen | TTFT (s) | Decode (tok/s) | Overall (tok/s) | Total (s) | Parity vs. `FakeNPU` |
-|---|---|---:|---:|---:|---:|---:|---|
-| `stories260K` | `int8` | 5 / 128 | **0.0015** | **1,158.64** | **1,151.70** | **0.1111** | **0/128 diffs** |
-| `supra50M` | `int8` (HDR) | 40 / 98 | **0.2494** | **24.78** | **23.54** | **4.1634** | **0/98 diffs** |
-| `stories110M-w4c6` | `w4c6` | 5 / 128 | **0.0571** | **20.13** | **20.11** | **6.3659** | **0/128 diffs** |
-| `smollm2-135M-w4c6` | `w4c6` (HDR) | 35 / 128 | **0.5029** | **14.74** | **14.04** | **9.1184** | **0/128 diffs** |
+| Model | Quant / Format | Backend | Prompt / Gen | TTFT (s) | Decode (tok/s) | Overall (tok/s) | Total (s) | Parity vs. `FakeNPU` |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `stories260K` | `int8` | NPU (`USE_NPU=1`) | 5 / 128 | **0.0016** | **1,119.86** | **1,113.37** | **0.1150** | **0/128 diffs** |
+| `stories260K` | `int8` | CPU (`USE_NPU=0`) | 5 / 128 | 0.3479 | 8.68 | 8.54 | 14.9840 | **0/128 diffs** |
+| `supra50M` | `int8` (HDR) | NPU (`USE_NPU=1`) | 40 / 98 | **0.2479** | **24.74** | **23.51** | **4.1690** | **0/98 diffs** |
+| `stories110M-w4c6` | `w4c6` | NPU (`USE_NPU=1`) | 5 / 128 | **0.0566** | **20.13** | **20.11** | **6.3643** | **0/128 diffs** |
+| `smollm2-135M-w4c6` | `w4c6` (HDR) | NPU (`USE_NPU=1`) | 35 / 128 | **0.4991** | **14.69** | **14.00** | **9.1456** | **0/128 diffs** |
+
+On `stories260K` using the exact same bitstream, NPU acceleration delivers **`223.1×` faster TTFT**, **`129.1×` faster decode**, and **`130.3×` overall speedup** with bit-exact **`CPU == NPU`** parity (`0/128` diffs).
 
 For the full hardware architecture, post-route timing/utilization breakdown, and `PROFILE=1` sustained DDR3-800 bandwidth analysis, see **[OPTIMIZATION.md](OPTIMIZATION.md)**.
 

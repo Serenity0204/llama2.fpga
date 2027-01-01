@@ -53,39 +53,44 @@ public:
         uint8_t res32ShiftDirs; // EPI_RES32 per-vec shift dir (0=left, 1=right rounded)
     };
 
-    struct AttnFlashCmd
+    struct AttnTileInitCmd
     {
         uint32_t qAct;
-        uint32_t outAct;
-        const int8_t* keysDdr;
-        const int8_t* valuesDdr;
         const int32_t* expLutDdr;
-        int blockLen;
-        int numHeads;
-        int kvMul;
-        int headSize;
-        bool firstBlock;
-        bool lastBlock;
-        Requant scoreRq;
-        Requant attendRq;
-    };
-
-    struct AttnFlashMqCmd
-    {
-        uint32_t qAct;
-        uint32_t outAct;
-        const int8_t* keysDdr;
-        const int8_t* valuesDdr;
-        const int32_t* expLutDdr;
-        int blockLen;
         int numHeads;
         int kvMul;
         int headSize;
         int numQueries; // 1..8
+    };
+
+    struct AttnTileScoreCmd
+    {
+        const int8_t* keysDdr;
+        int tileLen; // 1..64 (NQ=1), 1..16 (NQ=2..8)
         bool causalTail;
-        bool firstBlock;
-        bool lastBlock;
+        int16_t causalOffset;
+        bool updateMax;
+        bool resetMax;
+    };
+
+    struct AttnTileSoftmaxCmd
+    {
+        int tileLen;
         Requant scoreRq;
+        bool causalTail;
+        int16_t causalOffset;
+        bool doRescale;
+    };
+
+    struct AttnTileValueCmd
+    {
+        const int8_t* valuesDdr;
+        int tileLen;
+    };
+
+    struct AttnTileFinalizeCmd
+    {
+        uint32_t outAct;
         Requant attendRq;
     };
 
@@ -185,10 +190,16 @@ public:
     static NPUResult vecSwiglu16DynAsync(const VecSwiglu16DynCmd& cmd);
     static NPUResult vecEmbed(const VecEmbedCmd& cmd);
     static NPUResult vecEmbedAsync(const VecEmbedCmd& cmd);
-    static NPUResult attnFlash(const AttnFlashCmd& cmd);
-    static NPUResult attnFlashAsync(const AttnFlashCmd& cmd);
-    static NPUResult attnFlashMq(const AttnFlashMqCmd& cmd);
-    static NPUResult attnFlashMqAsync(const AttnFlashMqCmd& cmd);
+    static NPUResult attnTileInit(const AttnTileInitCmd& cmd);
+    static NPUResult attnTileInitAsync(const AttnTileInitCmd& cmd);
+    static NPUResult attnTileScore(const AttnTileScoreCmd& cmd);
+    static NPUResult attnTileScoreAsync(const AttnTileScoreCmd& cmd);
+    static NPUResult attnTileSoftmax(const AttnTileSoftmaxCmd& cmd);
+    static NPUResult attnTileSoftmaxAsync(const AttnTileSoftmaxCmd& cmd);
+    static NPUResult attnTileValue(const AttnTileValueCmd& cmd);
+    static NPUResult attnTileValueAsync(const AttnTileValueCmd& cmd);
+    static NPUResult attnTileFinalize(const AttnTileFinalizeCmd& cmd);
+    static NPUResult attnTileFinalizeAsync(const AttnTileFinalizeCmd& cmd);
 
 #if !defined(__riscv)
     static uint32_t encodeHostPtr(const void* ptr);

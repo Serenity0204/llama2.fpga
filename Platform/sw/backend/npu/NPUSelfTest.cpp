@@ -450,47 +450,44 @@ namespace
             return fail("v6 ATTN_FLASH q dmaLoad failed");
         }
 
-        // Single call covering all 80 positions (2 internal tiles)
-        NPUDriver::AttnFlashCmd fAll = {};
-        fAll.qAct = 0u;
-        fAll.outAct = DIM;
-        fAll.keysDdr = k.data();
-        fAll.valuesDdr = v.data();
-        fAll.expLutDdr = expLut.data();
-        fAll.blockLen = TOTAL_LEN;
-        fAll.numHeads = NUM_HEADS;
-        fAll.kvMul = KV_MUL;
-        fAll.headSize = HEAD_SIZE;
-        fAll.firstBlock = true;
-        fAll.lastBlock = true;
-        fAll.scoreRq = scoreRq;
-        fAll.attendRq = attendRq;
+        // Run single-query FlashAttention via 5 composable tile micro-ops (TILE_K = 64).
+        auto runTileSingle = [&](int len0, int len1, int8_t* dst, const char* errMsg) -> bool {
+            const NPUDriver::AttnTileInitCmd initCmd = {0u, expLut.data(), NUM_HEADS, KV_MUL, HEAD_SIZE, 1};
+            if (!NPUDriver::attnTileInit(initCmd).ok()) return fail(errMsg);
+            const int segs[2] = {len0, len1};
+            int pos = 0;
+            for (int s = 0; s < 2; ++s)
+            {
+                if (segs[s] <= 0) continue;
+                for (int ts = 0; ts < segs[s]; ts += 64)
+                {
+                    const int tlen = (segs[s] - ts > 64) ? 64 : (segs[s] - ts);
+                    const NPUDriver::AttnTileScoreCmd sc = {k.data() + (pos + ts) * KV_DIM, tlen, false, 0, true, true};
+                    const NPUDriver::AttnTileSoftmaxCmd sm = {tlen, scoreRq, false, 0, true};
+                    const NPUDriver::AttnTileValueCmd vc = {v.data() + (pos + ts) * KV_DIM, tlen};
+                    if (!NPUDriver::attnTileScore(sc).ok() || !NPUDriver::attnTileSoftmax(sm).ok() ||
+                        !NPUDriver::attnTileValue(vc).ok())
+                    {
+                        return fail(errMsg);
+                    }
+                }
+                pos += segs[s];
+            }
+            const NPUDriver::AttnTileFinalizeCmd fc = {DIM, attendRq};
+            CacheOps::cleanRange(dst, DIM);
+            if (!NPUDriver::attnTileFinalize(fc).ok() || !NPUDriver::dmaStore(dst, DIM, DIM).ok())
+            {
+                return fail(errMsg);
+            }
+            CacheOps::invalidateRange(dst, DIM);
+            return true;
+        };
 
-        CacheOps::cleanRange(outSingle.data(), DIM);
-        if (!NPUDriver::attnFlash(fAll).ok() || !NPUDriver::dmaStore(outSingle.data(), DIM, DIM).ok())
+        if (!runTileSingle(TOTAL_LEN, 0, outSingle.data(), "tile ATTN single call failed") ||
+            !runTileSingle(SPLIT_POS, TOTAL_LEN - SPLIT_POS, outMulti.data(), "tile ATTN multi-block call failed"))
         {
-            return fail("v6 ATTN_FLASH single call failed");
+            return false;
         }
-        CacheOps::invalidateRange(outSingle.data(), DIM);
-
-        // Two-block call (40 + 40) verifying persistent m/l/acc across commands
-        NPUDriver::AttnFlashCmd f0 = fAll;
-        f0.blockLen = SPLIT_POS;
-        f0.lastBlock = false;
-        NPUDriver::AttnFlashCmd f1 = fAll;
-        f1.keysDdr = k.data() + SPLIT_POS * KV_DIM;
-        f1.valuesDdr = v.data() + SPLIT_POS * KV_DIM;
-        f1.blockLen = TOTAL_LEN - SPLIT_POS;
-        f1.firstBlock = false;
-        f1.lastBlock = true;
-
-        CacheOps::cleanRange(outMulti.data(), DIM);
-        if (!NPUDriver::attnFlash(f0).ok() || !NPUDriver::attnFlash(f1).ok() ||
-            !NPUDriver::dmaStore(outMulti.data(), DIM, DIM).ok())
-        {
-            return fail("v6 ATTN_FLASH multi-block call failed");
-        }
-        CacheOps::invalidateRange(outMulti.data(), DIM);
 
         // Compare BOTH single-call (64+16 tiles) and multi-block (40+40) bit-exact against online-softmax model
         auto checkExact = [&](const int* blockLens, int numBlocks, const AlignedBuffer<int8_t>& got, const char* msg) -> bool
@@ -674,59 +671,81 @@ namespace
                 return fail("v8 ATTN_FLASH_MQ q dmaLoad failed");
             }
 
-            // Contiguous Causal NQ=4 (encodes nqM1 & causalTail in arg1[3:0])
-            NPUDriver::AttnFlashMqCmd cCmd = {};
-            cCmd.qAct = 0u;
-            cCmd.outAct = 0x10000u;
-            cCmd.keysDdr = k.data();
-            cCmd.valuesDdr = v.data();
-            cCmd.expLutDdr = expLut.data();
-            cCmd.blockLen = TOTAL_LEN;
-            cCmd.numHeads = NUM_HEADS;
-            cCmd.kvMul = KV_MUL;
-            cCmd.headSize = HEAD_SIZE;
-            cCmd.numQueries = NQ;
-            cCmd.causalTail = true;
-            cCmd.firstBlock = true;
-            cCmd.lastBlock = true;
-            cCmd.scoreRq = scoreRq;
-            cCmd.attendRq = attendRq;
-
+            // Causal MQ NQ=4 using 5 composable tile micro-ops (16-row sub-tiles within 64-row macro-tile)
+            const int causalStart = TOTAL_LEN - NQ;
+            const NPUDriver::AttnTileInitCmd mqInit = {0u, expLut.data(), NUM_HEADS, KV_MUL, HEAD_SIZE, NQ};
+            if (!NPUDriver::attnTileInit(mqInit).ok()) return fail("v8 ATTN MQ init failed");
+            for (int ms = 0; ms < TOTAL_LEN; ms += 64)
+            {
+                const int mlen = (TOTAL_LEN - ms < 64) ? (TOTAL_LEN - ms) : 64;
+                if (mlen <= 16)
+                {
+                    const bool ct = (ms + mlen > causalStart);
+                    const int16_t co = static_cast<int16_t>(causalStart - ms);
+                    if (!NPUDriver::attnTileScore({k.data() + ms * KV_DIM, mlen, ct, co, true, true}).ok() ||
+                        !NPUDriver::attnTileSoftmax({mlen, scoreRq, ct, co, true}).ok() ||
+                        !NPUDriver::attnTileValue({v.data() + ms * KV_DIM, mlen}).ok())
+                    {
+                        return fail("v8 ATTN MQ single-sub failed");
+                    }
+                }
+                else
+                {
+                    for (int sub = 0; sub < mlen; sub += 16)
+                    {
+                        const int sl = (mlen - sub < 16) ? (mlen - sub) : 16;
+                        const int ss = ms + sub;
+                        const bool ct = (ss + sl > causalStart);
+                        const int16_t co = static_cast<int16_t>(causalStart - ss);
+                        if (!NPUDriver::attnTileScore({k.data() + ss * KV_DIM, sl, ct, co, true, (sub == 0)}).ok())
+                        {
+                            return fail("v8 ATTN MQ max-pass failed");
+                        }
+                    }
+                    for (int sub = 0; sub < mlen; sub += 16)
+                    {
+                        const int sl = (mlen - sub < 16) ? (mlen - sub) : 16;
+                        const int ss = ms + sub;
+                        const bool ct = (ss + sl > causalStart);
+                        const int16_t co = static_cast<int16_t>(causalStart - ss);
+                        if (!NPUDriver::attnTileScore({k.data() + ss * KV_DIM, sl, ct, co, false, false}).ok() ||
+                            !NPUDriver::attnTileSoftmax({sl, scoreRq, ct, co, (sub == 0)}).ok() ||
+                            !NPUDriver::attnTileValue({v.data() + ss * KV_DIM, sl}).ok())
+                        {
+                            return fail("v8 ATTN MQ pv-pass failed");
+                        }
+                    }
+                }
+            }
             CacheOps::cleanRange(outCausal.data(), outCausal.byteSize());
-            if (!NPUDriver::attnFlashMq(cCmd).ok() ||
+            if (!NPUDriver::attnTileFinalize({0x10000u, attendRq}).ok() ||
                 !NPUDriver::dmaStore(outCausal.data(), 0x10000u, static_cast<uint16_t>(outCausal.byteSize())).ok())
             {
-                return fail("v8 ATTN_FLASH_MQ causal failed");
+                return fail("v8 ATTN MQ finalize failed");
             }
             CacheOps::invalidateRange(outCausal.data(), outCausal.byteSize());
 
-            // Verify query qi=NQ-1 (sees all TOTAL_LEN keys) matches single-query ATTN_FLASH bit-exactly.
-            NPUDriver::AttnFlashCmd fCmd = {};
-            fCmd.qAct = static_cast<uint32_t>((NQ - 1) * ADIM);
-            fCmd.outAct = 0x11000u;
-            fCmd.keysDdr = k.data();
-            fCmd.valuesDdr = v.data();
-            fCmd.expLutDdr = expLut.data();
-            fCmd.blockLen = TOTAL_LEN;
-            fCmd.numHeads = NUM_HEADS;
-            fCmd.kvMul = KV_MUL;
-            fCmd.headSize = HEAD_SIZE;
-            fCmd.firstBlock = true;
-            fCmd.lastBlock = true;
-            fCmd.scoreRq = scoreRq;
-            fCmd.attendRq = attendRq;
-
+            // Verify query qi=NQ-1 (sees all TOTAL_LEN keys) matches single-query tile ops bit-exactly.
+            const NPUDriver::AttnTileInitCmd sInit = {static_cast<uint32_t>((NQ - 1) * ADIM), expLut.data(), NUM_HEADS,
+                                                      KV_MUL, HEAD_SIZE, 1};
+            if (!NPUDriver::attnTileInit(sInit).ok() ||
+                !NPUDriver::attnTileScore({k.data(), TOTAL_LEN, false, 0, true, true}).ok() ||
+                !NPUDriver::attnTileSoftmax({TOTAL_LEN, scoreRq, false, 0, true}).ok() ||
+                !NPUDriver::attnTileValue({v.data(), TOTAL_LEN}).ok())
+            {
+                return fail("v8 ATTN single compare failed");
+            }
             CacheOps::cleanRange(outSingle.data(), outSingle.byteSize());
-            if (!NPUDriver::attnFlash(fCmd).ok() ||
+            if (!NPUDriver::attnTileFinalize({0x11000u, attendRq}).ok() ||
                 !NPUDriver::dmaStore(outSingle.data(), 0x11000u, static_cast<uint16_t>(outSingle.byteSize())).ok())
             {
-                return fail("v8 ATTN_FLASH compare failed");
+                return fail("v8 ATTN single finalize failed");
             }
             CacheOps::invalidateRange(outSingle.data(), outSingle.byteSize());
             if (memcmp(outCausal.data() + static_cast<size_t>((NQ - 1) * ADIM), outSingle.data(),
                        static_cast<size_t>(ADIM)) != 0)
             {
-                return fail("v8 ATTN_FLASH_MQ vs ATTN_FLASH mismatch");
+                return fail("v8 ATTN MQ vs single mismatch");
             }
         }
         return true;

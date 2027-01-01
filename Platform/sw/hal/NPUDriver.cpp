@@ -37,8 +37,11 @@ namespace
     constexpr uint32_t VEC_SWIGLU16_DYN = RUN_BASE + 3u;
     constexpr uint32_t VEC_EMBED = RUN_BASE + 6u;
 
-    constexpr uint32_t ATTN_FLASH = RUN_BASE + 2u;
-    constexpr uint32_t ATTN_FLASH_MQ = RUN_BASE + 3u;
+    constexpr uint32_t ATTN_TILE_INIT = RUN_BASE + 0u;
+    constexpr uint32_t ATTN_TILE_SCORE = RUN_BASE + 1u;
+    constexpr uint32_t ATTN_TILE_SOFTMAX = RUN_BASE + 2u;
+    constexpr uint32_t ATTN_TILE_VALUE = RUN_BASE + 3u;
+    constexpr uint32_t ATTN_TILE_FINALIZE = RUN_BASE + 4u;
 
     uint32_t addrToU32(const void* ptr)
     {
@@ -49,13 +52,11 @@ namespace
 #endif
     }
 
-    uint64_t packAttnArg0(uint32_t actBase, int blockLen, int kvMul, int numHeads, int headSize)
+    uint32_t packAttnTileLen(int tileLen, bool causalTail, bool flag8, bool flag9, int16_t causalOffset)
     {
-        return static_cast<uint64_t>(actBase & 0xFFFFu) |
-               (static_cast<uint64_t>(static_cast<uint16_t>(blockLen)) << 16u) |
-               (static_cast<uint64_t>(static_cast<uint8_t>(kvMul)) << 32u) |
-               (static_cast<uint64_t>(static_cast<uint8_t>(numHeads)) << 40u) |
-               (static_cast<uint64_t>(static_cast<uint16_t>(headSize)) << 48u);
+        return (static_cast<uint32_t>(tileLen) & 0x7Fu) | (causalTail ? (1u << 7u) : 0u) |
+               (flag8 ? (1u << 8u) : 0u) | (flag9 ? (1u << 9u) : 0u) |
+               (static_cast<uint32_t>(static_cast<uint16_t>(causalOffset)) << 16u);
     }
 
     uint32_t packVecRs1(uint32_t stride0, uint32_t stride1)
@@ -215,43 +216,53 @@ namespace
     }
 
     template <uint32_t Funct7>
-    uint32_t dispatchAttnFlash(const NPUDriver::AttnFlashCmd& cmd)
+    uint32_t dispatchAttnTileInit(const NPUDriver::AttnTileInitCmd& cmd)
     {
-        const uint64_t arg0 = packAttnArg0(cmd.qAct, cmd.blockLen, cmd.kvMul, cmd.numHeads, cmd.headSize);
-        const uint32_t arg1Lo = (cmd.outAct & 0xFFFFu) | (cmd.firstBlock ? (1u << 16u) : 0u) |
-                                (cmd.lastBlock ? (1u << 17u) : 0u) |
-                                ((static_cast<uint32_t>(cmd.scoreRq.s) & 0x3Fu) << 18u) |
-                                ((static_cast<uint32_t>(cmd.attendRq.s) & 0x3Fu) << 24u) |
-                                (((cmd.qAct >> 16u) & 1u) << 30u) | (((cmd.outAct >> 16u) & 1u) << 31u);
-        const uint64_t arg1 = static_cast<uint64_t>(arg1Lo) |
-                              (static_cast<uint64_t>(addrToU32(cmd.expLutDdr)) << 32u);
-        const uint64_t arg2 = static_cast<uint64_t>(static_cast<uint32_t>(cmd.scoreRq.m)) |
-                              (static_cast<uint64_t>(static_cast<uint32_t>(cmd.attendRq.m)) << 32u);
+        const uint32_t nqM1 = static_cast<uint32_t>(cmd.numQueries - 1);
+        const uint64_t arg0 = static_cast<uint64_t>(cmd.qAct & 0x1FFFFu) |
+                              (static_cast<uint64_t>(nqM1 & 0xFu) << 17u) |
+                              (static_cast<uint64_t>(static_cast<uint8_t>(cmd.kvMul)) << 32u) |
+                              (static_cast<uint64_t>(static_cast<uint8_t>(cmd.numHeads)) << 40u) |
+                              (static_cast<uint64_t>(static_cast<uint16_t>(cmd.headSize)) << 48u);
         writeArg64(0u, arg0);
-        writeArg64(1u, arg1);
-        writeArg64(2u, arg2);
-        return CustomInsn::exec<UNIT_ATTN, Funct7>(addrToU32(cmd.keysDdr), addrToU32(cmd.valuesDdr));
+        return CustomInsn::exec<UNIT_ATTN, Funct7>(addrToU32(cmd.expLutDdr), 0u);
     }
 
     template <uint32_t Funct7>
-    uint32_t dispatchAttnFlashMq(const NPUDriver::AttnFlashMqCmd& cmd)
+    uint32_t dispatchAttnTileScore(const NPUDriver::AttnTileScoreCmd& cmd)
     {
-        const uint32_t nqM1 = static_cast<uint32_t>(cmd.numQueries - 1);
-        const uint64_t arg0 = packAttnArg0(cmd.qAct, cmd.blockLen, cmd.kvMul, cmd.numHeads, cmd.headSize);
-        // outAct is 16B-aligned; pack {causalTail, nqM1[2:0]} into arg1[3:0].
-        const uint32_t arg1Lo = (cmd.outAct & 0xFFF0u) | (nqM1 & 0x7u) | (cmd.causalTail ? (1u << 3u) : 0u) |
-                                (cmd.firstBlock ? (1u << 16u) : 0u) | (cmd.lastBlock ? (1u << 17u) : 0u) |
-                                ((static_cast<uint32_t>(cmd.scoreRq.s) & 0x3Fu) << 18u) |
-                                ((static_cast<uint32_t>(cmd.attendRq.s) & 0x3Fu) << 24u) |
-                                (((cmd.qAct >> 16u) & 1u) << 30u) | (((cmd.outAct >> 16u) & 1u) << 31u);
-        const uint64_t arg1 = static_cast<uint64_t>(arg1Lo) |
-                              (static_cast<uint64_t>(addrToU32(cmd.expLutDdr)) << 32u);
-        const uint64_t arg2 = static_cast<uint64_t>(static_cast<uint32_t>(cmd.scoreRq.m)) |
-                              (static_cast<uint64_t>(static_cast<uint32_t>(cmd.attendRq.m)) << 32u);
+        const uint64_t arg0 = static_cast<uint64_t>(
+            packAttnTileLen(cmd.tileLen, cmd.causalTail, cmd.updateMax, cmd.resetMax, cmd.causalOffset));
         writeArg64(0u, arg0);
-        writeArg64(1u, arg1);
-        writeArg64(2u, arg2);
-        return CustomInsn::exec<UNIT_ATTN, Funct7>(addrToU32(cmd.keysDdr), addrToU32(cmd.valuesDdr));
+        return CustomInsn::exec<UNIT_ATTN, Funct7>(addrToU32(cmd.keysDdr), 0u);
+    }
+
+    template <uint32_t Funct7>
+    uint32_t dispatchAttnTileSoftmax(const NPUDriver::AttnTileSoftmaxCmd& cmd)
+    {
+        const uint64_t arg0 =
+            static_cast<uint64_t>(packAttnTileLen(cmd.tileLen, cmd.causalTail, cmd.doRescale, false, cmd.causalOffset)) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(cmd.scoreRq.s) & 0x3Fu) << 32u);
+        writeArg64(0u, arg0);
+        writeArg64(2u, static_cast<uint64_t>(static_cast<uint32_t>(cmd.scoreRq.m)));
+        return CustomInsn::exec<UNIT_ATTN, Funct7>(0u, 0u);
+    }
+
+    template <uint32_t Funct7>
+    uint32_t dispatchAttnTileValue(const NPUDriver::AttnTileValueCmd& cmd)
+    {
+        writeArg64(0u, static_cast<uint64_t>(static_cast<uint32_t>(cmd.tileLen) & 0x7Fu));
+        return CustomInsn::exec<UNIT_ATTN, Funct7>(addrToU32(cmd.valuesDdr), 0u);
+    }
+
+    template <uint32_t Funct7>
+    uint32_t dispatchAttnTileFinalize(const NPUDriver::AttnTileFinalizeCmd& cmd)
+    {
+        const uint64_t arg0 = static_cast<uint64_t>(cmd.outAct & 0x1FFFFu) |
+                              (static_cast<uint64_t>(static_cast<uint32_t>(cmd.attendRq.s) & 0x3Fu) << 32u);
+        writeArg64(0u, arg0);
+        writeArg64(2u, static_cast<uint64_t>(static_cast<uint32_t>(cmd.attendRq.m)));
+        return CustomInsn::exec<UNIT_ATTN, Funct7>(0u, 0u);
     }
 
 } // namespace
@@ -437,30 +448,60 @@ NPUResult NPUDriver::vecEmbedAsync(const VecEmbedCmd& cmd)
     return decodeResult(dispatchVecEmbed<VEC_EMBED | ASYNC_BIT>(cmd));
 }
 
-NPUResult NPUDriver::attnFlash(const AttnFlashCmd& cmd)
+NPUResult NPUDriver::attnTileInit(const AttnTileInitCmd& cmd)
 {
-    return decodeResult(dispatchAttnFlash<ATTN_FLASH>(cmd));
-}
-
-NPUResult NPUDriver::attnFlashAsync(const AttnFlashCmd& cmd)
-{
-    return decodeResult(dispatchAttnFlash<ATTN_FLASH | ASYNC_BIT>(cmd));
-}
-
-NPUResult NPUDriver::attnFlashMq(const AttnFlashMqCmd& cmd)
-{
-    if (cmd.numQueries < 1 || cmd.numQueries > 8 || (cmd.lastBlock && (cmd.outAct & 0xFu) != 0u))
+    if (cmd.numQueries < 1 || cmd.numQueries > 8)
     {
         return {NPUStatus::BadConfig, 0u};
     }
-    return decodeResult(dispatchAttnFlashMq<ATTN_FLASH_MQ>(cmd));
+    return decodeResult(dispatchAttnTileInit<ATTN_TILE_INIT>(cmd));
 }
 
-NPUResult NPUDriver::attnFlashMqAsync(const AttnFlashMqCmd& cmd)
+NPUResult NPUDriver::attnTileInitAsync(const AttnTileInitCmd& cmd)
 {
-    if (cmd.numQueries < 1 || cmd.numQueries > 8 || (cmd.lastBlock && (cmd.outAct & 0xFu) != 0u))
+    if (cmd.numQueries < 1 || cmd.numQueries > 8)
     {
         return {NPUStatus::BadConfig, 0u};
     }
-    return decodeResult(dispatchAttnFlashMq<ATTN_FLASH_MQ | ASYNC_BIT>(cmd));
+    return decodeResult(dispatchAttnTileInit<ATTN_TILE_INIT | ASYNC_BIT>(cmd));
+}
+
+NPUResult NPUDriver::attnTileScore(const AttnTileScoreCmd& cmd)
+{
+    return decodeResult(dispatchAttnTileScore<ATTN_TILE_SCORE>(cmd));
+}
+
+NPUResult NPUDriver::attnTileScoreAsync(const AttnTileScoreCmd& cmd)
+{
+    return decodeResult(dispatchAttnTileScore<ATTN_TILE_SCORE | ASYNC_BIT>(cmd));
+}
+
+NPUResult NPUDriver::attnTileSoftmax(const AttnTileSoftmaxCmd& cmd)
+{
+    return decodeResult(dispatchAttnTileSoftmax<ATTN_TILE_SOFTMAX>(cmd));
+}
+
+NPUResult NPUDriver::attnTileSoftmaxAsync(const AttnTileSoftmaxCmd& cmd)
+{
+    return decodeResult(dispatchAttnTileSoftmax<ATTN_TILE_SOFTMAX | ASYNC_BIT>(cmd));
+}
+
+NPUResult NPUDriver::attnTileValue(const AttnTileValueCmd& cmd)
+{
+    return decodeResult(dispatchAttnTileValue<ATTN_TILE_VALUE>(cmd));
+}
+
+NPUResult NPUDriver::attnTileValueAsync(const AttnTileValueCmd& cmd)
+{
+    return decodeResult(dispatchAttnTileValue<ATTN_TILE_VALUE | ASYNC_BIT>(cmd));
+}
+
+NPUResult NPUDriver::attnTileFinalize(const AttnTileFinalizeCmd& cmd)
+{
+    return decodeResult(dispatchAttnTileFinalize<ATTN_TILE_FINALIZE>(cmd));
+}
+
+NPUResult NPUDriver::attnTileFinalizeAsync(const AttnTileFinalizeCmd& cmd)
+{
+    return decodeResult(dispatchAttnTileFinalize<ATTN_TILE_FINALIZE | ASYNC_BIT>(cmd));
 }

@@ -44,7 +44,21 @@ namespace
     uint32_t gStickyErr = 0u;
     uint32_t gLastAsyncVal = 0u;
 
-    // Persistent ATTN_FLASH / ATTN_FLASH_MQ state (matches RTL attn_flash_dp.v)
+    // Persistent FlashAttention tile SRAM state (matches RTL attn_flash_dp.v)
+    bool gFlashSessValid = false;
+    bool gFlashIsMq = false;
+    uint32_t gFlashNq = 1u;
+    uint32_t gFlashNumHeads = 0u;
+    uint32_t gFlashKvMul = 1u;
+    uint32_t gFlashNumKvHeads = 0u;
+    uint32_t gFlashHeadSize = 0u;
+    uint32_t gFlashDim = 0u;
+    uint32_t gFlashKvDim = 0u;
+    int8_t gFlashQ[8192] = {};
+    int32_t gFlashScoreTile[2048] = {};
+    uint16_t gFlashPTile[2048] = {};
+    bool gFlashTmValid[8] = {};
+    int32_t gFlashTm[128] = {};
     bool gFlashExpValid = false;
     uint32_t gFlashExpAddr = 0u;
     uint16_t gFlashExpLut[1024] = {};
@@ -53,9 +67,9 @@ namespace
     uint32_t gFlashL[128] = {};
     int64_t gFlashAcc[8192] = {};
 
-    bool flashMaskAllowed(uint32_t q, uint32_t kPos, bool causalTail, uint32_t causalStart)
+    bool flashTileAllowed(uint32_t q, uint32_t t, bool causalTail, int16_t causalOffset)
     {
-        return !causalTail || (kPos < causalStart) || (kPos <= causalStart + q);
+        return !causalTail || (static_cast<int32_t>(t) <= static_cast<int32_t>(causalOffset) + static_cast<int32_t>(q));
     }
 
     int64_t signExtend40(int64_t v)
@@ -678,444 +692,264 @@ namespace
         return (op == 3u && nvec > 1u) ? STATUS_OK : lastRet;
     }
 
-    uint32_t handleAttn(uint32_t op, uint32_t rs1, uint32_t rs2)
+    uint32_t handleAttn(uint32_t op, uint32_t rs1, uint32_t /*rs2*/)
     {
-        const uint32_t actBase = static_cast<uint32_t>(gArgs[0] & 0xFFFFu) |
-                                 (static_cast<uint32_t>((gArgs[1] >> 30u) & 1u) << 16u);
-        const uint32_t blockLen = static_cast<uint32_t>((gArgs[0] >> 16u) & 0xFFFFu);
-        const uint32_t kvMul = static_cast<uint32_t>((gArgs[0] >> 32u) & 0xFFu);
-        const uint32_t numHeads = static_cast<uint32_t>((gArgs[0] >> 40u) & 0xFFu);
-        const uint32_t headSize = static_cast<uint32_t>((gArgs[0] >> 48u) & 0xFFFFu);
-        const uint32_t accAct = static_cast<uint32_t>(gArgs[1] & 0xFFFFu) |
-                                (static_cast<uint32_t>((gArgs[1] >> 31u) & 1u) << 16u);
-
-        if (kvMul < 1u || kvMul > 16u || numHeads < 1u || numHeads > 16u || (numHeads % kvMul) != 0u || headSize < 8u ||
-            headSize > 128u || (headSize & 7u) != 0u)
+        if (op == 0u) // ATTN_TILE_INIT
         {
-            return STATUS_BAD;
-        }
+            const uint32_t qAct = static_cast<uint32_t>(gArgs[0] & 0x1FFFFu);
+            const uint32_t nqM1Raw = static_cast<uint32_t>((gArgs[0] >> 17u) & 0xFu);
+            const uint32_t kvMul = static_cast<uint32_t>((gArgs[0] >> 32u) & 0xFFu);
+            const uint32_t numHeads = static_cast<uint32_t>((gArgs[0] >> 40u) & 0xFFu);
+            const uint32_t headSize = static_cast<uint32_t>((gArgs[0] >> 48u) & 0xFFFFu);
 
-        const uint32_t numKvHeads = numHeads / kvMul;
-        const uint32_t dim = numHeads * headSize;
-        const uint32_t kvDim = numKvHeads * headSize;
-
-        if (dim == 0u || dim > 1024u || kvDim == 0u || kvDim > 1024u || (kvDim & 15u) != 0u)
-        {
-            return STATUS_BAD;
-        }
-
-        if (op == 2u) // ATTN_FLASH
-        {
-            const bool firstBlock = ((gArgs[1] >> 16u) & 0x1u) != 0u;
-            const bool lastBlock = ((gArgs[1] >> 17u) & 0x1u) != 0u;
-            const uint32_t scoreRqS = static_cast<uint32_t>((gArgs[1] >> 18u) & 0x3Fu);
-            const uint32_t attendRqS = static_cast<uint32_t>((gArgs[1] >> 24u) & 0x3Fu);
-            const uint32_t expDdrHandle = static_cast<uint32_t>((gArgs[1] >> 32u) & 0xFFFFFFFFu);
-            const Requant scoreRq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] & 0xFFFFFFFFu)),
-                                     static_cast<int32_t>(scoreRqS)};
-            const Requant attendRq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] >> 32u)),
-                                      static_cast<int32_t>(attendRqS)};
-
-            if ((rs1 & 0xFu) != 0u || (rs2 & 0xFu) != 0u || (expDdrHandle & 0xFu) != 0u || (actBase & 0xFu) != 0u ||
-                (actBase + dim > ACT_BYTES) || blockLen < 1u || blockLen > 4096u || scoreRqS < 1u || scoreRqS > 62u ||
-                attendRqS < 1u || attendRqS > 62u || (lastBlock && ((accAct & 0xFu) != 0u || (accAct + dim > ACT_BYTES))))
+            if (nqM1Raw > 7u || kvMul < 1u || kvMul > 16u || numHeads < 1u || numHeads > 16u ||
+                (numHeads % kvMul) != 0u || headSize < 8u || headSize > 128u || (headSize & 7u) != 0u)
             {
                 return STATUS_BAD;
             }
-            const int8_t* keys = static_cast<const int8_t*>(NPUDriver::decodeHostPtr(rs1));
-            const int8_t* values = static_cast<const int8_t*>(NPUDriver::decodeHostPtr(rs2));
-            const int32_t* expSrc = static_cast<const int32_t*>(NPUDriver::decodeHostPtr(expDdrHandle));
-            if (keys == nullptr || values == nullptr || expSrc == nullptr)
+            const uint32_t nq = nqM1Raw + 1u;
+            const uint32_t numKvHeads = numHeads / kvMul;
+            const uint32_t dim = numHeads * headSize;
+            const uint32_t kvDim = numKvHeads * headSize;
+            if (dim == 0u || dim > 1024u || kvDim == 0u || kvDim > 1024u || (kvDim & 15u) != 0u || (rs1 & 0xFu) != 0u ||
+                (qAct & 0xFu) != 0u || (qAct + nq * dim > ACT_BYTES))
             {
                 return STATUS_BAD;
             }
 
-            // Load Q
-            int8_t qLocal[1024] = {};
-            for (uint32_t i = 0u; i < dim; ++i)
+            const int32_t* expSrc = static_cast<const int32_t*>(NPUDriver::decodeHostPtr(rs1));
+            if (expSrc == nullptr)
             {
-                qLocal[i] = readActI8(actBase + i);
+                return STATUS_BAD;
             }
 
-            // Cached exp_lut (1024 x int32 -> low 16 bits unsigned Q15)
-            if (!gFlashExpValid || gFlashExpAddr != expDdrHandle)
+            gFlashSessValid = true;
+            gFlashIsMq = (nqM1Raw != 0u);
+            gFlashNq = nq;
+            gFlashNumHeads = numHeads;
+            gFlashKvMul = kvMul;
+            gFlashNumKvHeads = numKvHeads;
+            gFlashHeadSize = headSize;
+            gFlashDim = dim;
+            gFlashKvDim = kvDim;
+
+            for (uint32_t i = 0u; i < nq * dim; ++i)
+            {
+                gFlashQ[i] = readActI8(qAct + i);
+            }
+            if (!gFlashExpValid || gFlashExpAddr != rs1)
             {
                 for (uint32_t i = 0u; i < 1024u; ++i)
                 {
                     gFlashExpLut[i] = static_cast<uint16_t>(static_cast<uint32_t>(expSrc[i]) & 0xFFFFu);
                 }
                 gFlashExpValid = true;
-                gFlashExpAddr = expDdrHandle;
+                gFlashExpAddr = rs1;
                 gCounters[1] += 256u;
             }
-
-            if (firstBlock)
+            memset(gFlashAcc, 0, nq * dim * sizeof(int64_t));
+            for (uint32_t q = 0u; q < nq; ++q)
             {
-                memset(gFlashAcc, 0, dim * sizeof(int64_t));
+                gFlashTmValid[q] = false;
                 for (uint32_t h = 0u; h < 16u; ++h)
                 {
-                    gFlashMValid[h] = false;
-                    gFlashM[h] = 0;
-                    gFlashL[h] = 0u;
+                    const uint32_t idx = q * 16u + h;
+                    gFlashMValid[idx] = false;
+                    gFlashM[idx] = 0;
+                    gFlashTm[idx] = 0;
+                    gFlashL[idx] = 0u;
                 }
             }
+            return STATUS_OK;
+        }
+        else if (op == 1u) // ATTN_TILE_SCORE
+        {
+            const uint32_t tileLen = static_cast<uint32_t>(gArgs[0] & 0x7Fu);
+            const bool causalTail = ((gArgs[0] >> 7u) & 0x1u) != 0u;
+            const bool updateMax = ((gArgs[0] >> 8u) & 0x1u) != 0u;
+            const bool resetMax = ((gArgs[0] >> 9u) & 0x1u) != 0u;
+            const int16_t causalOffset = static_cast<int16_t>(static_cast<uint16_t>((gArgs[0] >> 16u) & 0xFFFFu));
+            const uint32_t maxLen = gFlashIsMq ? 16u : 64u;
 
-            constexpr uint32_t TILE_LEN = 64u;
-            int32_t scoreTile[TILE_LEN * 16u];
-            uint16_t pTile[TILE_LEN * 16u];
-
-            for (uint32_t tileStart = 0u; tileStart < blockLen; tileStart += TILE_LEN)
+            if (!gFlashSessValid || (rs1 & 0xFu) != 0u || tileLen < 1u || tileLen > maxLen)
             {
-                const uint32_t tlen = (blockLen - tileStart > TILE_LEN) ? TILE_LEN : (blockLen - tileStart);
-                int32_t tileMax[16] = {};
+                return STATUS_BAD;
+            }
+            const int8_t* keys = static_cast<const int8_t*>(NPUDriver::decodeHostPtr(rs1));
+            if (keys == nullptr)
+            {
+                return STATUS_BAD;
+            }
 
-                // Step A: K-Pass
-                for (uint32_t t = 0u; t < tlen; ++t)
+            if (resetMax)
+            {
+                for (uint32_t q = 0u; q < gFlashNq; ++q) gFlashTmValid[q] = false;
+            }
+
+            for (uint32_t q = 0u; q < gFlashNq; ++q)
+            {
+                for (uint32_t t = 0u; t < tileLen; ++t)
                 {
-                    const uint32_t pos = tileStart + t;
-                    for (uint32_t h = 0u; h < numHeads; ++h)
+                    const bool allowed = flashTileAllowed(q, t, causalTail, causalOffset);
+                    for (uint32_t h = 0u; h < gFlashNumHeads; ++h)
                     {
-                        const uint32_t kh = h / kvMul;
+                        const uint32_t kh = h / gFlashKvMul;
                         int32_t sum = 0;
-                        for (uint32_t d = 0u; d < headSize; ++d)
+                        for (uint32_t d = 0u; d < gFlashHeadSize; ++d)
                         {
-                            sum += static_cast<int32_t>(qLocal[h * headSize + d]) *
-                                   static_cast<int32_t>(keys[pos * kvDim + kh * headSize + d]);
+                            sum += static_cast<int32_t>(gFlashQ[q * gFlashDim + h * gFlashHeadSize + d]) *
+                                   static_cast<int32_t>(keys[t * gFlashKvDim + kh * gFlashHeadSize + d]);
                         }
-                        scoreTile[t * 16u + h] = sum;
-                        if (t == 0u || sum > tileMax[h])
+                        const uint32_t sIdx = gFlashIsMq ? ((q * 16u + t) * 16u + h) : (t * 16u + h);
+                        gFlashScoreTile[sIdx] = sum;
+                        if (updateMax && allowed)
                         {
-                            tileMax[h] = sum;
+                            const uint32_t ml = q * 16u + h;
+                            if (!gFlashTmValid[q] || sum > gFlashTm[ml])
+                            {
+                                gFlashTm[ml] = sum;
+                            }
                         }
                     }
+                    if (updateMax && allowed)
+                    {
+                        gFlashTmValid[q] = true;
+                    }
                 }
-                gCounters[1] += (tlen * kvDim) >> 4u;
+            }
+            gCounters[1] += (tileLen * gFlashKvDim) >> 4u;
+            return STATUS_OK;
+        }
+        else if (op == 2u) // ATTN_TILE_SOFTMAX
+        {
+            const uint32_t tileLen = static_cast<uint32_t>(gArgs[0] & 0x7Fu);
+            const bool causalTail = ((gArgs[0] >> 7u) & 0x1u) != 0u;
+            const bool doRescale = ((gArgs[0] >> 8u) & 0x1u) != 0u;
+            const int16_t causalOffset = static_cast<int16_t>(static_cast<uint16_t>((gArgs[0] >> 16u) & 0xFFFFu));
+            const uint32_t scoreRqS = static_cast<uint32_t>((gArgs[0] >> 32u) & 0x3Fu);
+            const uint32_t maxLen = gFlashIsMq ? 16u : 64u;
+            const Requant scoreRq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] & 0xFFFFFFFFu)),
+                                     static_cast<int32_t>(scoreRqS)};
 
-                // Step B1: Online max & rescale
-                for (uint32_t h = 0u; h < numHeads; ++h)
-                {
-                    if (!gFlashMValid[h])
-                    {
-                        gFlashM[h] = tileMax[h];
-                        gFlashMValid[h] = true;
-                    }
-                    else if (tileMax[h] > gFlashM[h])
-                    {
-                        const int32_t diff = tileMax[h] - gFlashM[h];
-                        int32_t idx = requantize(diff, scoreRq);
-                        if (idx < 0)
-                        {
-                            idx = 0;
-                        }
-                        const uint16_t alpha = (idx < 1024) ? gFlashExpLut[idx] : 0u;
-                        gFlashL[h] = static_cast<uint32_t>(
-                            (static_cast<uint64_t>(gFlashL[h]) * static_cast<uint64_t>(alpha) + 16384ull) >> 15u);
-                        for (uint32_t d = 0u; d < headSize; ++d)
-                        {
-                            const size_t ai = h * headSize + d;
-                            const int64_t prod = gFlashAcc[ai] * static_cast<int64_t>(alpha) + 16384ll;
-                            gFlashAcc[ai] = signExtend40(prod >> 15);
-                        }
-                        gFlashM[h] = tileMax[h];
-                    }
-                }
-
-                // Step B2: P-Compute
-                for (uint32_t t = 0u; t < tlen; ++t)
-                {
-                    for (uint32_t h = 0u; h < numHeads; ++h)
-                    {
-                        const int32_t diff = gFlashM[h] - scoreTile[t * 16u + h];
-                        int32_t idx = requantize(diff, scoreRq);
-                        if (idx < 0)
-                        {
-                            idx = 0;
-                        }
-                        const uint16_t p = (idx < 1024) ? gFlashExpLut[idx] : 0u;
-                        pTile[t * 16u + h] = p;
-                        gFlashL[h] += static_cast<uint32_t>(p);
-                    }
-                }
-
-                // Step C: V-Pass
-                for (uint32_t t = 0u; t < tlen; ++t)
-                {
-                    const uint32_t pos = tileStart + t;
-                    for (uint32_t h = 0u; h < numHeads; ++h)
-                    {
-                        const int64_t p = static_cast<int64_t>(pTile[t * 16u + h]);
-                        const uint32_t kh = h / kvMul;
-                        for (uint32_t d = 0u; d < headSize; ++d)
-                        {
-                            const size_t ai = h * headSize + d;
-                            const int64_t vb = static_cast<int64_t>(values[pos * kvDim + kh * headSize + d]);
-                            gFlashAcc[ai] = signExtend40(gFlashAcc[ai] + p * vb);
-                        }
-                    }
-                }
-                gCounters[1] += (tlen * kvDim) >> 4u;
+            if (!gFlashSessValid || tileLen < 1u || tileLen > maxLen || scoreRqS < 1u || scoreRqS > 62u)
+            {
+                return STATUS_BAD;
             }
 
-            // Step D: Finalize
-            if (lastBlock)
+            for (uint32_t q = 0u; q < gFlashNq; ++q)
             {
-                for (uint32_t h = 0u; h < numHeads; ++h)
+                if (doRescale && gFlashTmValid[q])
                 {
-                    const uint64_t invL =
-                        (gFlashL[h] > 0u) ? ((uint64_t{1} << 47u) / static_cast<uint64_t>(gFlashL[h])) : 0ull;
-                    for (uint32_t d = 0u; d < headSize; ++d)
+                    for (uint32_t h = 0u; h < gFlashNumHeads; ++h)
                     {
-                        const uint64_t prodU = static_cast<uint64_t>(gFlashAcc[h * headSize + d]) * invL;
-                        const int64_t prodS = static_cast<int64_t>(prodU);
-                        const int32_t norm32 = static_cast<int32_t>((prodS + (int64_t{1} << 31)) >> 32);
-                        writeActI8(accAct + h * headSize + d, sat8(requantize(norm32, attendRq)));
+                        const uint32_t ml = q * 16u + h;
+                        if (!gFlashMValid[ml])
+                        {
+                            gFlashM[ml] = gFlashTm[ml];
+                            gFlashMValid[ml] = true;
+                        }
+                        else if (gFlashTm[ml] > gFlashM[ml])
+                        {
+                            int32_t idx = requantize(gFlashTm[ml] - gFlashM[ml], scoreRq);
+                            if (idx < 0) idx = 0;
+                            const uint16_t alpha = (idx < 1024) ? gFlashExpLut[idx] : 0u;
+                            gFlashL[ml] = static_cast<uint32_t>(
+                                (static_cast<uint64_t>(gFlashL[ml]) * static_cast<uint64_t>(alpha) + 16384ull) >> 15u);
+                            for (uint32_t d = 0u; d < gFlashHeadSize; ++d)
+                            {
+                                const size_t ai = q * gFlashDim + h * gFlashHeadSize + d;
+                                const int64_t prod = gFlashAcc[ai] * static_cast<int64_t>(alpha) + 16384ll;
+                                gFlashAcc[ai] = signExtend40(prod >> 15);
+                            }
+                            gFlashM[ml] = gFlashTm[ml];
+                        }
+                    }
+                }
+
+                for (uint32_t t = 0u; t < tileLen; ++t)
+                {
+                    const bool allowed = flashTileAllowed(q, t, causalTail, causalOffset);
+                    for (uint32_t h = 0u; h < gFlashNumHeads; ++h)
+                    {
+                        const uint32_t ml = q * 16u + h;
+                        const uint32_t idxTp = gFlashIsMq ? ((q * 16u + t) * 16u + h) : (t * 16u + h);
+                        uint16_t p = 0u;
+                        if (allowed)
+                        {
+                            int32_t idx = requantize(gFlashM[ml] - gFlashScoreTile[idxTp], scoreRq);
+                            if (idx < 0) idx = 0;
+                            p = (idx < 1024) ? gFlashExpLut[idx] : 0u;
+                            gFlashL[ml] += static_cast<uint32_t>(p);
+                        }
+                        gFlashPTile[idxTp] = p;
                     }
                 }
             }
             return STATUS_OK;
         }
-        else if (op == 3u) // ATTN_FLASH_MQ
+        else if (op == 3u) // ATTN_TILE_VALUE
         {
-            const bool firstBlock = ((gArgs[1] >> 16u) & 0x1u) != 0u;
-            const bool lastBlock = ((gArgs[1] >> 17u) & 0x1u) != 0u;
-            const uint32_t scoreRqS = static_cast<uint32_t>((gArgs[1] >> 18u) & 0x3Fu);
-            const uint32_t attendRqS = static_cast<uint32_t>((gArgs[1] >> 24u) & 0x3Fu);
-            const uint32_t expDdrHandle = static_cast<uint32_t>((gArgs[1] >> 32u) & 0xFFFFFFFFu);
-            const Requant scoreRq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] & 0xFFFFFFFFu)),
-                                     static_cast<int32_t>(scoreRqS)};
-            const Requant attendRq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] >> 32u)),
+            const uint32_t tileLen = static_cast<uint32_t>(gArgs[0] & 0x7Fu);
+            const uint32_t maxLen = gFlashIsMq ? 16u : 64u;
+
+            if (!gFlashSessValid || (rs1 & 0xFu) != 0u || tileLen < 1u || tileLen > maxLen)
+            {
+                return STATUS_BAD;
+            }
+            const int8_t* values = static_cast<const int8_t*>(NPUDriver::decodeHostPtr(rs1));
+            if (values == nullptr)
+            {
+                return STATUS_BAD;
+            }
+
+            for (uint32_t q = 0u; q < gFlashNq; ++q)
+            {
+                for (uint32_t t = 0u; t < tileLen; ++t)
+                {
+                    for (uint32_t h = 0u; h < gFlashNumHeads; ++h)
+                    {
+                        const uint32_t pIdx = gFlashIsMq ? ((q * 16u + t) * 16u + h) : (t * 16u + h);
+                        const int64_t p = static_cast<int64_t>(gFlashPTile[pIdx]);
+                        const uint32_t kh = h / gFlashKvMul;
+                        for (uint32_t d = 0u; d < gFlashHeadSize; ++d)
+                        {
+                            const size_t ai = q * gFlashDim + h * gFlashHeadSize + d;
+                            const int64_t vb = static_cast<int64_t>(values[t * gFlashKvDim + kh * gFlashHeadSize + d]);
+                            gFlashAcc[ai] = signExtend40(gFlashAcc[ai] + p * vb);
+                        }
+                    }
+                }
+            }
+            gCounters[1] += (tileLen * gFlashKvDim) >> 4u;
+            return STATUS_OK;
+        }
+        else if (op == 4u) // ATTN_TILE_FINALIZE
+        {
+            const uint32_t outAct = static_cast<uint32_t>(gArgs[0] & 0x1FFFFu);
+            const uint32_t attendRqS = static_cast<uint32_t>((gArgs[0] >> 32u) & 0x3Fu);
+            const Requant attendRq = {static_cast<int32_t>(static_cast<uint32_t>(gArgs[2] & 0xFFFFFFFFu)),
                                       static_cast<int32_t>(attendRqS)};
 
-            // OP_FLASH_MQ packs {causalTail, nqM1[2:0]} in arg1[3:0] (outAct is 16B-aligned)
-            const uint32_t accActMq = accAct & ~0xFu;
-            const uint32_t nq = static_cast<uint32_t>(gArgs[1] & 0x7u) + 1u;
-            const bool causalTail = ((gArgs[1] >> 3u) & 0x1u) != 0u;
-
-            if ((rs1 & 0xFu) != 0u || (rs2 & 0xFu) != 0u || (expDdrHandle & 0xFu) != 0u || (actBase & 0xFu) != 0u ||
-                (actBase + nq * dim > ACT_BYTES) || blockLen < 1u || blockLen > 4096u ||
-                (causalTail && blockLen < nq) || scoreRqS < 1u || scoreRqS > 62u || attendRqS < 1u ||
-                attendRqS > 62u || (lastBlock && (accActMq + nq * dim > ACT_BYTES)))
+            if (!gFlashSessValid || attendRqS < 1u || attendRqS > 62u || (outAct & 0xFu) != 0u ||
+                (outAct + gFlashNq * gFlashDim > ACT_BYTES))
             {
                 return STATUS_BAD;
             }
 
-            const int8_t* keysContig = static_cast<const int8_t*>(NPUDriver::decodeHostPtr(rs1));
-            const int8_t* valsContig = static_cast<const int8_t*>(NPUDriver::decodeHostPtr(rs2));
-            const int32_t* expSrc = static_cast<const int32_t*>(NPUDriver::decodeHostPtr(expDdrHandle));
-            if (keysContig == nullptr || valsContig == nullptr || expSrc == nullptr)
+            for (uint32_t q = 0u; q < gFlashNq; ++q)
             {
-                return STATUS_BAD;
-            }
-
-            // Load Q[0..nq-1]
-            int8_t qLocal[8192] = {};
-            for (uint32_t i = 0u; i < nq * dim; ++i)
-            {
-                qLocal[i] = readActI8(actBase + i);
-            }
-
-            // Cached exp_lut
-            if (!gFlashExpValid || gFlashExpAddr != expDdrHandle)
-            {
-                for (uint32_t i = 0u; i < 1024u; ++i)
+                for (uint32_t h = 0u; h < gFlashNumHeads; ++h)
                 {
-                    gFlashExpLut[i] = static_cast<uint16_t>(static_cast<uint32_t>(expSrc[i]) & 0xFFFFu);
-                }
-                gFlashExpValid = true;
-                gFlashExpAddr = expDdrHandle;
-                gCounters[1] += 256u;
-            }
-
-            if (firstBlock)
-            {
-                memset(gFlashAcc, 0, nq * dim * sizeof(int64_t));
-                for (uint32_t qi = 0u; qi < nq; ++qi)
-                {
-                    for (uint32_t h = 0u; h < 16u; ++h)
+                    const uint32_t ml = q * 16u + h;
+                    const uint64_t invL =
+                        (gFlashL[ml] > 0u) ? ((uint64_t{1} << 47u) / static_cast<uint64_t>(gFlashL[ml])) : 0ull;
+                    for (uint32_t d = 0u; d < gFlashHeadSize; ++d)
                     {
-                        const uint32_t idx = qi * 16u + h;
-                        gFlashMValid[idx] = false;
-                        gFlashM[idx] = 0;
-                        gFlashL[idx] = 0u;
-                    }
-                }
-            }
-
-            const uint32_t causalStart = blockLen - nq;
-            constexpr uint32_t MACRO_LEN = 64u;
-            constexpr uint32_t TILE_LEN_MQ = 16u;
-            int32_t scoreTile[TILE_LEN_MQ * 16u];
-            uint16_t pTile[8u * TILE_LEN_MQ * 16u];
-
-            // 64-row macro-tile matches ATTN_FLASH (op=2, TILE_LEN=64) bit-exactly!
-            for (uint32_t macroStart = 0u; macroStart < blockLen; macroStart += MACRO_LEN)
-            {
-                const uint32_t macroEnd =
-                    (macroStart + MACRO_LEN < blockLen) ? (macroStart + MACRO_LEN) : blockLen;
-                const uint32_t macroLen = macroEnd - macroStart;
-
-                int32_t macroMax[8u * 16u] = {};
-                bool macroValid[8u] = {};
-
-                // Pass 1: Macro-max across all sub-tiles (<=16 rows, clamped to page boundary)
-                uint32_t subStart = macroStart;
-                uint32_t subCount = 0u;
-                while (subStart < macroEnd)
-                {
-                    uint32_t tlen = macroEnd - subStart;
-                    if (tlen > TILE_LEN_MQ) tlen = TILE_LEN_MQ;
-
-                    const int8_t* kTilePtr = keysContig + subStart * kvDim;
-                    gCounters[1] += (tlen * kvDim) >> 4u;
-
-                    for (uint32_t q = 0u; q < nq; ++q)
-                    {
-                        for (uint32_t t = 0u; t < tlen; ++t)
-                        {
-                            const bool allowed = flashMaskAllowed(q, subStart + t, causalTail, causalStart);
-                            if (!allowed) continue;
-                            for (uint32_t h = 0u; h < numHeads; ++h)
-                            {
-                                const uint32_t kh = h / kvMul;
-                                int32_t sum = 0;
-                                for (uint32_t d = 0u; d < headSize; ++d)
-                                {
-                                    sum += static_cast<int32_t>(qLocal[q * dim + h * headSize + d]) *
-                                           static_cast<int32_t>(kTilePtr[t * kvDim + kh * headSize + d]);
-                                }
-                                if (!macroValid[q] || sum > macroMax[q * 16u + h])
-                                {
-                                    macroMax[q * 16u + h] = sum;
-                                }
-                            }
-                            macroValid[q] = true;
-                        }
-                    }
-                    subStart += tlen;
-                    ++subCount;
-                }
-
-                // Step B1: Online max & rescale ONCE per 64-row macro-tile (bit-exact w/ op=2!)
-                for (uint32_t q = 0u; q < nq; ++q)
-                {
-                    if (!macroValid[q]) continue;
-                    for (uint32_t h = 0u; h < numHeads; ++h)
-                    {
-                        const uint32_t ml = q * 16u + h;
-                        if (!gFlashMValid[ml])
-                        {
-                            gFlashM[ml] = macroMax[ml];
-                            gFlashMValid[ml] = true;
-                        }
-                        else if (macroMax[ml] > gFlashM[ml])
-                        {
-                            int32_t idx = requantize(macroMax[ml] - gFlashM[ml], scoreRq);
-                            if (idx < 0) idx = 0;
-                            const uint16_t alpha = (idx < 1024) ? gFlashExpLut[idx] : 0u;
-                            gFlashL[ml] = static_cast<uint32_t>(
-                                (static_cast<uint64_t>(gFlashL[ml]) * static_cast<uint64_t>(alpha) + 16384ull) >> 15u);
-                            for (uint32_t d = 0u; d < headSize; ++d)
-                            {
-                                const size_t ai = q * dim + h * headSize + d;
-                                const int64_t prod = gFlashAcc[ai] * static_cast<int64_t>(alpha) + 16384ll;
-                                gFlashAcc[ai] = signExtend40(prod >> 15);
-                            }
-                            gFlashM[ml] = macroMax[ml];
-                        }
-                    }
-                }
-
-                // Pass 2: P + V per sub-tile (single-sub macro-tile reuses buffered K!)
-                const bool singleSub = (subCount == 1u) && (macroLen <= TILE_LEN_MQ);
-                subStart = macroStart;
-                while (subStart < macroEnd)
-                {
-                    uint32_t tlen = macroEnd - subStart;
-                    if (tlen > TILE_LEN_MQ) tlen = TILE_LEN_MQ;
-
-                    const int8_t* kTilePtr = keysContig + subStart * kvDim;
-                    const int8_t* vTilePtr = valsContig + subStart * kvDim;
-
-                    if (!singleSub)
-                    {
-                        gCounters[1] += (tlen * kvDim) >> 4u;
-                    }
-                    gCounters[1] += (tlen * kvDim) >> 4u;
-
-                    for (uint32_t q = 0u; q < nq; ++q)
-                    {
-                        for (uint32_t t = 0u; t < tlen; ++t)
-                        {
-                            for (uint32_t h = 0u; h < numHeads; ++h)
-                            {
-                                const uint32_t kh = h / kvMul;
-                                int32_t sum = 0;
-                                for (uint32_t d = 0u; d < headSize; ++d)
-                                {
-                                    sum += static_cast<int32_t>(qLocal[q * dim + h * headSize + d]) *
-                                           static_cast<int32_t>(kTilePtr[t * kvDim + kh * headSize + d]);
-                                }
-                                scoreTile[t * 16u + h] = sum;
-                            }
-                        }
-                        for (uint32_t t = 0u; t < tlen; ++t)
-                        {
-                            const bool allowed = flashMaskAllowed(q, subStart + t, causalTail, causalStart);
-                            for (uint32_t h = 0u; h < numHeads; ++h)
-                            {
-                                const uint32_t ml = q * 16u + h;
-                                uint16_t p = 0u;
-                                if (allowed)
-                                {
-                                    int32_t idx = requantize(gFlashM[ml] - scoreTile[t * 16u + h], scoreRq);
-                                    if (idx < 0) idx = 0;
-                                    p = (idx < 1024) ? gFlashExpLut[idx] : 0u;
-                                    gFlashL[ml] += static_cast<uint32_t>(p);
-                                }
-                                pTile[(q * TILE_LEN_MQ + t) * 16u + h] = p;
-                            }
-                        }
-                    }
-
-                    for (uint32_t q = 0u; q < nq; ++q)
-                    {
-                        for (uint32_t t = 0u; t < tlen; ++t)
-                        {
-                            for (uint32_t h = 0u; h < numHeads; ++h)
-                            {
-                                const int64_t p = static_cast<int64_t>(pTile[(q * TILE_LEN_MQ + t) * 16u + h]);
-                                const uint32_t kh = h / kvMul;
-                                for (uint32_t d = 0u; d < headSize; ++d)
-                                {
-                                    const size_t ai = q * dim + h * headSize + d;
-                                    const int64_t vb = static_cast<int64_t>(vTilePtr[t * kvDim + kh * headSize + d]);
-                                    gFlashAcc[ai] = signExtend40(gFlashAcc[ai] + p * vb);
-                                }
-                            }
-                        }
-                    }
-
-                    subStart += tlen;
-                }
-            }
-
-            // Step D: Finalize
-            if (lastBlock)
-            {
-                for (uint32_t q = 0u; q < nq; ++q)
-                {
-                    for (uint32_t h = 0u; h < numHeads; ++h)
-                    {
-                        const uint32_t ml = q * 16u + h;
-                        const uint64_t invL =
-                            (gFlashL[ml] > 0u) ? ((uint64_t{1} << 47u) / static_cast<uint64_t>(gFlashL[ml])) : 0ull;
-                        for (uint32_t d = 0u; d < headSize; ++d)
-                        {
-                            const uint64_t prodU = static_cast<uint64_t>(gFlashAcc[q * dim + h * headSize + d]) * invL;
-                            const int64_t prodS = static_cast<int64_t>(prodU);
-                            const int32_t norm32 = static_cast<int32_t>((prodS + (int64_t{1} << 31)) >> 32);
-                            writeActI8(accActMq + q * dim + h * headSize + d, sat8(requantize(norm32, attendRq)));
-                        }
+                        const uint64_t prodU =
+                            static_cast<uint64_t>(gFlashAcc[q * gFlashDim + h * gFlashHeadSize + d]) * invL;
+                        const int64_t prodS = static_cast<int64_t>(prodU);
+                        const int32_t norm32 = static_cast<int32_t>((prodS + (int64_t{1} << 31)) >> 32);
+                        writeActI8(outAct + q * gFlashDim + h * gFlashHeadSize + d, sat8(requantize(norm32, attendRq)));
                     }
                 }
             }

@@ -20,7 +20,7 @@
 #include "common/FixedPoint.hpp"
 #include "common/MatrixView.hpp"
 #include "common/Span.hpp"
-#include "engine/Attention.hpp"
+#include "engine/FlashAttention.hpp"
 #include "kvcache/KVCache.hpp"
 #include "model/ModelWeights.hpp"
 
@@ -58,8 +58,11 @@ namespace
     constexpr uint32_t kVecSwiglu8 = 64u + 2u;
     constexpr uint32_t kVecSwiglu16Dyn = 64u + 3u;
     constexpr uint32_t kVecEmbed = 64u + 6u;
-    constexpr uint32_t kAttnFlash = 64u + 2u;
-    constexpr uint32_t kAttnFlashMq = 64u + 3u;
+    constexpr uint32_t kAttnInit = 64u + 0u;
+    constexpr uint32_t kAttnScore = 64u + 1u;
+    constexpr uint32_t kAttnSoftmax = 64u + 2u;
+    constexpr uint32_t kAttnValue = 64u + 3u;
+    constexpr uint32_t kAttnFinalize = 64u + 4u;
 
     enum Epi : uint32_t
     {
@@ -1158,30 +1161,73 @@ namespace
         }
     }
 
+    void emitAttnInit(SimBuilder& sb, uint32_t qAct, uint32_t expDdr, int numHeads, int kvMul, int headSize, int nq,
+                      uint32_t expectStatus = kStatusOk)
+    {
+        const uint32_t nqM1 = static_cast<uint32_t>(nq - 1);
+        const uint64_t arg0 = static_cast<uint64_t>(qAct & 0x1FFFFu) | (static_cast<uint64_t>(nqM1 & 0xFu) << 17) |
+                              (static_cast<uint64_t>(static_cast<uint8_t>(kvMul)) << 32) |
+                              (static_cast<uint64_t>(static_cast<uint8_t>(numHeads)) << 40) |
+                              (static_cast<uint64_t>(static_cast<uint16_t>(headSize)) << 48);
+        sb.writeArg(kF3Attn, 0u, arg0);
+        sb.cmd(kF3Attn, kAttnInit, expDdr, 0u, expectStatus);
+    }
+
+    void emitAttnScore(SimBuilder& sb, uint32_t keysDdr, int tileLen, bool causalTail, int16_t causalOff,
+                       bool updateMax, bool resetMax, uint32_t expectStatus = kStatusOk)
+    {
+        const uint64_t arg0 = (static_cast<uint64_t>(tileLen) & 0x7Fu) | (causalTail ? (1ull << 7) : 0ull) |
+                              (updateMax ? (1ull << 8) : 0ull) | (resetMax ? (1ull << 9) : 0ull) |
+                              (static_cast<uint64_t>(static_cast<uint16_t>(causalOff)) << 16);
+        sb.writeArg(kF3Attn, 0u, arg0);
+        sb.cmd(kF3Attn, kAttnScore, keysDdr, 0u, expectStatus);
+    }
+
+    void emitAttnSoftmax(SimBuilder& sb, int tileLen, Requant scoreRq, bool causalTail, int16_t causalOff,
+                         bool doRescale, uint32_t expectStatus = kStatusOk)
+    {
+        const uint64_t arg0 = (static_cast<uint64_t>(tileLen) & 0x7Fu) | (causalTail ? (1ull << 7) : 0ull) |
+                              (doRescale ? (1ull << 8) : 0ull) |
+                              (static_cast<uint64_t>(static_cast<uint16_t>(causalOff)) << 16) |
+                              (static_cast<uint64_t>(static_cast<uint32_t>(scoreRq.s) & 0x3Fu) << 32);
+        sb.writeArg(kF3Attn, 0u, arg0);
+        sb.writeArg(kF3Attn, 2u, static_cast<uint64_t>(static_cast<uint32_t>(scoreRq.m)));
+        sb.cmd(kF3Attn, kAttnSoftmax, 0u, 0u, expectStatus);
+    }
+
+    void emitAttnValue(SimBuilder& sb, uint32_t valsDdr, int tileLen, uint32_t expectStatus = kStatusOk)
+    {
+        sb.writeArg(kF3Attn, 0u, static_cast<uint64_t>(tileLen) & 0x7Fu);
+        sb.cmd(kF3Attn, kAttnValue, valsDdr, 0u, expectStatus);
+    }
+
+    void emitAttnFinalize(SimBuilder& sb, uint32_t outAct, Requant attendRq, uint32_t expectStatus = kStatusOk,
+                          bool perf = false)
+    {
+        const uint64_t arg0 = static_cast<uint64_t>(outAct & 0x1FFFFu) |
+                              (static_cast<uint64_t>(static_cast<uint32_t>(attendRq.s) & 0x3Fu) << 32);
+        sb.writeArg(kF3Attn, 0u, arg0);
+        sb.writeArg(kF3Attn, 2u, static_cast<uint64_t>(static_cast<uint32_t>(attendRq.m)));
+        sb.cmd(kF3Attn, kAttnFinalize, 0u, 0u, expectStatus, perf);
+    }
+
     void buildAttnTests(SimBuilder& sb, Rng& /*rng*/)
     {
-        // --- attn BadConfig cases (legacy op=0/1 and invalid op=4 must return STATUS_BAD) ---
+        // --- attn BadConfig cases (before any valid INIT + invalid op>=5) ---
         sb.label("attn_bad_config");
-        auto checkAttnBad = [&](uint32_t f7, uint32_t rs1, uint32_t rs2, uint32_t actBase, uint32_t blockLen,
-                                uint32_t kvMul, uint32_t numHeads, uint32_t headSize, uint32_t accAct = 0x4000u)
-        {
-            const uint64_t arg0 = (static_cast<uint64_t>(headSize) << 48) | (static_cast<uint64_t>(numHeads) << 40) |
-                                  (static_cast<uint64_t>(kvMul) << 32) | (static_cast<uint64_t>(blockLen) << 16) | actBase;
-            sb.writeArg(kF3Attn, 0u, arg0);
-            sb.writeArg(kF3Attn, 1u, static_cast<uint64_t>(accAct));
-            sb.cmd(kF3Attn, f7, rs1, rs2, kStatusBad);
-        };
-        checkAttnBad(64u, 0x4000u, 0x5000u, 0x0100u, 4, 2, 8, 8);            // pruned OP_SCORES (op=0)
-        checkAttnBad(65u, 0x4000u, 0x5000u, 0x0100u, 4, 2, 8, 8);            // pruned OP_VALUES (op=1)
-        checkAttnBad(68u, 0x4000u, 0x5000u, 0x0100u, 4, 2, 8, 8);            // invalid op=4
-        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 4, 3, 8, 8);     // numHeads % kvMul != 0
-        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 4, 1, 4, 12);    // headSize not mult of 8
-        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 4, 2, 2, 8);     // kvDim=8 not mult of 16
-        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 0, 2, 8, 8);     // blockLen=0
-        checkAttnBad(kAttnFlash, 0x4004u, 0x5000u, 0x0100u, 4, 2, 8, 8);     // keys unaligned
-        checkAttnBad(kAttnFlash, 0x4000u, 0x5008u, 0x0100u, 4, 2, 8, 8);     // values unaligned
-        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0104u, 4, 2, 8, 8);     // qAct unaligned
-        checkAttnBad(kAttnFlash, 0x4000u, 0x5000u, 0x0100u, 4097, 2, 8, 8);  // blockLen>4096
+        emitAttnScore(sb, 0x4000u, 4, false, 0, true, true, kStatusBad);                    // before INIT
+        emitAttnSoftmax(sb, 4, {2048, 14}, false, 0, true, kStatusBad);                     // before INIT
+        emitAttnValue(sb, 0x5000u, 4, kStatusBad);                                          // before INIT
+        emitAttnFinalize(sb, 0x8000u, {1024, 15}, kStatusBad);                              // before INIT
+        sb.cmd(kF3Attn, 64u + 5u, 0u, 0u, kStatusBad);                                      // invalid op=5
+        sb.cmd(kF3Attn, 64u + 6u, 0u, 0u, kStatusBad);                                      // invalid op=6
+        emitAttnInit(sb, 0x0100u, 0x4000u, 8, 3, 8, 1, kStatusBad);                         // numHeads % kvMul != 0
+        emitAttnInit(sb, 0x0100u, 0x4000u, 4, 1, 12, 1, kStatusBad);                        // headSize not mult of 8
+        emitAttnInit(sb, 0x0100u, 0x4000u, 2, 2, 8, 1, kStatusBad);                         // kvDim=8 not mult of 16
+        emitAttnInit(sb, 0x0104u, 0x4000u, 8, 2, 8, 1, kStatusBad);                         // qAct unaligned
+        emitAttnInit(sb, 0x0100u, 0x4004u, 8, 2, 8, 1, kStatusBad);                         // expDdr unaligned
+        emitAttnInit(sb, 0x0100u, 0x4000u, 8, 2, 8, 9, kStatusBad);                         // nq=9 > 8
+        emitAttnInit(sb, 0x1FF80u, 0x4000u, 8, 2, 8, 4, kStatusBad);                        // qAct + 4*64 > 128 KiB
     }
 
     void buildAttnFlashTests(SimBuilder& sb, Rng& rng)
@@ -1361,18 +1407,22 @@ namespace
                     }
                 }
 
-                const uint64_t arg0 = (static_cast<uint64_t>(headSize) << 48) | (static_cast<uint64_t>(numHeads) << 40) |
-                                      (static_cast<uint64_t>(kvMul) << 32) | (static_cast<uint64_t>(blen) << 16) | qAct;
-                const uint32_t arg1Lo = outAct | (firstBlock ? (1u << 16) : 0u) | (lastBlock ? (1u << 17) : 0u) |
-                                        ((static_cast<uint32_t>(scoreRq.s) & 0x3Fu) << 18) |
-                                        ((static_cast<uint32_t>(attendRq.s) & 0x3Fu) << 24);
-                const uint64_t arg1 = static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expDdr) << 32);
-                const uint64_t arg2 = static_cast<uint64_t>(static_cast<uint32_t>(scoreRq.m)) |
-                                      (static_cast<uint64_t>(static_cast<uint32_t>(attendRq.m)) << 32);
-                sb.writeArg(kF3Attn, 0u, arg0);
-                sb.writeArg(kF3Attn, 1u, arg1);
-                sb.writeArg(kF3Attn, 2u, arg2);
-                sb.cmd(kF3Attn, kAttnFlash, kDdr, vDdr, kStatusOk, perf && lastBlock);
+                if (firstBlock)
+                {
+                    emitAttnInit(sb, qAct, expDdr, numHeads, kvMul, headSize, 1);
+                }
+                for (int ts = 0; ts < blen; ts += 64)
+                {
+                    const int tlen = (blen - ts > 64) ? 64 : (blen - ts);
+                    const uint32_t offBytes = static_cast<uint32_t>(ts * kvDim);
+                    emitAttnScore(sb, kDdr + offBytes, tlen, false, 0, true, true);
+                    emitAttnSoftmax(sb, tlen, scoreRq, false, 0, true);
+                    emitAttnValue(sb, vDdr + offBytes, tlen);
+                }
+                if (lastBlock)
+                {
+                    emitAttnFinalize(sb, outAct, attendRq, kStatusOk, perf && !checkCacheHit);
+                }
                 posBase += blen;
             }
 
@@ -1416,42 +1466,29 @@ namespace
         // 4. Extreme values & long context (block_len = 512, zero 40-bit overflow!)
         runFlashTest("attn_fl_len512_extreme_260K", 8, 2, 8, {512}, expADdr, expA, {1024, 14}, {1024, 16}, false, false, true, false, true);
 
-        // 5. BadConfig cases for ATTN_FLASH
+        // 5. BadConfig cases for tile ops (after valid NQ=1 session)
         sb.label("attn_fl_bad_config");
-        auto checkFlBad = [&](uint32_t kDdr, uint32_t vDdr, uint32_t qAct, uint32_t outAct, uint32_t blen,
-                              uint32_t sRqS, uint32_t aRqS, uint32_t expD, bool lastB = true)
-        {
-            const uint64_t arg0 = (8ull << 48) | (8ull << 40) | (2ull << 32) | (static_cast<uint64_t>(blen) << 16) | qAct;
-            const uint32_t arg1Lo = (outAct & 0xFFFFu) | (1u << 16) | (lastB ? (1u << 17) : 0u) | (sRqS << 18) |
-                                    (aRqS << 24) | (((qAct >> 16u) & 1u) << 30) | (((outAct >> 16u) & 1u) << 31);
-            const uint64_t arg1 = static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expD) << 32);
-            sb.writeArg(kF3Attn, 0u, arg0);
-            sb.writeArg(kF3Attn, 1u, arg1);
-            sb.writeArg(kF3Attn, 2u, 0x040000000400ull);
-            sb.cmd(kF3Attn, kAttnFlash, kDdr, vDdr, kStatusBad);
-        };
-        checkFlBad(0x4004u, 0x5000u, 0x0100u, 0x8000u, 4, 14, 15, expADdr);       // k unaligned
-        checkFlBad(0x4000u, 0x5008u, 0x0100u, 0x8000u, 4, 14, 15, expADdr);       // v unaligned
-        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 4, 14, 15, expADdr + 4u);  // exp unaligned
-        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 4, 0, 15, expADdr);        // scoreRqS=0
-        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 4, 14, 63, expADdr);       // attendRqS=63
-        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x8004u, 4, 14, 15, expADdr, true); // out unaligned when last=1
-        checkFlBad(0x4000u, 0x5000u, 0x0100u, 0x1FFE0u, 4, 14, 15, expADdr, true); // out overflow (>128 KiB)
+        emitAttnInit(sb, 0x0100u, expADdr, 8, 2, 8, 1);
+        emitAttnScore(sb, 0x4004u, 4, false, 0, true, true, kStatusBad);         // k unaligned
+        emitAttnScore(sb, 0x4000u, 0, false, 0, true, true, kStatusBad);         // tileLen=0
+        emitAttnScore(sb, 0x4000u, 65, false, 0, true, true, kStatusBad);        // tileLen=65 > 64
+        emitAttnSoftmax(sb, 0, sRq, false, 0, true, kStatusBad);                 // tileLen=0
+        emitAttnSoftmax(sb, 65, sRq, false, 0, true, kStatusBad);                // tileLen=65 > 64
+        emitAttnSoftmax(sb, 4, {2048, 0}, false, 0, true, kStatusBad);           // scoreRqS=0
+        emitAttnSoftmax(sb, 4, {2048, 63}, false, 0, true, kStatusBad);          // scoreRqS=63
+        emitAttnValue(sb, 0x5008u, 4, kStatusBad);                               // v unaligned
+        emitAttnValue(sb, 0x5000u, 0, kStatusBad);                               // tileLen=0
+        emitAttnValue(sb, 0x5000u, 65, kStatusBad);                              // tileLen=65 > 64
+        emitAttnFinalize(sb, 0x8004u, aRq, kStatusBad);                          // out unaligned
+        emitAttnFinalize(sb, 0x1FFE0u, aRq, kStatusBad);                         // out overflow (>128 KiB)
+        emitAttnFinalize(sb, 0x8000u, {1024, 0}, kStatusBad);                    // attendRqS=0
+        emitAttnFinalize(sb, 0x8000u, {1024, 63}, kStatusBad);                   // attendRqS=63
 
         // 6. AXI RERR during exp_lut load invalidates cache & recovers cleanly!
         sb.label("attn_fl_rerr_and_recovery");
         {
-            const uint32_t kDdr = sb.alloc(4u * 32u);
-            const uint32_t vDdr = sb.alloc(4u * 32u);
-            sb.fillDdr(kDdr, 4u * 32u, 1u);
-            sb.fillDdr(vDdr, 4u * 32u, 2u);
-            const uint64_t arg0 = (8ull << 48) | (8ull << 40) | (2ull << 32) | (4ull << 16) | 0x0100ull;
-            const uint32_t arg1Lo = 0x8000u | (1u << 16) | (1u << 17) | (14u << 18) | (15u << 24);
-            sb.writeArg(kF3Attn, 0u, arg0);
-            sb.writeArg(kF3Attn, 1u, static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expBDdr) << 32));
-            sb.writeArg(kF3Attn, 2u, 0x040000000400ull);
-            sb.injectRerr(kDdr);
-            sb.cmd(kF3Attn, kAttnFlash, kDdr, vDdr, kStatusErr);
+            sb.injectRerr(expBDdr);
+            emitAttnInit(sb, 0x0100u, expBDdr, 8, 2, 8, 1, kStatusErr);
             // Clean recovery with expA (must reload because error invalidated cache!)
             runFlashTest("attn_fl_after_rerr_recovery", 8, 2, 8, {5}, expADdr, expA, sRq, aRq);
         }
@@ -2247,11 +2284,7 @@ namespace
                     for (uint32_t d = 0; d < hs; ++d)
                         sRef[t * 4u + h] += static_cast<int32_t>(q[h * hs + d]) *
                                             static_cast<int32_t>(k[t * kvDim + (h / kvm) * hs + d]);
-            const uint64_t a0 = (qAct & 0xFFFFull) | (static_cast<uint64_t>(blen) << 16) |
-                                (static_cast<uint64_t>(kvm) << 32) | (static_cast<uint64_t>(nh) << 40) |
-                                (static_cast<uint64_t>(hs) << 48);
-
-            // ATTN_FLASH with qAct = 0x10000, outAct = 0x10100
+            // ATTN_TILE_* with qAct = 0x10000, outAct = 0x10100
             sb.loadBytesToAct(qAct, reinterpret_cast<const uint8_t*>(q.data()), dim);
             const Requant srq = {2048, 12}, arq = {1024, 15};
             int32_t mReg[4] = {};
@@ -2280,14 +2313,11 @@ namespace
                     fExp[h * hs + d] = sat8(requantize(static_cast<int32_t>((prod + (1ll << 31)) >> 32), arq));
                 }
             }
-            const uint64_t a1 = (outAct & 0xFFFFull) | (1ull << 16) | (1ull << 17) |
-                                (static_cast<uint64_t>(srq.s) << 18) | (static_cast<uint64_t>(arq.s) << 24) |
-                                (3ull << 30) | (static_cast<uint64_t>(eDdr) << 32);
-            sb.writeArg(kF3Attn, 0u, a0);
-            sb.writeArg(kF3Attn, 1u, a1);
-            sb.writeArg(kF3Attn, 2u, static_cast<uint64_t>(static_cast<uint32_t>(srq.m)) |
-                                         (static_cast<uint64_t>(static_cast<uint32_t>(arq.m)) << 32));
-            sb.cmd(kF3Attn, kAttnFlash, kDdr, vDdr, kStatusOk);
+            emitAttnInit(sb, qAct, eDdr, static_cast<int>(nh), static_cast<int>(kvm), static_cast<int>(hs), 1);
+            emitAttnScore(sb, kDdr, static_cast<int>(blen), false, 0, true, true);
+            emitAttnSoftmax(sb, static_cast<int>(blen), srq, false, 0, true);
+            emitAttnValue(sb, vDdr, static_cast<int>(blen));
+            emitAttnFinalize(sb, outAct, arq);
             sb.verifyActBytes(outAct, reinterpret_cast<const uint8_t*>(fExp.data()), dim);
         }
 
@@ -2723,23 +2753,60 @@ namespace
                     }
                 }
 
-                // Pack {causalTail, nqM1[2:0]} in arg1[3:0] (outAct is 16B-aligned)
-                const uint64_t arg0 = (static_cast<uint64_t>(headSize) << 48) | (static_cast<uint64_t>(numHeads) << 40) |
-                                      (static_cast<uint64_t>(kvMul) << 32) | (static_cast<uint64_t>(blen) << 16) |
-                                      (qAct & 0xFFFFu);
-                const uint32_t arg1Lo = (outAct & 0xFFF0u) | (static_cast<uint32_t>(nq - 1) & 0x7u) |
-                                        (causalTail ? (1u << 3) : 0u) |
-                                        (firstBlock ? (1u << 16) : 0u) | (lastBlock ? (1u << 17) : 0u) |
-                                        ((static_cast<uint32_t>(sRq.s) & 0x3Fu) << 18) |
-                                        ((static_cast<uint32_t>(aRq.s) & 0x3Fu) << 24) |
-                                        (((qAct >> 16u) & 1u) << 30) | (((outAct >> 16u) & 1u) << 31);
-                const uint64_t arg1 = static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expDdr) << 32);
-                const uint64_t arg2 = static_cast<uint64_t>(static_cast<uint32_t>(sRq.m)) |
-                                      (static_cast<uint64_t>(static_cast<uint32_t>(aRq.m)) << 32);
-                sb.writeArg(kF3Attn, 0u, arg0);
-                sb.writeArg(kF3Attn, 1u, arg1);
-                sb.writeArg(kF3Attn, 2u, arg2);
-                sb.cmd(kF3Attn, kAttnFlashMq, rs1Val, rs2Val, kStatusOk, perf && lastBlock);
+                if (firstBlock)
+                {
+                    emitAttnInit(sb, qAct, expDdr, numHeads, kvMul, headSize, nq);
+                }
+                for (int macroStart = 0; macroStart < blen; macroStart += 64)
+                {
+                    const int macroEnd = (macroStart + 64 < blen) ? (macroStart + 64) : blen;
+                    const int macroLen = macroEnd - macroStart;
+                    if (nq == 1)
+                    {
+                        const bool ct = causalTail && (macroEnd > causalStart);
+                        const int16_t co = static_cast<int16_t>(causalStart - macroStart);
+                        const uint32_t offBytes = static_cast<uint32_t>(macroStart * kvDim);
+                        emitAttnScore(sb, rs1Val + offBytes, macroLen, ct, co, true, true);
+                        emitAttnSoftmax(sb, macroLen, sRq, ct, co, true);
+                        emitAttnValue(sb, rs2Val + offBytes, macroLen);
+                    }
+                    else if (macroLen <= 16)
+                    {
+                        const bool ct = causalTail && (macroEnd > causalStart);
+                        const int16_t co = static_cast<int16_t>(causalStart - macroStart);
+                        const uint32_t offBytes = static_cast<uint32_t>(macroStart * kvDim);
+                        emitAttnScore(sb, rs1Val + offBytes, macroLen, ct, co, true, true);
+                        emitAttnSoftmax(sb, macroLen, sRq, ct, co, true);
+                        emitAttnValue(sb, rs2Val + offBytes, macroLen);
+                    }
+                    else
+                    {
+                        for (int sub = 0; sub < macroLen; sub += 16)
+                        {
+                            const int sl = (macroLen - sub < 16) ? (macroLen - sub) : 16;
+                            const int ss = macroStart + sub;
+                            const bool ct = causalTail && (ss + sl > causalStart);
+                            const int16_t co = static_cast<int16_t>(causalStart - ss);
+                            const uint32_t offBytes = static_cast<uint32_t>(ss * kvDim);
+                            emitAttnScore(sb, rs1Val + offBytes, sl, ct, co, true, (sub == 0));
+                        }
+                        for (int sub = 0; sub < macroLen; sub += 16)
+                        {
+                            const int sl = (macroLen - sub < 16) ? (macroLen - sub) : 16;
+                            const int ss = macroStart + sub;
+                            const bool ct = causalTail && (ss + sl > causalStart);
+                            const int16_t co = static_cast<int16_t>(causalStart - ss);
+                            const uint32_t offBytes = static_cast<uint32_t>(ss * kvDim);
+                            emitAttnScore(sb, rs1Val + offBytes, sl, ct, co, false, false);
+                            emitAttnSoftmax(sb, sl, sRq, ct, co, (sub == 0));
+                            emitAttnValue(sb, rs2Val + offBytes, sl);
+                        }
+                    }
+                }
+                if (lastBlock)
+                {
+                    emitAttnFinalize(sb, outAct, aRq, kStatusOk, perf);
+                }
                 posBase += blen;
             }
 
@@ -2771,23 +2838,16 @@ namespace
         runMqTest("attn_mq_nq4_2blk_20_18", 8, 2, 8, 4, {20, 18}, true, sRq, aRq);
         runMqTest("attn_mq_nq4_causal_len70", 4, 1, 16, 4, {70}, true, sRq, aRq);
 
-        // BadConfig checks for ATTN_FLASH_MQ (packed arg1[3:0] = {causalTail, nqM1[2:0]})
+        runMqTest("attn_mq_nq4_causal_len66_split", 8, 2, 8, 4, {66}, true, sRq, aRq);
+
+        // BadConfig checks for MQ tile ops (tileLen > 16 rejected in MQ mode!)
         sb.label("attn_mq_bad_config");
-        auto checkMqBad = [&](uint32_t rs1, uint32_t rs2, uint32_t qAct, uint32_t outAct, uint32_t blen,
-                              uint32_t cfgLo4)
-        {
-            const uint64_t arg0 = (8ull << 48) | (8ull << 40) | (2ull << 32) | (static_cast<uint64_t>(blen) << 16) | (qAct & 0xFFFFu);
-            const uint32_t arg1Lo = (outAct & 0xFFF0u) | (cfgLo4 & 0xFu) | (1u << 16) | (1u << 17) | (14u << 18) | (15u << 24) |
-                                    (((qAct >> 16u) & 1u) << 30) | (((outAct >> 16u) & 1u) << 31);
-            sb.writeArg(kF3Attn, 0u, arg0);
-            sb.writeArg(kF3Attn, 1u, static_cast<uint64_t>(arg1Lo) | (static_cast<uint64_t>(expDdr) << 32));
-            sb.writeArg(kF3Attn, 2u, 0x040000000400ull);
-            sb.cmd(kF3Attn, kAttnFlashMq, rs1, rs2, kStatusBad);
-        };
-        checkMqBad(0x4000u, 0x5000u, 0x0100u, 0x8000u, 3, 3u | (1u << 3)); // causal_tail && blockLen(3) < NQ(4)
-        checkMqBad(0x4000u, 0x5000u, 0x1FF80u, 0x8000u, 16, 3u);           // qAct + 4*64 > 128 KiB
-        checkMqBad(0x4000u, 0x5000u, 0x0100u, 0x1FF80u, 16, 3u);           // outAct + 4*64 > 128 KiB
-        checkMqBad(0x4004u, 0x5000u, 0x0100u, 0x8000u, 16, 3u);            // keys unaligned
+        emitAttnInit(sb, 0x0100u, expDdr, 8, 2, 8, 4);
+        emitAttnScore(sb, 0x4000u, 17, false, 0, true, true, kStatusBad);  // tileLen=17 > 16 in MQ
+        emitAttnSoftmax(sb, 17, sRq, false, 0, true, kStatusBad);          // tileLen=17 > 16 in MQ
+        emitAttnValue(sb, 0x5000u, 17, kStatusBad);                        // tileLen=17 > 16 in MQ
+        emitAttnFinalize(sb, 0x1FF80u, aRq, kStatusBad);                   // outAct + 4*64 > 128 KiB
+        emitAttnInit(sb, 0x1FF80u, expDdr, 8, 2, 8, 4, kStatusBad);        // qAct + 4*64 > 128 KiB
     }
 
 } // namespace

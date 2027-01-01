@@ -1,41 +1,33 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Fused Online-Softmax FlashAttention datapath:
-//   - op=2: ATTN_FLASH    (NQ=1, TILE_LEN=64, direct DMA stream, zero MQ overhead)
-//   - op=3: ATTN_FLASH_MQ (NQ=1..8, TILE_LEN_MQ=16, shared kv_tile_buf 1x DDR read,
-//                          pure causal tail masking)
+// Composable FlashAttention tile datapath (5 micro-ops, persistent on-chip SRAM):
+//   op 0: ATTN_TILE_INIT     (load Q[0..NQ-1], cache exp_lut, zero m/l/acc)
+//   op 1: ATTN_TILE_SCORE    (stream K tile <=64/16, score_tile & optional max)
+//   op 2: ATTN_TILE_SOFTMAX  (optional 4-lane DSP rescale + P=exp(m-S) + l add)
+//   op 3: ATTN_TILE_VALUE    (stream V tile <=64/16, acc_b0..b3 += P * V)
+//   op 4: ATTN_TILE_FINALIZE (inv_l divider + 4-lane DSP norm/rq -> act_sram)
 //
-// Features (NPU v8, H5a + H5c pruned):
-//   - H5a: 4-lane parallel DSP48E1 rescale & finalize matching acc_b0..b3 banks
-//   - Block RAM buffers:
-//       * exp_lut    : 1024 x 16b     (1 RAMB18, cached by exp_lut_ddr)
-//       * q_even/odd : 2 x 512 x 64b  (2 RAMB36, up to 8 queries x 1024 dims)
-//       * score_tile : 1024 x 32b     (1 RAMB36)
-//       * p_tile     : 2048 x 16b     (1 RAMB36, {q[2:0],t[3:0],h[3:0]} or {0,t[5:0],h[3:0]})
-//       * acc_b0..b3 : 4 x 2048 x 40b (10 RAMB36 equiv, 8 queries x 1024 elems)
-//       * kv_b0..b3  : 4 x 1024 x 32b (4 RAMB36, shared K/V tile buffer for MQ mode)
-//   - Distributed RAM buffers:
-//       * m_reg, l_lo, l_hi : 128 entries (8 x 16 persistent online-softmax state)
-//   - Shared 1x requant_pipe (META_W=13: [12]=finalize, [11]=masked, [10:0]=pt_addr)
-//   - 2-cycle/bit exact restoring unsigned divider for inv_l = (1 << 47) / l_reg[q,h]
-//   - Read-only DMA (never writes DDR)
+// Persistent Block RAM buffers:
+//   * exp_lut    : 1024 x 16b     (1 RAMB18, cached by exp_lut_ddr)
+//   * q_even/odd : 2 x 512 x 64b  (2 RAMB36, up to 8 queries x 1024 dims)
+//   * score_tile : 2048 x 32b     (2 RAMB36, {q[2:0],t[3:0],h[3:0]} or {0,t[5:0],h[3:0]})
+//   * p_tile     : 2048 x 16b     (1 RAMB36, {q[2:0],t[3:0],h[3:0]} or {0,t[5:0],h[3:0]})
+//   * acc_b0..b3 : 4 x 2048 x 40b (10 RAMB36 equiv, 8 queries x 1024 elems)
+//   * kv_b0..b3  : 4 x 1024 x 32b (4 RAMB36, shared K/V tile buffer for MQ mode)
 //////////////////////////////////////////////////////////////////////////////////
 
 module attn_flash_dp #(
-    parameter integer ACT_AW = 12
+    parameter integer ACT_AW = 13
 ) (
     input  wire               clk,
     input  wire               rst_n,
 
     input  wire               start_i,
-    input  wire [31:0]        keys_ddr_i,
-    input  wire [31:0]        values_ddr_i,
+    input  wire [2:0]         op_i,
+
+    // Session geometry (valid after OP_INIT)
     input  wire [31:0]        exp_lut_ddr_i,
     input  wire [16:0]        q_act_i,
-    input  wire [16:0]        out_act_i,
-    input  wire               first_block_i,
-    input  wire               last_block_i,
-    input  wire [12:0]        block_len_i,
     input  wire [4:0]         kv_mul_i,
     input  wire [4:0]         num_heads_i,
     input  wire [4:0]         num_kv_heads_i,
@@ -44,15 +36,23 @@ module attn_flash_dp #(
     input  wire [6:0]         dim_beats_i,
     input  wire [8:0]         dim_words_i,
     input  wire [7:0]         q_stride_chunks_i,
+    input  wire               is_mq_i,
+    input  wire [2:0]         nq_m1_i,
+
+    // Per-op tile config
+    input  wire [31:0]        keys_ddr_i,
+    input  wire [31:0]        values_ddr_i,
+    input  wire [16:0]        out_act_i,
+    input  wire [6:0]         tile_len_i,
+    input  wire               causal_tail_i,
+    input  wire signed [15:0] causal_offset_i,
+    input  wire               update_max_i,
+    input  wire               reset_max_i,
+    input  wire               do_rescale_i,
     input  wire signed [31:0] score_rq_m_i,
     input  wire [5:0]         score_rq_s_i,
     input  wire signed [31:0] attend_rq_m_i,
     input  wire [5:0]         attend_rq_s_i,
-
-    // MQ / causal tail config
-    input  wire               is_mq_i,
-    input  wire [2:0]         nq_m1_i,
-    input  wire               causal_tail_i,
 
     output reg                done_o,
     output reg                err_o,
@@ -80,51 +80,54 @@ module attn_flash_dp #(
     input  wire               rd_err_i
 );
 
-    localparam [5:0] ST_IDLE         = 6'd0;
-    localparam [5:0] ST_LOAD_Q       = 6'd1;
-    localparam [5:0] ST_EXP_ISSUE    = 6'd2;
-    localparam [5:0] ST_EXP_WAIT     = 6'd3;
-    localparam [5:0] ST_EXP_DRAIN    = 6'd4;
-    localparam [5:0] ST_INIT_ZERO    = 6'd5;
-    localparam [5:0] ST_MACRO_SETUP    = 6'd44;
-    localparam [5:0] ST_TILE_SETUP     = 6'd6;
-    localparam [5:0] ST_TILE_SETUP_CAP = 6'd45;
-    localparam [5:0] ST_TILE_SETUP2    = 6'd32;
-    localparam [5:0] ST_KV_ISSUE     = 6'd40;
-    localparam [5:0] ST_KV_LOAD      = 6'd41;
-    localparam [5:0] ST_KV_DMA_WAIT  = 6'd42;
-    localparam [5:0] ST_MQ_Q_SETUP   = 6'd43;
-    localparam [5:0] ST_K_ISSUE      = 6'd7;
-    localparam [5:0] ST_K_WAIT       = 6'd8;
-    localparam [5:0] ST_K_PROC       = 6'd9;
-    localparam [5:0] ST_K_DRAIN      = 6'd10;
-    localparam [5:0] ST_K_STORE      = 6'd11;
-    localparam [5:0] ST_K_DMA_WAIT   = 6'd12;
-    localparam [5:0] ST_B1_HEAD      = 6'd13;
-    localparam [5:0] ST_B1_HEAD2     = 6'd34;
-    localparam [5:0] ST_B1_HEAD3     = 6'd35;
-    localparam [5:0] ST_B1_ALPHA_RQ  = 6'd14;
-    localparam [5:0] ST_B1_ALPHA_RD  = 6'd15;
-    localparam [5:0] ST_B1_RESCALE_L = 6'd16;
-    localparam [5:0] ST_B1_RESC_RD   = 6'd17;
-    localparam [5:0] ST_B1_RESC_CAP  = 6'd37;
-    localparam [5:0] ST_B1_RESC_MAC  = 6'd18;
-    localparam [5:0] ST_B1_RESC_WR   = 6'd19;
-    localparam [5:0] ST_B2_PCOMP     = 6'd20;
-    localparam [5:0] ST_V_ISSUE      = 6'd21;
-    localparam [5:0] ST_V_LOAD_P     = 6'd22;
-    localparam [5:0] ST_V_WAIT       = 6'd23;
-    localparam [5:0] ST_V_PROC       = 6'd24;
-    localparam [5:0] ST_V_DRAIN      = 6'd25;
-    localparam [5:0] ST_V_DMA_WAIT   = 6'd26;
-    localparam [5:0] ST_FIN_HEAD     = 6'd27;
-    localparam [5:0] ST_FIN_HEAD2    = 6'd36;
-    localparam [5:0] ST_FIN_DIV      = 6'd28;
-    localparam [5:0] ST_FIN_DIV2     = 6'd33;
-    localparam [5:0] ST_FIN_RD       = 6'd29;
-    localparam [5:0] ST_FIN_CAP      = 6'd38;
-    localparam [5:0] ST_FIN_MAC      = 6'd30;
-    localparam [5:0] ST_FIN_DRAIN    = 6'd31;
+    localparam [2:0] OP_INIT     = 3'd0;
+    localparam [2:0] OP_SCORE    = 3'd1;
+    localparam [2:0] OP_SOFTMAX  = 3'd2;
+    localparam [2:0] OP_VALUE    = 3'd3;
+    localparam [2:0] OP_FINALIZE = 3'd4;
+
+    localparam [5:0] ST_IDLE        = 6'd0;
+    localparam [5:0] ST_LOAD_Q      = 6'd1;
+    localparam [5:0] ST_EXP_ISSUE   = 6'd2;
+    localparam [5:0] ST_EXP_WAIT    = 6'd3;
+    localparam [5:0] ST_EXP_DRAIN   = 6'd4;
+    localparam [5:0] ST_INIT_ZERO   = 6'd5;
+    localparam [5:0] ST_TILE_SETUP  = 6'd6;
+    localparam [5:0] ST_KV_ISSUE    = 6'd7;
+    localparam [5:0] ST_KV_LOAD     = 6'd8;
+    localparam [5:0] ST_KV_DMA_WAIT = 6'd9;
+    localparam [5:0] ST_MQ_Q_SETUP  = 6'd10;
+    localparam [5:0] ST_K_ISSUE     = 6'd11;
+    localparam [5:0] ST_K_WAIT      = 6'd12;
+    localparam [5:0] ST_K_PROC      = 6'd13;
+    localparam [5:0] ST_K_DRAIN     = 6'd14;
+    localparam [5:0] ST_K_STORE     = 6'd15;
+    localparam [5:0] ST_K_DMA_WAIT  = 6'd16;
+    localparam [5:0] ST_B1_HEAD     = 6'd17;
+    localparam [5:0] ST_B1_HEAD2    = 6'd18;
+    localparam [5:0] ST_B1_HEAD3    = 6'd19;
+    localparam [5:0] ST_B1_ALPHA_RQ = 6'd20;
+    localparam [5:0] ST_B1_ALPHA_RD = 6'd21;
+    localparam [5:0] ST_B1_RESCALE_L= 6'd22;
+    localparam [5:0] ST_B1_RESC_RD  = 6'd23;
+    localparam [5:0] ST_B1_RESC_CAP = 6'd24;
+    localparam [5:0] ST_B1_RESC_MAC = 6'd25;
+    localparam [5:0] ST_B1_RESC_WR  = 6'd26;
+    localparam [5:0] ST_B2_PCOMP    = 6'd27;
+    localparam [5:0] ST_V_ISSUE     = 6'd28;
+    localparam [5:0] ST_V_LOAD_P    = 6'd29;
+    localparam [5:0] ST_V_WAIT      = 6'd30;
+    localparam [5:0] ST_V_PROC      = 6'd31;
+    localparam [5:0] ST_V_DRAIN     = 6'd32;
+    localparam [5:0] ST_V_DMA_WAIT  = 6'd33;
+    localparam [5:0] ST_FIN_HEAD    = 6'd34;
+    localparam [5:0] ST_FIN_HEAD2   = 6'd35;
+    localparam [5:0] ST_FIN_DIV     = 6'd36;
+    localparam [5:0] ST_FIN_DIV2    = 6'd37;
+    localparam [5:0] ST_FIN_RD      = 6'd38;
+    localparam [5:0] ST_FIN_CAP     = 6'd39;
+    localparam [5:0] ST_FIN_MAC     = 6'd40;
+    localparam [5:0] ST_FIN_DRAIN   = 6'd41;
 
     reg [5:0] state;
     reg       exp_wr_active;
@@ -139,21 +142,19 @@ module attn_flash_dp #(
                                  ((state == ST_V_WAIT) && !is_mq_i);
 
     // ------------------------------------------------------------------------
-    // Block RAM buffers
+    // Persistent Block RAM buffers
     // ------------------------------------------------------------------------
     (* ram_style = "block" *) reg [15:0] exp_lut    [0:1023];
     (* ram_style = "block" *) reg [63:0] q_even     [0:511];
     (* ram_style = "block" *) reg [63:0] q_odd      [0:511];
-    (* ram_style = "block" *) reg [31:0] score_tile [0:1023];
+    (* ram_style = "block" *) reg [31:0] score_tile [0:2047];
     (* ram_style = "block" *) reg [15:0] p_tile     [0:2047];
 
-    // 4-bank signed 40-bit accumulator memory (2048 x 4 x 40b = 8 queries x 1024 elems)
     (* ram_style = "block" *) reg signed [39:0] acc_b0 [0:2047];
     (* ram_style = "block" *) reg signed [39:0] acc_b1 [0:2047];
     (* ram_style = "block" *) reg signed [39:0] acc_b2 [0:2047];
     (* ram_style = "block" *) reg signed [39:0] acc_b3 [0:2047];
 
-    // Single shared K/V tile buffer for MQ mode (4 x 1024 x 32b = 4 RAMB36 = 16 KiB)
     (* ram_style = "block" *) reg [31:0] kv_b0 [0:1023];
     (* ram_style = "block" *) reg [31:0] kv_b1 [0:1023];
     (* ram_style = "block" *) reg [31:0] kv_b2 [0:1023];
@@ -175,28 +176,22 @@ module attn_flash_dp #(
     (* ram_style = "distributed" *) reg        [15:0] l_lo   [0:127];
     (* ram_style = "distributed" *) reg        [15:0] l_hi   [0:127];
 
-    // Cache tag for exp_lut
     reg        exp_cache_valid;
     reg [31:0] exp_cache_ddr;
     reg        exp_cache_hit_r;
 
-    // Per-tile / per-position small registers
-    // score_acc split into 16b lo/hi distributed RAM (eliminates 16:1 MUXF7 + 32b carry chain)
     (* ram_style = "distributed" *) reg [15:0]        score_acc_lo [0:15];
     (* ram_style = "distributed" *) reg signed [15:0] score_acc_hi [0:15];
-    reg signed [31:0] tile_max  [0:15];
-    reg        [15:0] p_cur     [0:15];
+    reg signed [31:0] tile_max [0:15];
+    reg        [15:0] p_cur    [0:15];
 
     // Geometry helpers
     wire [5:0]  words_per_head = {chunks_per_head_i, 1'b0}; // head_size / 4 (2..32)
     wire [10:0] dim_elems      = {dim_words_i, 2'b00};      // num_heads * head_size (16..1024)
     wire [3:0]  nq_val         = is_mq_i ? ({1'b0, nq_m1_i} + 4'd1) : 4'd1;
-    wire [2:0]  nq_m1_eff      = is_mq_i ? nq_m1_i : 3'd0;
-    reg  [12:0] causal_start_r;
-    reg         cur_t_last_r;
 
     // ------------------------------------------------------------------------
-    // General counters & registers
+    // Control & counter registers
     // ------------------------------------------------------------------------
     reg [9:0]  q_ld_cnt;
     reg [9:0]  q_ld_total;
@@ -206,8 +201,8 @@ module attn_flash_dp #(
     reg        q_ld_pending;
     reg [ACT_AW-1:0] sram_rd_addr_r;
 
-    reg [7:0]  exp_beat_cnt;
-    reg [1:0]  exp_wr_sub;
+    reg [7:0]   exp_beat_cnt;
+    reg [1:0]   exp_wr_sub;
     reg [127:0] exp_beat_r;
 
     reg [11:0] init_rem_r;
@@ -223,69 +218,55 @@ module attn_flash_dp #(
     reg [1:0]  ks_phase;
     reg signed [31:0] ks_sa_r;
     reg signed [31:0] ks_tm_r;
-    reg [15:0]        ks_tm_we_r;
-    reg               b1_mvalid_r;
+    reg        ks_allowed_nq1_r;
+    reg [15:0] ks_tm_we_r;
+    reg        b1_mvalid_r;
     reg signed [31:0] b1_tmax_r;
     reg signed [31:0] b1_mreg_r;
     reg               b1_gt_r;
     reg signed [31:0] b1_diff_r;
 
-    reg [12:0] macro_start;
-    reg [12:0] macro_end;
-    reg        macro_more_r;
-    reg [6:0]  macro_len;
-    reg [31:0] macro_k_addr;
-    reg [31:0] macro_v_addr;
-    reg        mq_pass_r;          // 0=Pass1 macro-max, 1=Pass2 P+V
-    reg        macro_single_sub_r; // 1 when whole macro fits in 1 sub-tile (<=16, 1 page)
-    reg [7:0]  q_tm_valid_vec;
-
-    reg [12:0] tile_start;
-    reg [12:0] rem_len_r;
     reg [6:0]  cur_tlen;
     reg [6:0]  cur_tlen_m1_r;
     reg [5:0]  words_per_head_m1_r;
-    reg        tile_more_r;
-    reg [31:0] tile_k_addr;
-    reg [31:0] tile_v_addr;
-    reg [31:0] tile_kv_bytes;
     reg [23:0] cur_tile_beats;
+    reg        cur_t_last_r;
+    reg [7:0]  q_tm_valid_vec;
+    reg        q_tm_valid_r;
 
-    // Shared kv_tile_buf pointers (MQ mode)
-    reg [1:0]  kv_phase_r;     // 0=K(Pass0), 1=K(Pass1), 2=V(Pass1)
+    reg        kv_is_v_r;
     reg [9:0]  kv_wr_idx;
     reg [10:0] kv_wr_rem_r;
     reg [9:0]  kv_row_base;
     reg        kv_rd_pend_r;
     reg        kv_rd_cap_r;
 
-    // Multi-query outer-loop state
     reg [2:0]  cur_q;
     reg [2:0]  nq_m1_eff_r;
     reg        cur_q_last_r;
     reg [9:0]  q_chunk_base;
     reg [10:0] q_acc_base;
     reg [15:0] q_tile_mask;
-    reg        q_tm_valid_r;
+    reg        sm_in_b2_r;
 
-    reg [6:0]  cur_t;
-    reg [6:0]  cur_kv_beat;
+    reg [6:0]   cur_t;
+    reg [6:0]   cur_kv_beat;
     reg [127:0] kv_beat_r;
-    reg        half_r;
-    reg [1:0]  sub_r;
-    reg [4:0]  m_r;
-    reg [4:0]  cur_kh;
-    reg [4:0]  cur_c;
-    reg [4:0]  kh_base_h;
-    reg [6:0]  kh_q_base;
-    reg [6:0]  cur_q_base;
-    reg        row_last_beat;
-    reg [2:0]  drain_cnt;
-    reg [4:0]  aux_h;
-    reg        aux_pend;
-    reg [4:0]  aux_h_d1;
+    reg         half_r;
+    reg [1:0]   sub_r;
+    reg [4:0]   m_r;
+    reg [4:0]   cur_kh;
+    reg [4:0]   cur_c;
+    reg [4:0]   kh_base_h;
+    reg [6:0]   kh_q_base;
+    reg [6:0]   cur_q_base;
+    reg         row_last_beat;
+    reg [2:0]   drain_cnt;
+    reg [4:0]   aux_h;
+    reg         aux_pend;
+    reg [4:0]   aux_h_d1;
 
-    // Step B1 / Rescale state
+    // Rescale state
     reg [15:0] alpha_r;
     reg [10:0] head_acc_base;
     reg [5:0]  resc_w;
@@ -293,7 +274,7 @@ module attn_flash_dp #(
     reg signed [39:0] resc_new0, resc_new1, resc_new2, resc_new3;
     reg [3:0]  mac_step;
 
-    // Step B2 (P-compute) state
+    // P-compute state
     reg [6:0]  p_t;
     reg [4:0]  p_h;
     reg        p_iss_done;
@@ -327,7 +308,7 @@ module attn_flash_dp #(
     reg [10:0] p_total;
     reg [31:0] fin_l_r;
 
-    // Step D (Finalize) state (2-cycle-per-bit restoring divider)
+    // Finalize divider state (2-cycle/bit restoring unsigned divider)
     reg [47:0] div_num;
     reg [31:0] div_den;
     reg [31:0] div_rem;
@@ -374,12 +355,12 @@ module attn_flash_dp #(
     );
 
     // ------------------------------------------------------------------------
-    // H5a: 4-Lane Parallel DSP48E1 (25x18) MAC for Rescale & Finalize
+    // 4-Lane Parallel DSP48E1 (25x18) MAC for Rescale & Finalize
     // ------------------------------------------------------------------------
     (* use_dsp = "yes" *)     reg signed [42:0] mac_p0, mac_p1, mac_p2, mac_p3;
     (* dont_touch = "true" *) reg signed [24:0] mac_a0, mac_a1, mac_a2, mac_a3;
     (* dont_touch = "true" *) reg signed [17:0] mac_b0, mac_b1, mac_b2, mac_b3;
-    reg [2:0]         mac_shift_sel; // 0:<<0, 1:<<16, 2:<<32, 3:<<48
+    reg [2:0]         mac_shift_sel;
     reg [2:0]         mac_shift_d1;
     reg signed [63:0] mac_acc64_0, mac_acc64_1, mac_acc64_2, mac_acc64_3;
     reg signed [63:0] mac_fsum_r0, mac_fsum_r1, mac_fsum_r2, mac_fsum_r3;
@@ -431,7 +412,7 @@ module attn_flash_dp #(
     wire        [15:0] l_hi_h4    = l_hi[ml_h4_idx];
 
     // ------------------------------------------------------------------------
-    // K-Pass 5-stage balanced 8-lane dot product (sync BRAM read for Q)
+    // K-Pass 6-stage balanced 8-lane dot product
     // ------------------------------------------------------------------------
     wire [3:0]  cur_h    = kh_base_h[3:0] + m_r[3:0];
     wire [9:0]  q_rd_idx = q_chunk_base + {3'd0, cur_q_base} + {5'd0, cur_c};
@@ -538,10 +519,10 @@ module attn_flash_dp #(
         end
     end
 
-    wire       st_wr_en   = (state == ST_K_STORE) && (ks_phase == 2'd0) && (aux_h < num_heads_i);
-    wire [9:0] st_wr_addr = {cur_t[5:0], aux_h[3:0]};
-    wire       st_rd_en   = (state == ST_B2_PCOMP) && !p_iss_done;
-    wire [9:0] st_rd_addr = {p_t[5:0], p_h[3:0]};
+    wire        st_wr_en   = (state == ST_K_STORE) && (ks_phase == 2'd0) && (aux_h < num_heads_i);
+    wire [10:0] st_wr_addr = is_mq_i ? {cur_q, cur_t[3:0], aux_h[3:0]} : {1'b0, cur_t[5:0], aux_h[3:0]};
+    wire        st_rd_en   = (state == ST_B2_PCOMP) && !p_iss_done;
+    wire [10:0] st_rd_addr = is_mq_i ? {cur_q, p_t[3:0], p_h[3:0]} : {1'b0, p_t[5:0], p_h[3:0]};
 
     always @(posedge clk) begin
         if (st_wr_en) begin
@@ -588,7 +569,7 @@ module attn_flash_dp #(
         end
     end
 
-    // Mux acc_b0..b3 read/write ports cleanly across mutually exclusive states
+    // Mux acc_b0..b3 read/write ports across mutually exclusive states
     reg               acc_rd_en;
     reg [10:0]        acc_rd_addr;
     reg               acc_wr_en;
@@ -632,8 +613,7 @@ module attn_flash_dp #(
                 acc_rd_en   = 1'b1;
                 acc_rd_addr = head_acc_base + {5'd0, fin_w};
             end
-            default: begin
-            end
+            default: ;
         endcase
 
         if (v_s3) begin
@@ -705,7 +685,7 @@ module attn_flash_dp #(
             l_hi_waddr = init_ml_idx_r[6:0];
             l_hi_wdata = 16'd0;
         end else begin
-            if (is_mq_i && !mq_pass_r && ks_tm_we_r[aux_h[3:0]]) begin
+            if (is_mq_i && update_max_i && ks_tm_we_r[aux_h[3:0]]) begin
                 tm_we    = 1'b1;
                 tm_waddr = ml_aux_idx;
                 tm_wdata = ks_sa_r;
@@ -767,7 +747,6 @@ module attn_flash_dp #(
         end
     end
 
-    // Saturation helper (matches FixedPoint.hpp sat8: [-127, 127])
     function [7:0] sat8_fn;
         input signed [31:0] val;
         begin
@@ -780,37 +759,25 @@ module attn_flash_dp #(
         end
     endfunction
 
-    // Pure causal tail mask helper
-    function mask_allowed_fn;
-        input [2:0]  q;
-        input [12:0] k_pos;
-        input        causal_tail;
-        input [12:0] c_start;
-        begin
-            mask_allowed_fn = !causal_tail || (k_pos < c_start) || (k_pos <= c_start + {10'd0, q});
-        end
-    endfunction
-
-    // Combinational tile-length helpers
-    wire [12:0] macro_rem_w = block_len_i - macro_start;
-    wire [6:0]  next_mlen   = (macro_rem_w > 13'd64) ? 7'd64 : macro_rem_w[6:0];
-    wire [12:0] rem_len     = (is_mq_i ? macro_end : block_len_i) - tile_start;
-    wire [12:0] max_tlen_w  = is_mq_i ? 13'd16 : 13'd64;
-    wire [12:0] rem_cap_w   = (rem_len_r > max_tlen_w) ? max_tlen_w : rem_len_r;
-    wire [6:0]  next_tlen   = rem_cap_w[6:0];
-
-    wire signed [31:0] diff_p        = $signed(p_m_r2) - $signed(p_st_data2);
-    wire [32:0]        div_rem_shift = {div_rem[31:0], div_num[47]};
-    wire [7:0]         fin_sat_byte  = sat8_fn(rq_out_x);
+    // Relative causal mask for MQ (t in 0..15, q in 0..7) and single-query (t in 0..63, q=0):
+    // allowed iff !causal_tail || t <= causal_offset + q (signed 17-bit compare).
+    wire signed [16:0] causal_off_ext = {causal_offset_i[15], causal_offset_i};
+    wire signed [16:0] causal_lim_q   = causal_off_ext + $signed({14'd0, cur_q});
+    wire               allowed_nq1_c  = !causal_tail_i || ($signed({10'd0, cur_t}) <= causal_off_ext);
+    wire               p_masked_nq1_c = causal_tail_i && ($signed({10'd0, p_t}) > causal_off_ext);
 
     wire [15:0] q_tile_mask_c;
     genvar gt;
     generate
         for (gt = 0; gt < 16; gt = gt + 1) begin : gen_qmask
             assign q_tile_mask_c[gt] = ({1'b0, gt[5:0]} < cur_tlen) &&
-                                       mask_allowed_fn(cur_q, tile_start + gt[12:0], causal_tail_i, causal_start_r);
+                                       (!causal_tail_i || ($signed({12'd0, gt[4:0]}) <= causal_lim_q));
         end
     endgenerate
+
+    wire signed [31:0] diff_p        = $signed(p_m_r2) - $signed(p_st_data2);
+    wire [32:0]        div_rem_shift = {div_rem[31:0], div_num[47]};
+    wire [7:0]         fin_sat_byte  = sat8_fn(rq_out_x);
 
     integer i;
     reg signed [7:0] qa, kb, vb;
@@ -838,8 +805,6 @@ module attn_flash_dp #(
             sram_rd_en_r        <= 1'b0;
             q_ld_pending        <= 1'b0;
             sram_rd_addr_r      <= {ACT_AW{1'b0}};
-            causal_start_r      <= 13'd0;
-            cur_t_last_r        <= 1'b0;
             exp_beat_cnt        <= 8'd0;
             exp_wr_sub          <= 2'd0;
             exp_beat_r          <= 128'd0;
@@ -856,32 +821,21 @@ module attn_flash_dp #(
             ks_phase            <= 2'd0;
             ks_sa_r             <= 32'sd0;
             ks_tm_r             <= 32'sd0;
+            ks_allowed_nq1_r    <= 1'b1;
             ks_tm_we_r          <= 16'd0;
             b1_mvalid_r         <= 1'b0;
             b1_tmax_r           <= 32'sd0;
             b1_mreg_r           <= 32'sd0;
             b1_gt_r             <= 1'b0;
             b1_diff_r           <= 32'sd0;
-            macro_start         <= 13'd0;
-            macro_end           <= 13'd0;
-            macro_more_r        <= 1'b0;
-            macro_len           <= 7'd0;
-            macro_k_addr        <= 32'd0;
-            macro_v_addr        <= 32'd0;
-            mq_pass_r           <= 1'b0;
-            macro_single_sub_r  <= 1'b0;
-            q_tm_valid_vec      <= 8'd0;
-            tile_start          <= 13'd0;
-            rem_len_r           <= 13'd0;
             cur_tlen            <= 7'd0;
             cur_tlen_m1_r       <= 7'd0;
             words_per_head_m1_r <= 6'd0;
-            tile_more_r         <= 1'b0;
-            tile_k_addr         <= 32'd0;
-            tile_v_addr         <= 32'd0;
-            tile_kv_bytes       <= 32'd0;
             cur_tile_beats      <= 24'd0;
-            kv_phase_r          <= 2'd0;
+            cur_t_last_r        <= 1'b0;
+            q_tm_valid_vec      <= 8'd0;
+            q_tm_valid_r        <= 1'b0;
+            kv_is_v_r           <= 1'b0;
             kv_wr_idx           <= 10'd0;
             kv_wr_rem_r         <= 11'd0;
             kv_row_base         <= 10'd0;
@@ -893,7 +847,7 @@ module attn_flash_dp #(
             q_chunk_base        <= 10'd0;
             q_acc_base          <= 11'd0;
             q_tile_mask         <= 16'd0;
-            q_tm_valid_r        <= 1'b0;
+            sm_in_b2_r          <= 1'b0;
             cur_t               <= 7'd0;
             cur_kv_beat         <= 7'd0;
             kv_beat_r           <= 128'd0;
@@ -1052,11 +1006,10 @@ module attn_flash_dp #(
                 k_prod_s1[i] <= 16'sd0;
             end
             for (i = 0; i < 16; i = i + 1) begin
-                tile_max[i]  <= 32'sd0;
-                p_cur[i]     <= 16'd0;
+                tile_max[i] <= 32'sd0;
+                p_cur[i]    <= 16'd0;
             end
         end else begin
-            // Defaults (unconditional rq_in_x/m/s prevents DSP48 CEA1/CEB1 fanout from mac_step)
             done_o       <= 1'b0;
             rd_busy_r    <= rd_busy_i;
             sram_wr_en_o <= 1'b0;
@@ -1077,20 +1030,19 @@ module attn_flash_dp #(
             ks_tm_we_r   <= 16'd0;
             sram_rd_en_r <= 1'b0;
 
-            // 4-lane DSP48E1 registered products
             mac_p0       <= mac_a0 * mac_b0;
             mac_p1       <= mac_a1 * mac_b1;
             mac_p2       <= mac_a2 * mac_b2;
             mac_p3       <= mac_a3 * mac_b3;
             mac_shift_d1 <= mac_shift_sel;
 
-            for (i = 0; i < 16; i = i + 1) begin
-                if (ks_tm_we_r[i])  tile_max[i]  <= ks_sa_r;
+            if (!is_mq_i) begin
+                for (i = 0; i < 16; i = i + 1) begin
+                    if (ks_tm_we_r[i]) tile_max[i] <= ks_sa_r;
+                end
             end
 
-            // ----------------------------------------------------------------
-            // K-Pass 6-stage pipeline advance (split 16b lo/hi distributed RAM)
-            // ----------------------------------------------------------------
+            // K-Pass 6-stage pipeline advance
             k_v_s0      <= 1'b0;
             k_v_s0b     <= k_v_s0;
             k_h_s0b     <= k_h_s0;
@@ -1135,9 +1087,7 @@ module attn_flash_dp #(
                 k_hi_delta_s4 <= k_hi_del_w;
             end
 
-            // ----------------------------------------------------------------
             // V-Pass pipeline advance
-            // ----------------------------------------------------------------
             if (v_s1) begin
                 v_s2       <= 1'b1;
                 v_waddr_s2 <= v_waddr_s1;
@@ -1159,9 +1109,7 @@ module attn_flash_dp #(
                 v_sum3_s3  <= v_acc3_s2 + {{15{v_prod3_s2[24]}}, v_prod3_s2};
             end
 
-            // ----------------------------------------------------------------
-            // P-compute output collector (masked entries force p=0, skip l add)
-            // ----------------------------------------------------------------
+            // P-compute output collector
             if (rq_out_valid && !rq_out_meta[12] && state == ST_B2_PCOMP) begin
                 p_exp_v        <= 1'b1;
                 p_exp_masked   <= rq_out_meta[11];
@@ -1191,9 +1139,7 @@ module attn_flash_dp #(
                 p_done_cnt <= p_done_cnt + 11'd1;
             end
 
-            // ----------------------------------------------------------------
             // Finalize output collector
-            // ----------------------------------------------------------------
             fin_rq_v_r <= rq_out_valid && rq_out_meta[12];
             if (rq_out_valid && rq_out_meta[12]) begin
                 fin_sat_byte_r <= fin_sat_byte;
@@ -1212,46 +1158,70 @@ module attn_flash_dp #(
                 end
             end
 
-            // ----------------------------------------------------------------
             // Main FSM
-            // ----------------------------------------------------------------
             case (state)
                 ST_IDLE: begin
                     rd_cmd_valid_o <= 1'b0;
                     exp_wr_active  <= 1'b0;
                     if (start_i) begin
-                        err_o           <= 1'b0;
-                        q_ld_cnt        <= 10'd0;
-                        q_ld_total      <= is_mq_i ? ({3'd0, dim_beats_i} * {6'd0, nq_val}) : {3'd0, dim_beats_i};
-                        q_ld_wr_idx     <= 10'd0;
-                        q_ld_active_r   <= (dim_beats_i != 7'd0);
-                        sram_rd_en_r    <= (dim_beats_i != 7'd0);
-                        q_ld_pending    <= 1'b0;
-                        exp_cache_hit_r <= exp_cache_valid && (exp_cache_ddr == exp_lut_ddr_i);
-                        sram_rd_addr_r  <= q_act_i[ACT_AW+3:4];
-                        macro_start     <= 13'd0;
-                        macro_k_addr    <= keys_ddr_i;
-                        macro_v_addr    <= values_ddr_i;
-                        tile_start      <= 13'd0;
-                        tile_k_addr     <= keys_ddr_i;
-                        tile_v_addr     <= values_ddr_i;
-                        tile_kv_bytes   <= {15'd0, kv_row_beats_i, 10'd0}; // 64 * kv_row_beats * 16
-                        cur_q           <= 3'd0;
-                        nq_m1_eff_r     <= is_mq_i ? nq_m1_i : 3'd0;
-                        cur_q_last_r    <= !(is_mq_i && (nq_m1_i != 3'd0));
-                        q_chunk_base    <= 10'd0;
-                        q_acc_base      <= 11'd0;
-                        fin_wr_addr     <= out_act_i[ACT_AW+3:4];
-                        fin_byte_cnt    <= 4'd0;
-                        fin_out_cnt     <= 14'd0;
-                        fin_total_elems <= is_mq_i ? ({3'd0, dim_elems} * {10'd0, nq_val}) : {3'd0, dim_elems};
-                        init_rem_cfg_r  <= is_mq_i ? ({3'd0, dim_words_i} * {8'd0, nq_val}) : {3'd0, dim_words_i};
-                        init_ml_cfg_r   <= is_mq_i ? {nq_val, 4'd0} : 8'd16;
-                        causal_start_r  <= block_len_i - {9'd0, nq_val};
-                        state           <= ST_LOAD_Q;
+                        err_o      <= 1'b0;
+                        sm_in_b2_r <= 1'b0;
+                        case (op_i)
+                            OP_INIT: begin
+                                q_ld_cnt            <= 10'd0;
+                                q_ld_total          <= is_mq_i ? ({3'd0, dim_beats_i} * {6'd0, nq_val}) : {3'd0, dim_beats_i};
+                                q_ld_wr_idx         <= 10'd0;
+                                q_ld_active_r       <= (dim_beats_i != 7'd0);
+                                sram_rd_en_r        <= (dim_beats_i != 7'd0);
+                                q_ld_pending        <= 1'b0;
+                                exp_cache_hit_r     <= exp_cache_valid && (exp_cache_ddr == exp_lut_ddr_i);
+                                sram_rd_addr_r      <= q_act_i[ACT_AW+3:4];
+                                nq_m1_eff_r         <= is_mq_i ? nq_m1_i : 3'd0;
+                                words_per_head_m1_r <= words_per_head - 6'd1;
+                                init_rem_cfg_r      <= is_mq_i ? ({3'd0, dim_words_i} * {8'd0, nq_val}) : {3'd0, dim_words_i};
+                                init_ml_cfg_r       <= is_mq_i ? {nq_val, 4'd0} : 8'd16;
+                                fin_total_elems     <= is_mq_i ? ({3'd0, dim_elems} * {10'd0, nq_val}) : {3'd0, dim_elems};
+                                q_tm_valid_vec      <= 8'd0;
+                                q_tm_valid_r        <= 1'b0;
+                                state               <= ST_LOAD_Q;
+                            end
+                            OP_SCORE: begin
+                                cur_tlen <= tile_len_i;
+                                kv_is_v_r <= 1'b0;
+                                if (reset_max_i) begin
+                                    q_tm_valid_vec <= 8'd0;
+                                    q_tm_valid_r   <= 1'b0;
+                                end
+                                state <= ST_TILE_SETUP;
+                            end
+                            OP_SOFTMAX: begin
+                                cur_tlen <= tile_len_i;
+                                state    <= ST_TILE_SETUP;
+                            end
+                            OP_VALUE: begin
+                                cur_tlen  <= tile_len_i;
+                                kv_is_v_r <= 1'b1;
+                                state     <= ST_TILE_SETUP;
+                            end
+                            OP_FINALIZE: begin
+                                cur_q         <= 3'd0;
+                                cur_q_last_r  <= (nq_m1_eff_r == 3'd0);
+                                q_acc_base    <= 11'd0;
+                                head_acc_base <= 11'd0;
+                                aux_h         <= 5'd0;
+                                fin_wr_addr   <= out_act_i[ACT_AW+3:4];
+                                fin_byte_cnt  <= 4'd0;
+                                fin_out_cnt   <= 14'd0;
+                                state         <= ST_FIN_HEAD;
+                            end
+                            default: begin
+                                done_o <= 1'b1;
+                            end
+                        endcase
                     end
                 end
 
+                // -------------------- OP_INIT --------------------
                 ST_LOAD_Q: begin
                     if (q_ld_pending) begin
                         q_ld_wr_idx <= q_ld_wr_idx + 10'd1;
@@ -1274,7 +1244,7 @@ module attn_flash_dp #(
                                 init_ml_rem_r     <= init_ml_cfg_r;
                                 init_ml_done_r    <= (init_ml_cfg_r <= 8'd1);
                                 init_ml_idx_r     <= 8'd0;
-                                state             <= first_block_i ? ST_INIT_ZERO : (is_mq_i ? ST_MACRO_SETUP : ST_TILE_SETUP);
+                                state             <= ST_INIT_ZERO;
                             end else begin
                                 exp_cache_valid <= 1'b0;
                                 state           <= ST_EXP_ISSUE;
@@ -1291,7 +1261,7 @@ module attn_flash_dp #(
                         if (rd_cmd_ready_i) begin
                             rd_cmd_valid_o     <= 1'b1;
                             rd_cmd_addr_o      <= exp_lut_ddr_i;
-                            rd_cmd_row_beats_o <= 24'd256; // 1024 x int32 = 4096 B
+                            rd_cmd_row_beats_o <= 24'd256;
                         end
                     end else if (rd_cmd_ready_i) begin
                         rd_cmd_valid_o <= 1'b0;
@@ -1337,7 +1307,7 @@ module attn_flash_dp #(
                             init_ml_rem_r     <= init_ml_cfg_r;
                             init_ml_done_r    <= (init_ml_cfg_r <= 8'd1);
                             init_ml_idx_r     <= 8'd0;
-                            state             <= first_block_i ? ST_INIT_ZERO : (is_mq_i ? ST_MACRO_SETUP : ST_TILE_SETUP);
+                            state             <= ST_INIT_ZERO;
                         end
                     end
                 end
@@ -1356,65 +1326,53 @@ module attn_flash_dp #(
                         init_ml_done_r <= (init_ml_rem_r <= 8'd2);
                     end
                     if (init_rem_done_r && init_ml_done_r) begin
-                        state <= is_mq_i ? ST_MACRO_SETUP : ST_TILE_SETUP;
+                        done_o <= 1'b1;
+                        state  <= ST_IDLE;
                     end
                 end
 
-                ST_MACRO_SETUP: begin
-                    macro_len          <= next_mlen;
-                    macro_end          <= macro_start + {6'd0, next_mlen};
-                    macro_more_r       <= (macro_rem_w > 13'd64);
-                    tile_start         <= macro_start;
-                    tile_k_addr        <= macro_k_addr;
-                    tile_v_addr        <= macro_v_addr;
-                    mq_pass_r          <= 1'b0;
-                    macro_single_sub_r <= 1'b0;
-                    q_tm_valid_vec     <= 8'd0;
-                    state              <= ST_TILE_SETUP;
-                end
-
+                // -------------------- Shared Tile Setup --------------------
                 ST_TILE_SETUP: begin
-                    rem_len_r <= rem_len;
-                    state     <= ST_TILE_SETUP_CAP;
-                end
+                    cur_tlen_m1_r  <= cur_tlen - 7'd1;
+                    cur_tile_beats <= cur_tlen * kv_row_beats_i;
+                    p_total        <= cur_tlen * num_heads_i;
+                    cur_t          <= 7'd0;
+                    cur_t_last_r   <= (cur_tlen <= 7'd1);
+                    cur_kv_beat    <= 7'd0;
+                    cur_kh         <= 5'd0;
+                    cur_c          <= 5'd0;
+                    kh_base_h      <= 5'd0;
+                    kh_q_base      <= 7'd0;
+                    cur_q_base     <= 7'd0;
+                    cur_q          <= 3'd0;
+                    cur_q_last_r   <= (nq_m1_eff_r == 3'd0);
+                    q_chunk_base   <= 10'd0;
+                    q_acc_base     <= 11'd0;
+                    head_acc_base  <= 11'd0;
+                    kv_wr_idx      <= 10'd0;
+                    kv_row_base    <= 10'd0;
+                    kv_rd_pend_r   <= 1'b0;
+                    kv_rd_cap_r    <= 1'b0;
+                    aux_h          <= 5'd0;
+                    aux_pend       <= 1'b0;
+                    aux_h_d1       <= 5'd0;
+                    sm_in_b2_r     <= 1'b0;
 
-                ST_TILE_SETUP_CAP: begin
-                    cur_tlen <= next_tlen;
-                    state    <= ST_TILE_SETUP2;
-                end
-
-                ST_TILE_SETUP2: begin
-                    tile_more_r         <= (tile_start + {6'd0, cur_tlen} < (is_mq_i ? macro_end : block_len_i));
-                    cur_tlen_m1_r       <= cur_tlen - 7'd1;
-                    words_per_head_m1_r <= words_per_head - 6'd1;
-                    cur_tile_beats      <= cur_tlen * kv_row_beats_i;
-                    p_total             <= cur_tlen * num_heads_i;
-                    if (is_mq_i) begin
-                        if (!mq_pass_r && (tile_start == macro_start) && (tile_start + {6'd0, cur_tlen} == macro_end)) begin
-                            macro_single_sub_r <= 1'b1;
+                    case (op_i)
+                        OP_SCORE:   state <= is_mq_i ? ST_KV_ISSUE : ST_K_ISSUE;
+                        OP_SOFTMAX: begin
+                            sm_in_b2_r <= !do_rescale_i;
+                            state      <= is_mq_i ? ST_MQ_Q_SETUP : (do_rescale_i ? ST_B1_HEAD : ST_B2_PCOMP);
+                            if (!is_mq_i && !do_rescale_i) begin
+                                p_t        <= 7'd0;
+                                p_h        <= 5'd0;
+                                p_iss_done <= 1'b0;
+                                p_done_cnt <= 11'd0;
+                            end
                         end
-                        kv_phase_r <= mq_pass_r ? 2'd1 : 2'd0;
-                    end else begin
-                        kv_phase_r <= 2'd0;
-                    end
-                    cur_t        <= 7'd0;
-                    cur_t_last_r <= (cur_tlen <= 7'd1);
-                    cur_kv_beat  <= 7'd0;
-                    cur_kh       <= 5'd0;
-                    cur_c        <= 5'd0;
-                    kh_base_h    <= 5'd0;
-                    kh_q_base    <= 7'd0;
-                    cur_q_base   <= 7'd0;
-                    cur_q        <= 3'd0;
-                    cur_q_last_r <= (nq_m1_eff_r == 3'd0);
-                    q_chunk_base <= 10'd0;
-                    q_acc_base   <= 11'd0;
-                    q_tm_valid_r <= 1'b0;
-                    kv_wr_idx    <= 10'd0;
-                    kv_row_base  <= 10'd0;
-                    kv_rd_pend_r <= 1'b0;
-                    kv_rd_cap_r  <= 1'b0;
-                    state        <= is_mq_i ? ST_KV_ISSUE : ST_K_ISSUE;
+                        OP_VALUE:   state <= is_mq_i ? ST_KV_ISSUE : ST_V_ISSUE;
+                        default:    begin done_o <= 1'b1; state <= ST_IDLE; end
+                    endcase
                 end
 
                 // -------------------- MQ Shared K/V Tile DMA Load --------------------
@@ -1422,7 +1380,7 @@ module attn_flash_dp #(
                     if (!rd_cmd_valid_o) begin
                         if (rd_cmd_ready_i) begin
                             rd_cmd_valid_o     <= 1'b1;
-                            rd_cmd_addr_o      <= (kv_phase_r == 2'd2) ? tile_v_addr : tile_k_addr;
+                            rd_cmd_addr_o      <= kv_is_v_r ? values_ddr_i : keys_ddr_i;
                             rd_cmd_row_beats_o <= cur_tile_beats;
                         end
                     end else if (rd_cmd_ready_i) begin
@@ -1467,7 +1425,7 @@ module attn_flash_dp #(
                             kh_base_h    <= 5'd0;
                             kh_q_base    <= 7'd0;
                             cur_q_base   <= 7'd0;
-                            if (kv_phase_r != 2'd2) begin
+                            if (!kv_is_v_r) begin
                                 state <= ST_MQ_Q_SETUP;
                             end else begin
                                 aux_h    <= 5'd0;
@@ -1481,7 +1439,6 @@ module attn_flash_dp #(
 
                 ST_MQ_Q_SETUP: begin
                     q_tile_mask  <= q_tile_mask_c;
-                    q_tm_valid_r <= 1'b0;
                     cur_t        <= 7'd0;
                     cur_t_last_r <= (cur_tlen <= 7'd1);
                     cur_kv_beat  <= 7'd0;
@@ -1493,15 +1450,30 @@ module attn_flash_dp #(
                     kh_base_h    <= 5'd0;
                     kh_q_base    <= 7'd0;
                     cur_q_base   <= 7'd0;
-                    state        <= ST_K_WAIT;
+                    if (op_i == OP_SCORE) begin
+                        state <= ST_K_WAIT;
+                    end else begin
+                        // OP_SOFTMAX: either B1 (do_rescale_i) -> B2, or directly B2
+                        if (do_rescale_i && !sm_in_b2_r) begin
+                            head_acc_base <= q_acc_base;
+                            aux_h         <= 5'd0;
+                            state         <= ST_B1_HEAD;
+                        end else begin
+                            p_t        <= 7'd0;
+                            p_h        <= 5'd0;
+                            p_iss_done <= 1'b0;
+                            p_done_cnt <= 11'd0;
+                            state      <= ST_B2_PCOMP;
+                        end
+                    end
                 end
 
-                // -------------------- STEP A: K-Pass --------------------
+                // -------------------- OP_SCORE (K-Pass) --------------------
                 ST_K_ISSUE: begin
                     if (!rd_cmd_valid_o) begin
                         if (rd_cmd_ready_i) begin
                             rd_cmd_valid_o     <= 1'b1;
-                            rd_cmd_addr_o      <= tile_k_addr;
+                            rd_cmd_addr_o      <= keys_ddr_i;
                             rd_cmd_row_beats_o <= cur_tile_beats;
                         end
                     end else if (rd_cmd_ready_i) begin
@@ -1597,13 +1569,17 @@ module attn_flash_dp #(
                 ST_K_STORE: begin
                     if (aux_h < num_heads_i) begin
                         if (ks_phase == 2'd0) begin
-                            ks_sa_r  <= sa_aux_rd;
-                            ks_tm_r  <= (is_mq_i && !mq_pass_r) ? tm_aux_rd : tile_max[aux_h[3:0]];
-                            ks_phase <= 2'd1;
+                            ks_sa_r          <= sa_aux_rd;
+                            ks_tm_r          <= is_mq_i ? tm_aux_rd : tile_max[aux_h[3:0]];
+                            ks_allowed_nq1_r <= allowed_nq1_c;
+                            ks_phase         <= 2'd1;
                         end else if (ks_phase == 2'd1) begin
-                            if (!is_mq_i || (!mq_pass_r && q_tile_mask[cur_t[3:0]])) begin
-                                ks_tm_we_r[aux_h[3:0]] <= (is_mq_i ? !q_tm_valid_vec[cur_q] : !q_tm_valid_r) ||
-                                                          ($signed(ks_sa_r) > $signed(ks_tm_r));
+                            if (update_max_i) begin
+                                if (!is_mq_i && ks_allowed_nq1_r) begin
+                                    ks_tm_we_r[aux_h[3:0]] <= !q_tm_valid_r || ($signed(ks_sa_r) > $signed(ks_tm_r));
+                                end else if (is_mq_i && q_tile_mask[cur_t[3:0]]) begin
+                                    ks_tm_we_r[aux_h[3:0]] <= !q_tm_valid_vec[cur_q] || ($signed(ks_sa_r) > $signed(ks_tm_r));
+                                end
                             end
                             ks_phase <= 2'd2;
                         end else begin
@@ -1612,44 +1588,25 @@ module attn_flash_dp #(
                         end
                     end else begin
                         ks_phase <= 2'd0;
-                        if (!is_mq_i) begin
-                            q_tm_valid_r <= 1'b1;
-                        end else if (!mq_pass_r && q_tile_mask[cur_t[3:0]]) begin
-                            q_tm_valid_vec[cur_q] <= 1'b1;
+                        if (update_max_i) begin
+                            if (!is_mq_i && allowed_nq1_c) begin
+                                q_tm_valid_r <= 1'b1;
+                            end else if (is_mq_i && q_tile_mask[cur_t[3:0]]) begin
+                                q_tm_valid_vec[cur_q] <= 1'b1;
+                            end
                         end
                         if (cur_t_last_r) begin
                             if (is_mq_i) begin
-                                if (!mq_pass_r) begin
-                                    // Pass 0 (macro-max K): advance q, then next sub-tile, then B1!
-                                    if (cur_q_last_r) begin
-                                        if (tile_more_r) begin
-                                            tile_start  <= tile_start + {6'd0, cur_tlen};
-                                            tile_k_addr <= tile_k_addr + {17'd0, cur_tile_beats[10:0], 4'd0};
-                                            tile_v_addr <= tile_v_addr + {17'd0, cur_tile_beats[10:0], 4'd0};
-                                            state       <= ST_TILE_SETUP;
-                                        end else begin
-                                            // Macro-max complete for all Q -> run B1 once per 64-row macro-tile!
-                                            cur_q         <= 3'd0;
-                                            cur_q_last_r  <= (nq_m1_eff_r == 3'd0);
-                                            q_acc_base    <= 11'd0;
-                                            head_acc_base <= 11'd0;
-                                            aux_h         <= 5'd0;
-                                            state         <= ST_B1_HEAD;
-                                        end
-                                    end else begin
-                                        cur_q        <= cur_q + 3'd1;
-                                        cur_q_last_r <= (cur_q + 3'd1 >= nq_m1_eff_r);
-                                        q_chunk_base <= q_chunk_base + {2'd0, dim_beats_i, 1'b0};
-                                        q_acc_base   <= q_acc_base + {2'd0, dim_words_i};
-                                        state        <= ST_MQ_Q_SETUP;
-                                    end
+                                if (cur_q_last_r) begin
+                                    err_o  <= 1'b0;
+                                    done_o <= 1'b1;
+                                    state  <= ST_IDLE;
                                 end else begin
-                                    // Pass 1 (P+V): score_tile ready for cur_q -> run B2!
-                                    p_t        <= 7'd0;
-                                    p_h        <= 5'd0;
-                                    p_iss_done <= 1'b0;
-                                    p_done_cnt <= 11'd0;
-                                    state      <= ST_B2_PCOMP;
+                                    cur_q        <= cur_q + 3'd1;
+                                    cur_q_last_r <= (cur_q + 3'd1 >= nq_m1_eff_r);
+                                    q_chunk_base <= q_chunk_base + {2'd0, dim_beats_i, 1'b0};
+                                    q_acc_base   <= q_acc_base + {2'd0, dim_words_i};
+                                    state        <= ST_MQ_Q_SETUP;
                                 end
                             end else begin
                                 rd_busy_r <= 1'b1;
@@ -1669,73 +1626,23 @@ module attn_flash_dp #(
                         if (rd_err_i) begin
                             exp_cache_valid <= 1'b0;
                             err_o           <= 1'b1;
-                            done_o          <= 1'b1;
-                            state           <= ST_IDLE;
                         end else begin
-                            aux_h         <= 5'd0;
-                            head_acc_base <= q_acc_base;
-                            state         <= ST_B1_HEAD;
+                            err_o <= 1'b0;
                         end
+                        done_o <= 1'b1;
+                        state  <= ST_IDLE;
                     end
                 end
 
-                // -------------------- STEP B1: Online Max & 4-Lane Rescale --------------------
+                // -------------------- OP_SOFTMAX (B1: Online Max & 4-Lane Rescale) --------------------
                 ST_B1_HEAD: begin
-                    if (is_mq_i && !q_tm_valid_vec[cur_q]) begin
-                        // No unmasked keys for cur_q in this macro-tile -> skip B1
-                        if (cur_q_last_r) begin
-                            mq_pass_r   <= 1'b1;
-                            tile_start  <= macro_start;
-                            tile_k_addr <= macro_k_addr;
-                            tile_v_addr <= macro_v_addr;
-                            if (macro_single_sub_r) begin
-                                cur_q        <= 3'd0;
-                                cur_q_last_r <= (nq_m1_eff_r == 3'd0);
-                                q_chunk_base <= 10'd0;
-                                q_acc_base   <= 11'd0;
-                                kv_phase_r   <= 2'd1;
-                                state        <= ST_MQ_Q_SETUP;
-                            end else begin
-                                state <= ST_TILE_SETUP;
-                            end
-                        end else begin
-                            cur_q         <= cur_q + 3'd1;
-                            cur_q_last_r  <= (cur_q + 3'd1 >= nq_m1_eff_r);
-                            q_acc_base    <= q_acc_base + {2'd0, dim_words_i};
-                            head_acc_base <= q_acc_base + {2'd0, dim_words_i};
-                            aux_h         <= 5'd0;
-                        end
-                    end else if (aux_h >= num_heads_i) begin
-                        if (is_mq_i) begin
-                            if (cur_q_last_r) begin
-                                mq_pass_r   <= 1'b1;
-                                tile_start  <= macro_start;
-                                tile_k_addr <= macro_k_addr;
-                                tile_v_addr <= macro_v_addr;
-                                if (macro_single_sub_r) begin
-                                    cur_q        <= 3'd0;
-                                    cur_q_last_r <= (nq_m1_eff_r == 3'd0);
-                                    q_chunk_base <= 10'd0;
-                                    q_acc_base   <= 11'd0;
-                                    kv_phase_r   <= 2'd1;
-                                    state        <= ST_MQ_Q_SETUP;
-                                end else begin
-                                    state <= ST_TILE_SETUP;
-                                end
-                            end else begin
-                                cur_q         <= cur_q + 3'd1;
-                                cur_q_last_r  <= (cur_q + 3'd1 >= nq_m1_eff_r);
-                                q_acc_base    <= q_acc_base + {2'd0, dim_words_i};
-                                head_acc_base <= q_acc_base + {2'd0, dim_words_i};
-                                aux_h         <= 5'd0;
-                            end
-                        end else begin
-                            p_t        <= 7'd0;
-                            p_h        <= 5'd0;
-                            p_iss_done <= 1'b0;
-                            p_done_cnt <= 11'd0;
-                            state      <= ST_B2_PCOMP;
-                        end
+                    if ((is_mq_i && !q_tm_valid_vec[cur_q]) || (!is_mq_i && !q_tm_valid_r) || (aux_h >= num_heads_i)) begin
+                        sm_in_b2_r <= 1'b1;
+                        p_t        <= 7'd0;
+                        p_h        <= 5'd0;
+                        p_iss_done <= 1'b0;
+                        p_done_cnt <= 11'd0;
+                        state      <= ST_B2_PCOMP;
                     end else begin
                         b1_mvalid_r <= m_valid[ml_aux_idx];
                         b1_tmax_r   <= is_mq_i ? tm_aux_rd : tile_max[aux_h[3:0]];
@@ -1785,7 +1692,6 @@ module attn_flash_dp #(
                 end
 
                 ST_B1_RESCALE_L: begin
-                    // 2 partial products for unsigned 32b l_reg[q,h] * unsigned 16b alpha_r (lane 0)
                     case (mac_step)
                         4'd0: begin
                             mac_a0        <= {9'd0, l_lo_aux};
@@ -1837,7 +1743,6 @@ module attn_flash_dp #(
                 end
 
                 ST_B1_RESC_MAC: begin
-                    // H5a: 4-lane parallel rescale (5 cycles/word instead of 20!)
                     case (mac_step)
                         4'd0: begin
                             mac_a0 <= {9'd0, cap_a0[15:0]}; mac_b0 <= {2'b00, alpha_r};
@@ -1896,11 +1801,11 @@ module attn_flash_dp #(
                     end
                 end
 
-                // -------------------- STEP B2: P-Compute --------------------
+                // -------------------- OP_SOFTMAX (B2: P-Compute) --------------------
                 ST_B2_PCOMP: begin
                     if (!p_iss_done) begin
                         p_st_v      <= 1'b1;
-                        p_st_masked <= is_mq_i && !q_tile_mask[p_t[3:0]];
+                        p_st_masked <= is_mq_i ? !q_tile_mask[p_t[3:0]] : p_masked_nq1_c;
                         p_st_th     <= p_iss_pt_addr;
                         if (p_h + 5'd1 >= num_heads_i) begin
                             p_h <= 5'd0;
@@ -1931,37 +1836,26 @@ module attn_flash_dp #(
                     end
 
                     if (p_done_cnt >= p_total) begin
-                        if (is_mq_i) begin
-                            if (cur_q_last_r) begin
-                                kv_phase_r <= 2'd2;
-                                state      <= ST_KV_ISSUE;
-                            end else begin
-                                cur_q        <= cur_q + 3'd1;
-                                cur_q_last_r <= (cur_q + 3'd1 >= nq_m1_eff_r);
-                                q_chunk_base <= q_chunk_base + {2'd0, dim_beats_i, 1'b0};
-                                q_acc_base   <= q_acc_base + {2'd0, dim_words_i};
-                                state        <= ST_MQ_Q_SETUP;
-                            end
+                        if (is_mq_i && !cur_q_last_r) begin
+                            cur_q        <= cur_q + 3'd1;
+                            cur_q_last_r <= (cur_q + 3'd1 >= nq_m1_eff_r);
+                            q_acc_base   <= q_acc_base + {2'd0, dim_words_i};
+                            sm_in_b2_r   <= 1'b0;
+                            state        <= ST_MQ_Q_SETUP;
                         end else begin
-                            cur_t        <= 7'd0;
-                            cur_t_last_r <= (cur_tlen <= 7'd1);
-                            cur_kv_beat  <= 7'd0;
-                            cur_kh       <= 5'd0;
-                            cur_c       <= 5'd0;
-                            kh_base_h   <= 5'd0;
-                            kh_q_base   <= 7'd0;
-                            cur_q_base  <= 7'd0;
-                            state       <= ST_V_ISSUE;
+                            err_o  <= 1'b0;
+                            done_o <= 1'b1;
+                            state  <= ST_IDLE;
                         end
                     end
                 end
 
-                // -------------------- STEP C: V-Pass --------------------
+                // -------------------- OP_VALUE (V-Pass) --------------------
                 ST_V_ISSUE: begin
                     if (!rd_cmd_valid_o) begin
                         if (rd_cmd_ready_i) begin
                             rd_cmd_valid_o     <= 1'b1;
-                            rd_cmd_addr_o      <= tile_v_addr;
+                            rd_cmd_addr_o      <= values_ddr_i;
                             rd_cmd_row_beats_o <= cur_tile_beats;
                         end
                     end else if (rd_cmd_ready_i) begin
@@ -2082,31 +1976,9 @@ module attn_flash_dp #(
                         if (cur_t_last_r) begin
                             if (is_mq_i) begin
                                 if (cur_q_last_r) begin
-                                    if (tile_more_r) begin
-                                        tile_start  <= tile_start + {6'd0, cur_tlen};
-                                        tile_k_addr <= tile_k_addr + {17'd0, cur_tile_beats[10:0], 4'd0};
-                                        tile_v_addr <= tile_v_addr + {17'd0, cur_tile_beats[10:0], 4'd0};
-                                        state       <= ST_TILE_SETUP;
-                                    end else if (macro_more_r) begin
-                                        macro_start  <= macro_end;
-                                        macro_k_addr <= macro_k_addr + tile_kv_bytes;
-                                        macro_v_addr <= macro_v_addr + tile_kv_bytes;
-                                        state        <= ST_MACRO_SETUP;
-                                    end else if (last_block_i) begin
-                                        cur_q         <= 3'd0;
-                                        cur_q_last_r  <= (nq_m1_eff_r == 3'd0);
-                                        q_acc_base    <= 11'd0;
-                                        aux_h         <= 5'd0;
-                                        head_acc_base <= 11'd0;
-                                        fin_wr_addr   <= out_act_i[ACT_AW+3:4];
-                                        fin_byte_cnt  <= 4'd0;
-                                        fin_out_cnt   <= 14'd0;
-                                        state         <= ST_FIN_HEAD;
-                                    end else begin
-                                        err_o  <= 1'b0;
-                                        done_o <= 1'b1;
-                                        state  <= ST_IDLE;
-                                    end
+                                    err_o  <= 1'b0;
+                                    done_o <= 1'b1;
+                                    state  <= ST_IDLE;
                                 end else begin
                                     cur_q        <= cur_q + 3'd1;
                                     cur_q_last_r <= (cur_q + 3'd1 >= nq_m1_eff_r);
@@ -2114,16 +1986,16 @@ module attn_flash_dp #(
                                     cur_t        <= 7'd0;
                                     cur_t_last_r <= (cur_tlen <= 7'd1);
                                     cur_kv_beat  <= 7'd0;
-                                    kv_row_base <= 10'd0;
-                                    cur_kh      <= 5'd0;
-                                    cur_c       <= 5'd0;
-                                    kh_base_h   <= 5'd0;
-                                    kh_q_base   <= 7'd0;
-                                    cur_q_base  <= 7'd0;
-                                    aux_h       <= 5'd0;
-                                    aux_pend    <= 1'b0;
-                                    aux_h_d1    <= 5'd0;
-                                    state       <= ST_V_LOAD_P;
+                                    kv_row_base  <= 10'd0;
+                                    cur_kh       <= 5'd0;
+                                    cur_c        <= 5'd0;
+                                    kh_base_h    <= 5'd0;
+                                    kh_q_base    <= 7'd0;
+                                    cur_q_base   <= 7'd0;
+                                    aux_h        <= 5'd0;
+                                    aux_pend     <= 1'b0;
+                                    aux_h_d1     <= 5'd0;
+                                    state        <= ST_V_LOAD_P;
                                 end
                             end else begin
                                 rd_busy_r <= 1'b1;
@@ -2148,32 +2020,15 @@ module attn_flash_dp #(
                         if (rd_err_i) begin
                             exp_cache_valid <= 1'b0;
                             err_o           <= 1'b1;
-                            done_o          <= 1'b1;
-                            state           <= ST_IDLE;
-                        end else if (tile_more_r) begin
-                            tile_start  <= tile_start + 13'd64;
-                            tile_k_addr <= tile_k_addr + tile_kv_bytes;
-                            tile_v_addr <= tile_v_addr + tile_kv_bytes;
-                            state       <= ST_TILE_SETUP;
-                        end else if (last_block_i) begin
-                            cur_q         <= 3'd0;
-                            cur_q_last_r  <= (nq_m1_eff_r == 3'd0);
-                            q_acc_base    <= 11'd0;
-                            aux_h         <= 5'd0;
-                            head_acc_base <= 11'd0;
-                            fin_wr_addr   <= out_act_i[ACT_AW+3:4];
-                            fin_byte_cnt  <= 4'd0;
-                            fin_out_cnt   <= 14'd0;
-                            state         <= ST_FIN_HEAD;
                         end else begin
-                            err_o  <= 1'b0;
-                            done_o <= 1'b1;
-                            state  <= ST_IDLE;
+                            err_o <= 1'b0;
                         end
+                        done_o <= 1'b1;
+                        state  <= ST_IDLE;
                     end
                 end
 
-                // -------------------- STEP D: 4-Lane Parallel Finalize --------------------
+                // -------------------- OP_FINALIZE (4-Lane Parallel) --------------------
                 ST_FIN_HEAD: begin
                     if (aux_h >= num_heads_i) begin
                         if (is_mq_i && !cur_q_last_r) begin
@@ -2250,7 +2105,6 @@ module attn_flash_dp #(
                 end
 
                 ST_FIN_MAC: begin
-                    // H5a: 6 partial products for all 4 lanes concurrently, then emit 1 elem/cycle
                     case (mac_step)
                         4'd0: begin
                             mac_a0 <= {9'd0, cap_a0[15:0]}; mac_b0 <= {2'b00, inv_l_r[15:0]};

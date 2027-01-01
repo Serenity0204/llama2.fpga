@@ -19,13 +19,24 @@ struct AttentionParams
     SoftmaxTable softmaxTable;
 };
 
-// Concrete attention implementation: NPU v8 FlashAttention when useNpu is true, else CPU baseline.
-class Attention
+// CUDA-style software-driven FlashAttention (TILE_K = 64 online softmax).
+// Dispatches 5 composable NPU tile micro-ops (INIT/SCORE/SOFTMAX/VALUE/FINALIZE)
+// or runs the bit-exact tiled online-softmax algorithm on CPU.
+class FlashAttention
 {
 public:
-    Attention() = default;
+    static constexpr int TILE_K = 64;
+    static constexpr int MQ_SUB_TILE = 16;
+
+    FlashAttention() = default;
 
     bool init(int numHeads, int maxSeqLen, int dim, bool useNpu);
+
+    bool decodeResident(uint32_t qAct, uint32_t outAct, const KVCache& kvCache, int layer, int pos,
+                        const AttentionParams& params);
+
+    bool prefillResident(uint32_t qAct, uint32_t outAct, const KVCache& kvCache, int layer, int startPos, int numTokens,
+                         const AttentionParams& params);
 
     void prefill(MatrixView<const int8_t> qBatch, const KVCache& kvCache, int layer, int startPos,
                  const AttentionParams& params, MatrixView<int8_t> outBatch);
@@ -42,8 +53,7 @@ private:
     void decodeCpu(Span<const int8_t> q, const KVCache& kvCache, int layer, int pos, const AttentionParams& params,
                    Span<int8_t> out);
 
-    AlignedBuffer<int32_t> scoreBuf;
-    AlignedBuffer<int32_t> accBuf;
+    AlignedBuffer<int64_t> accBuf;
     AlignedBuffer<int8_t> qBuf;
     int maxHeads = 0;
     int maxSeqLen = 0;

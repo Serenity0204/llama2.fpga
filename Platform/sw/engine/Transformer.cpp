@@ -13,7 +13,6 @@ namespace
 {
 
     constexpr int RES_MAX_ROWS = 65535;
-    constexpr int RES_MAX_SCORE_BLOCK_LEN = 4096;
 
     void failAlloc(const char* name)
     {
@@ -441,7 +440,7 @@ namespace
 
 } // namespace
 
-void Transformer::load(const ModelConfig& cfg, const ModelWeights& w, Backend* backendPtr, Attention* attentionPtr,
+void Transformer::load(const ModelConfig& cfg, const ModelWeights& w, Backend* backendPtr, FlashAttention* attentionPtr,
                        KVCache* kvCachePtr)
 {
     this->config = cfg;
@@ -1348,8 +1347,6 @@ bool Transformer::runResidentDecodeLayers(int token, int pos, uint32_t& xbActOut
     const int hidden = this->config.hiddenDim;
     const int paddedHidden = this->config.paddedHiddenDim();
     const int headSize = this->config.headSize();
-    const int numHeads = this->config.numHeads;
-    const int kvMul = this->config.kvGroupSize();
     const bool hdr = this->config.highDynamicRange;
     const bool prof = Profiler::instance().isEnabled();
     const uint16_t dimU16 = static_cast<uint16_t>(dim);
@@ -1536,37 +1533,8 @@ bool Transformer::runResidentDecodeLayers(int token, int pos, uint32_t& xbActOut
         // Fused FlashAttention directly from ACT_Q -> ACT_ATTN.
         {
             ScopedProfile profile(ProfileOp::AttnScores);
-            const int numPositions = pos + 1;
-            const int8_t* keysBase = this->kvCache->keyRow(l, 0);
-            const int8_t* valsBase = this->kvCache->valRow(l, 0);
-            if (!isAligned16(keysBase) || !isAligned16(valsBase))
-            {
-                ok = false;
-            }
-            else
-            {
-                for (int offset = 0; ok && offset < numPositions;)
-                {
-                    const int remaining = numPositions - offset;
-                    const int len = remaining < RES_MAX_SCORE_BLOCK_LEN ? remaining : RES_MAX_SCORE_BLOCK_LEN;
-                    NPUDriver::AttnFlashCmd cmd = {};
-                    cmd.qAct = lay.q;
-                    cmd.outAct = lay.attn;
-                    cmd.keysDdr = keysBase + static_cast<size_t>(offset) * static_cast<size_t>(kvDim);
-                    cmd.valuesDdr = valsBase + static_cast<size_t>(offset) * static_cast<size_t>(kvDim);
-                    cmd.expLutDdr = weights.softmax.exp.data();
-                    cmd.blockLen = len;
-                    cmd.numHeads = numHeads;
-                    cmd.kvMul = kvMul;
-                    cmd.headSize = headSize;
-                    cmd.firstBlock = (offset == 0);
-                    cmd.lastBlock = (offset + len == numPositions);
-                    cmd.scoreRq = layer.scoreRq;
-                    cmd.attendRq = layer.attendRq;
-                    ok = ok && NPUDriver::attnFlashAsync(cmd).ok();
-                    offset += len;
-                }
-            }
+            const AttentionParams attnParams = this->makeAttentionParams(layer);
+            ok = ok && this->attention->decodeResident(lay.q, lay.attn, *this->kvCache, l, pos, attnParams);
             syncIfProf();
         }
 
@@ -1903,8 +1871,6 @@ bool Transformer::runResidentBatchLayers(Span<const int> tokens, int basePos, Re
     const int hidden = this->config.hiddenDim;
     const int paddedHidden = this->config.paddedHiddenDim();
     const int headSize = this->config.headSize();
-    const int numHeads = this->config.numHeads;
-    const int kvMul = this->config.kvGroupSize();
     const bool hdr = this->config.highDynamicRange;
     const bool prof = Profiler::instance().isEnabled();
     const ResidentBatchLayout lay = computeResidentBatchLayout(this->config, numTokens);
@@ -2078,43 +2044,9 @@ bool Transformer::runResidentBatchLayers(Span<const int> tokens, int basePos, Re
         // FlashAttention MQ directly on lay.q -> lay.attn.
         {
             ScopedProfile profile(ProfileOp::AttnScores);
-            const int8_t* keysBase = this->kvCache->keyRow(l, 0);
-            const int8_t* valsBase = this->kvCache->valRow(l, 0);
-            if (!isAligned16(keysBase) || !isAligned16(valsBase))
-            {
-                ok = false;
-            }
-            else
-            {
-                for (int offset = 0; ok && offset < totalPos;)
-                {
-                    const int remaining = totalPos - offset;
-                    int len = remaining < RES_MAX_SCORE_BLOCK_LEN ? remaining : RES_MAX_SCORE_BLOCK_LEN;
-                    if (remaining > RES_MAX_SCORE_BLOCK_LEN && (remaining - len) < numTokens)
-                    {
-                        len = remaining - numTokens;
-                    }
-                    const bool lastBlock = (offset + len == totalPos);
-                    NPUDriver::AttnFlashMqCmd cmd = {};
-                    cmd.qAct = lay.q;
-                    cmd.outAct = lay.attn;
-                    cmd.keysDdr = keysBase + static_cast<size_t>(offset) * static_cast<size_t>(kvDim);
-                    cmd.valuesDdr = valsBase + static_cast<size_t>(offset) * static_cast<size_t>(kvDim);
-                    cmd.expLutDdr = weights.softmax.exp.data();
-                    cmd.blockLen = len;
-                    cmd.numHeads = numHeads;
-                    cmd.kvMul = kvMul;
-                    cmd.headSize = headSize;
-                    cmd.numQueries = numTokens;
-                    cmd.causalTail = lastBlock;
-                    cmd.firstBlock = (offset == 0);
-                    cmd.lastBlock = lastBlock;
-                    cmd.scoreRq = layer.scoreRq;
-                    cmd.attendRq = layer.attendRq;
-                    ok = ok && NPUDriver::attnFlashMqAsync(cmd).ok();
-                    offset += len;
-                }
-            }
+            const AttentionParams attnParams = this->makeAttentionParams(layer);
+            ok = ok &&
+                 this->attention->prefillResident(lay.q, lay.attn, *this->kvCache, l, basePos, numTokens, attnParams);
             syncIfProf();
         }
 

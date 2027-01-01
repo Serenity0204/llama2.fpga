@@ -3,7 +3,7 @@
 #include "backend/Backend.hpp"
 #include "common/Span.hpp"
 #include "common/Types.hpp"
-#include "engine/Attention.hpp"
+#include "engine/FlashAttention.hpp"
 #include "engine/GreedySampler.hpp"
 #include "engine/Transformer.hpp"
 #include "kvcache/KVCache.hpp"
@@ -28,7 +28,7 @@ public:
 private:
     Backend backend;
     KVCache kvCache;
-    Attention attention;
+    FlashAttention attention;
     GreedySampler sampler;
     Transformer transformer;
     TokenCallback tokenCb = nullptr;

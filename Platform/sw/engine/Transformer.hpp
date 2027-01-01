@@ -6,7 +6,7 @@
 #include "common/AlignedBuffer.hpp"
 #include "common/MatrixView.hpp"
 #include "common/Span.hpp"
-#include "engine/Attention.hpp"
+#include "engine/FlashAttention.hpp"
 #include "kvcache/KVCache.hpp"
 #include "model/ModelConfig.hpp"
 #include "model/ModelWeights.hpp"
@@ -19,7 +19,7 @@ public:
 
     Transformer() = default;
 
-    void load(const ModelConfig& cfg, const ModelWeights& w, Backend* backendPtr, Attention* attentionPtr,
+    void load(const ModelConfig& cfg, const ModelWeights& w, Backend* backendPtr, FlashAttention* attentionPtr,
               KVCache* kvCachePtr);
 
     void prefill(Span<const int> promptTokens, int& pos, Span<int32_t> lastLogitsOut);
@@ -75,7 +75,7 @@ private:
     ModelConfig config = {};
     const ModelWeights* weightsPtr = nullptr;
     Backend* backend = nullptr;
-    Attention* attention = nullptr;
+    FlashAttention* attention = nullptr;
     KVCache* kvCache = nullptr;
     bool loaded = false;
 
