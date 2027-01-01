@@ -47,7 +47,7 @@ All numbers below are measured live on the **Arty A7-100T** (`PROFILE=0`, Prompt
 
 ## 3. Modular NPU Architecture (`0x4E08_0880`)
 
-`Platform/hw/srcs/NPU.v` (`150 MHz`, `INFO = 0x4E08_0880`, `NVEC = 8`, `ACT = 128 KiB`) exposes the CPU `CUSTOM-0` port and a 128-bit AXI4 master, wiring **27 modular RTL files** under `Platform/hw/srcs/npu/`.
+`Platform/hw/srcs/NPU.v` (`150 MHz`, `INFO = 0x4E08_0880`, `NVEC = 8`, `ACT = 128 KiB`) exposes the CPU `CUSTOM-0` port and a 128-bit AXI4 master, wiring **26 modular RTL files** under `Platform/hw/srcs/npu/`.
 
 ```text
   CPU CUSTOM-0 (rs1, rs2, funct3, funct7, start/done)
@@ -89,7 +89,7 @@ All numbers below are measured live on the **Arty A7-100T** (`PROFILE=0`, Prompt
 | `npu/top/` | `npu_cmd_decode.v`, `npu_regfile.v`, `npu_cmd_fifo.v`, `npu_dispatcher.v`, `npu_perf_cnt.v` | Three 64-bit argument registers (`ARG_0..ARG_2`), Depth-16 snapshot Command FIFO (`264`-bit entries), registered sync completion, sticky error tracking, and hardware performance counters. |
 | `npu/dma/` | `axi_rd_dma.v`, `axi_wr_dma.v`, `axi_dma_arbiter.v` | 256-beat (4 KiB) / 16-outstanding `axi_rd_dma`, strided `axi_wr_dma` (muxing only `sys_unit` + `linear_unit`), and symmetric 1-cycle registered `rd_cmd_*` / `wr_cmd_*` command slices. |
 | `npu/memory/` | `act_sram.v`, `act_sram_arbiter.v` | **`128 KiB`** on-chip activation SRAM (`8192 × 128b`, 32 RAMB36) holding full resident decode state and 8-token prefill tiles. |
-| `npu/common/` | `mac_lanes.v`, `mac_lanes_pair.v`, `requant_pipe.v`, `sync_fifo.v` | 7-stage dual-lane DSP48E1 SIMD `mac_lanes_pair` (`128` DSP48E1s across `NVEC = 8`), input-registered `requant_pipe`, sync FIFOs. |
+| `npu/common/` | `mac_lanes_pair.v`, `requant_pipe.v`, `sync_fifo.v` | 7-stage dual-lane DSP48E1 SIMD `mac_lanes_pair` (`128` DSP48E1s across `NVEC = 8`), input-registered `requant_pipe`, sync FIFOs. |
 | `npu/sys/` | `sys_unit.v` | System info `0x4E08_0880`, counters, 128 KiB-aware `DMA_LOAD`/`DMA_STORE`, and `SYS_WAIT` (`funct3 = 7`). |
 | `npu/compute/linear/` | `linear_unit.v`, `linear_ctrl.v`, `linear_datapath.v`, `linear_epilogue.v`, `weight_unpack_w6.v` | **`NVEC = 8`** streaming GEMV (`nvec = 1`) / Tiled GEMM (`nvec = 2..8`) engine (`funct3 = 4`) with hardware `W8` / `W6` / group-scaled `W4` unpacking, epilogues (`Out8`, `Out16`, `Residual`, `Out32`, `Argmax`, and per-vector dynamic-shift `Residual32`). |
 | `npu/compute/vec/` | `vec_unit.v`, `vec_ctrl.v`, `vec_math.v`, `vec_dp.v` | Read-only-DMA batched streaming VPU (`funct3 = 5`, `nvec = 1..8`): `VEC_RMSNORM (0)`, `VEC_ROPE (1)`, `VEC_SWIGLU8 (2)`, `VEC_SWIGLU16_DYN (3)` (exporting per-vector dynamic `k` shifts via `SYS_CNT`), and `VEC_EMBED (6)`. |
